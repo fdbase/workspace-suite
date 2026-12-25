@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path"
 	"strconv"
@@ -232,16 +233,21 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			suitekit.CapabilityUIAssets,
 			wireclient.MethodPluginHealth,
 		},
-		SearchProvider:    DefaultSlug,
-		ResourceProviders: []string{DefaultSlug},
+		SearchProvider:    "ext:" + cfg.Slug,
+		ResourceProviders: []string{"ext:" + cfg.Slug},
 		Reconnect:         true,
 		Dialer:            cfg.Dialer,
+		OnDisconnect: func(err error) {
+			if err != nil {
+				slog.Warn("workspace-meetings ext/wire v2 disconnected; retrying", "slug", cfg.Slug, "error", suitekit.ScrubSecrets(err.Error(), cfg.Token))
+			}
+		},
 	})
 
 	p.client.HandleHealth(p.Health).
 		HandleTools(p.ToolSpecs(), p.ExecuteTool).
-		HandleSearch(DefaultSlug, p.Search).
-		HandleResource([]string{DefaultSlug}, p.ResolveResource).
+		HandleSearch("ext:"+cfg.Slug, p.Search).
+		HandleResource([]string{"ext:" + cfg.Slug}, p.ResolveResource).
 		HandleEvent(p.HandleEvent).
 		HandleHTTP(p.HandleHTTP)
 
