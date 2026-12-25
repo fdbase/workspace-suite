@@ -152,20 +152,23 @@ func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
 		}
 	}
 
-	// Verify wire rewrite outputs plain body_text rather than JSON-encoded body.
-	rawRes, _ := json.Marshal(httpRes)
-	rawFrame, _ := json.Marshal(wireclient.Frame{JSONRPC: "2.0", ID: 1, Result: rawRes})
-	rewritten, ok := suitekit.RewriteTransparentHTTPFrame(rawFrame)
-	if !ok {
-		t.Fatalf("expected RewriteTransparentHTTPFrame to rewrite ICS response to body_text")
+	// Verify native extsdk v0.10.0 wire serialization outputs plain body_text rather than JSON-encoded body.
+	rawRes, err := json.Marshal(httpRes)
+	if err != nil {
+		t.Fatalf("marshal ICS HTTPInvokeResult: %v", err)
+	}
+	rawFrame, err := json.Marshal(wireclient.Frame{JSONRPC: "2.0", ID: 1, Result: rawRes})
+	if err != nil {
+		t.Fatalf("marshal wireclient frame: %v", err)
 	}
 	var wireFrame struct {
 		Result struct {
-			BodyText string `json:"body_text"`
+			Body     json.RawMessage `json:"body"`
+			BodyText string          `json:"body_text"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(rewritten, &wireFrame); err != nil || !strings.HasPrefix(wireFrame.Result.BodyText, "BEGIN:VCALENDAR\r\n") {
-		t.Fatalf("expected plain RFC 5545 body_text on wire, err=%v got=%q", err, wireFrame.Result.BodyText)
+	if err := json.Unmarshal(rawFrame, &wireFrame); err != nil || !strings.HasPrefix(wireFrame.Result.BodyText, "BEGIN:VCALENDAR\r\n") || len(wireFrame.Result.Body) != 0 {
+		t.Fatalf("expected plain RFC 5545 body_text on wire with empty json body, err=%v got=%+v", err, wireFrame.Result)
 	}
 
 	// Update & Delete via HTTP

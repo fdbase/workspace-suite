@@ -3,7 +3,7 @@ module github.com/fdbase/workspace-suite
 go 1.26.0
 
 require (
-	github.com/fdbase/fdbase/server/pkg/extsdk v0.9.0
+	github.com/fdbase/fdbase/server/pkg/extsdk v0.10.0
 	github.com/jackc/pgx/v5 v5.7.6
 )
 

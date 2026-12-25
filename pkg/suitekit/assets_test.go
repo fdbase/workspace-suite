@@ -1,14 +1,15 @@
 package suitekit
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 	"testing/fstest"
 
-	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
@@ -174,64 +175,67 @@ func TestServeStaticAssetSecurityAndCaching(t *testing.T) {
 	}
 }
 
-type captureTransport struct {
-	written [][]byte
-}
+func TestTransparentResponsesSerializeNativeBodyTextAndBodyBase64(t *testing.T) {
+	pngBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
 
-func (c *captureTransport) Kind() extsdk.TransportType          { return extsdk.TransportReverseWS }
-func (c *captureTransport) ReadFrame(context.Context) ([]byte, error) { return nil, nil }
-func (c *captureTransport) WriteFrame(_ context.Context, payload []byte) error {
-	cp := append([]byte(nil), payload...)
-	c.written = append(c.written, cp)
-	return nil
-}
-func (c *captureTransport) Close() error { return nil }
-
-func TestWrapTransparentDialerRewritesToL2BodyText(t *testing.T) {
-	capTr := &captureTransport{}
-	dialer := WrapTransparentDialer("reverse_ws", "", "", "", func(context.Context) (wireclient.Transport, error) {
-		return capTr, nil
+	c := wireclient.New(wireclient.Config{Slug: "workspace-calendar", Version: "0.9.0"})
+	c.HandleHTTP(func(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+		switch req.Path {
+		case "/apps/workspace-calendar/index.html":
+			return TextResponse(http.StatusOK, "text/html; charset=utf-8", map[string]string{
+				"Content-Security-Policy": StaticAssetCSP,
+			}, "<!doctype html><h1>Hello</h1>"), nil
+		case "/apps/workspace-calendar/logo.png":
+			return BinaryResponse(http.StatusOK, "image/png", map[string]string{
+				"Cache-Control": "public, max-age=300",
+			}, pngBytes), nil
+		default:
+			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "missing"}), nil
+		}
 	})
-	tr, err := dialer(context.Background())
-	if err != nil {
-		t.Fatalf("dialer failed: %v", err)
+
+	htmlReq, _ := json.Marshal(wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/apps/workspace-calendar/index.html"})
+	htmlRaw, rpcErr := c.Dispatch(context.Background(), wireclient.MethodHTTPInvoke, htmlReq)
+	if rpcErr != nil {
+		t.Fatalf("dispatch html failed: %v", rpcErr)
+	}
+	var htmlWire struct {
+		StatusCode int               `json:"status_code"`
+		Headers    map[string]string `json:"headers"`
+		Body       json.RawMessage   `json:"body"`
+		BodyText   string            `json:"body_text"`
+		BodyBase64 string            `json:"body_base64"`
+	}
+	if err := json.Unmarshal(htmlRaw, &htmlWire); err != nil {
+		t.Fatalf("unmarshal html wire result: %v", err)
+	}
+	if htmlWire.StatusCode != http.StatusOK || htmlWire.BodyText != "<!doctype html><h1>Hello</h1>" {
+		t.Fatalf("expected native L2-03 body_text, got %+v", htmlWire)
+	}
+	if len(htmlWire.Body) != 0 || htmlWire.BodyBase64 != "" {
+		t.Fatalf("expected json body and body_base64 omitted when body_text is set, got body=%s body_base64=%q", htmlWire.Body, htmlWire.BodyBase64)
+	}
+	if htmlWire.Headers["Content-Type"] != "text/html; charset=utf-8" || htmlWire.Headers["X-Content-Type-Options"] != "nosniff" {
+		t.Fatalf("unexpected html headers: %+v", htmlWire.Headers)
+	}
+	if _, leaked := htmlWire.Headers["X-Suite-Body-Encoding"]; leaked {
+		t.Fatalf("legacy X-Suite-Body-Encoding header must not be emitted on extsdk v0.10.0")
 	}
 
-	httpRes := TextResponse(http.StatusOK, "text/html; charset=utf-8", map[string]string{
-		"Content-Security-Policy": StaticAssetCSP,
-	}, "<!doctype html><h1>Hello</h1>")
-	rawRes, _ := json.Marshal(httpRes)
-	frameBytes, _ := json.Marshal(wireclient.Frame{
-		JSONRPC: wireclient.JSONRPCVersion,
-		ID:      7,
-		Result:  rawRes,
-	})
-	if err := tr.WriteFrame(context.Background(), frameBytes); err != nil {
-		t.Fatalf("WriteFrame failed: %v", err)
+	pngReq, _ := json.Marshal(wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/apps/workspace-calendar/logo.png"})
+	pngRaw, rpcErr := c.Dispatch(context.Background(), wireclient.MethodHTTPInvoke, pngReq)
+	if rpcErr != nil {
+		t.Fatalf("dispatch png failed: %v", rpcErr)
 	}
-	if len(capTr.written) != 1 {
-		t.Fatalf("expected 1 written frame, got %d", len(capTr.written))
+	var pngRes wireclient.HTTPInvokeResult
+	if err := json.Unmarshal(pngRaw, &pngRes); err != nil {
+		t.Fatalf("unmarshal png wire result: %v", err)
 	}
-
-	var wireFrame struct {
-		ID     uint64 `json:"id"`
-		Result struct {
-			StatusCode int               `json:"status_code"`
-			Headers    map[string]string `json:"headers"`
-			Body       json.RawMessage   `json:"body"`
-			BodyText   string            `json:"body_text"`
-		} `json:"result"`
+	if pngRes.BodyBase64 != base64.StdEncoding.EncodeToString(pngBytes) || pngRes.BodyText != "" || len(pngRes.Body) != 0 {
+		t.Fatalf("expected native L2-03 body_base64, got %+v", pngRes)
 	}
-	if err := json.Unmarshal(capTr.written[0], &wireFrame); err != nil {
-		t.Fatalf("unmarshal rewritten frame: %v", err)
-	}
-	if wireFrame.Result.StatusCode != http.StatusOK || wireFrame.Result.BodyText != "<!doctype html><h1>Hello</h1>" {
-		t.Fatalf("expected L2-03 body_text rewrite, got %+v", wireFrame.Result)
-	}
-	if len(wireFrame.Result.Body) != 0 {
-		t.Fatalf("expected json body field omitted when body_text is set, got %s", wireFrame.Result.Body)
-	}
-	if _, leaked := wireFrame.Result.Headers[HeaderTransparentBodyEncoding]; leaked {
-		t.Fatalf("internal marker header %s must be stripped on wire", HeaderTransparentBodyEncoding)
+	decoded, err := DecodeTransparentBody(pngRes)
+	if err != nil || !bytes.Equal(decoded, pngBytes) {
+		t.Fatalf("DecodeTransparentBody(png) mismatch: err=%v got=%x", err, decoded)
 	}
 }

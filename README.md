@@ -1,6 +1,6 @@
 # FDBase Official Workspace Suite (`github.com/fdbase/workspace-suite`)
 
-Official out-of-process collaborative workspace suite for [FDBase](https://github.com/fdbase/fdbase) — 4 standalone sidecar plugins built on **`extsdk v0.9.0`**, [FDBase Extension Standard v1](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md), L2-02 `app_schema` isolation, and L2-03 `/apps/<slug>/*` sandboxed Tone UI v1.3 Web UIs (`ADR-0006` Plan B). Each plugin owns its own isolated PostgreSQL schema (`app_workspace_<slug>`), zero cross-`public` physical foreign keys, static binary with `//go:embed` Tone UI v1.3 static assets (zero external CDNs), `fdbase-extension.json`, `icon.svg`, and bilingual user guides.
+Official out-of-process collaborative workspace suite for [FDBase](https://github.com/fdbase/fdbase) — 4 standalone sidecar plugins built on **`extsdk v0.10.0`**, [FDBase Extension Standard v1](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md), L2-02 `app_schema` isolation, and L2-03 `/apps/<slug>/*` sandboxed Tone UI v1.3 Web UIs (`ADR-0006` Plan B). Each plugin owns its own isolated PostgreSQL schema (`app_workspace_<slug>`), zero cross-`public` physical foreign keys, static binary with `//go:embed` Tone UI v1.3 static assets (zero external CDNs), `fdbase-extension.json`, `icon.svg`, and bilingual user guides.
 
 [简体中文说明](README.zh-CN.md)
 

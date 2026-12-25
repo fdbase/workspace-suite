@@ -1,6 +1,6 @@
 # FDBase 官方办公协作套件 (`github.com/fdbase/workspace-suite`)
 
-面向 [FDBase](https://github.com/fdbase/fdbase) 的官方进程外办公协作边车套件 —— 基于 **`extsdk v0.9.0`**、《[FDBase 扩展开发规范 v1](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md)》（`DECISIONS #24`）、L2-02 `app_schema` 隔离协议与 L2-03 `/apps/<slug>/*` 沙盒静态代理（`ADR-0006` 方案 B），按「一物一插件」拆分为 4 个独立子插件。每个插件内置零外部 CDN 的 **Tone UI v1.3** 亮/暗双色 Web UI（通过 `MessageChannel` `api_proxy` 协议与主壳通信），装上边车后浏览器端开箱即用、零断档。
+面向 [FDBase](https://github.com/fdbase/fdbase) 的官方进程外办公协作边车套件 —— 基于 **`extsdk v0.10.0`**、《[FDBase 扩展开发规范 v1](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md)》（`DECISIONS #24`）、L2-02 `app_schema` 隔离协议与 L2-03 `/apps/<slug>/*` 沙盒静态代理（`ADR-0006` 方案 B），按「一物一插件」拆分为 4 个独立子插件。每个插件内置零外部 CDN 的 **Tone UI v1.3** 亮/暗双色 Web UI（通过 `MessageChannel` `api_proxy` 协议与主壳通信），装上边车后浏览器端开箱即用、零断档。
 
 [English README](README.md)
 
