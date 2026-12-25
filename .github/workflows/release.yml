@@ -1,0 +1,382 @@
+name: Release Workspace Suite (Tier 2 .fdbpkg & Tier 3 OCI)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.9.0)"
+        required: true
+        default: "v0.9.0"
+        type: string
+      publish:
+        description: "Publish GitHub Release and push GHCR multi-arch OCI images"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  package-tier2:
+    name: Verify, Pack Tier 2 .fdbpkg Bundles & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GOPROXY: https://proxy.golang.org,direct
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      owner: ${{ steps.meta.outputs.owner }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      signed: ${{ steps.pack.outputs.signed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+
+      - name: Setup Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore & save unified Go cache (GOMODCACHE + GOCACHE)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+
+          event = os.environ["EVENT_NAME"]
+          owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "fdbase").lower()
+
+          if event == "workflow_dispatch":
+              tag = (os.environ.get("INPUT_TAG") or "").strip()
+              should_publish = (os.environ.get("INPUT_PUBLISH") or "false").lower() == "true"
+          else:
+              tag = (os.environ.get("REF_NAME") or "").strip()
+              should_publish = True
+
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", tag):
+              raise SystemExit(f"ERROR: invalid release tag '{tag}' (expected vX.Y.Z or vX.Y.Z-prerelease)")
+
+          version = tag[1:]
+          base_version = version.split("-", 1)[0]
+          is_prerelease = "-" in version
+
+          expected_plugins = [
+              "workspace-calendar",
+              "workspace-meetings",
+              "workspace-projects",
+              "workspace-hub-chat",
+          ]
+          for slug in expected_plugins:
+              manifest_path = pathlib.Path(slug) / "fdbase-extension.json"
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              m_ver = str(manifest.get("version", "")).strip()
+              if m_ver != base_version:
+                  raise SystemExit(
+                      f"ERROR: {manifest_path} declares version '{m_ver}', which does not match release base version '{base_version}' (tag '{tag}')"
+                  )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              fh.write(f"owner={owner}\n")
+              fh.write(f"should_publish={'true' if should_publish else 'false'}\n")
+
+          print(
+              f"Resolved Workspace Suite release: owner={owner} tag={tag} version={version} "
+              f"prerelease={is_prerelease} publish={should_publish}"
+          )
+          PY
+
+      - name: Run hygiene, go vet, go test -race & validate_manifests.py
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*replace[[:space:]]' go.mod; then
+            echo "ERROR: go.mod must not contain local replace directives" >&2
+            exit 1
+          fi
+          bash -n scripts/pack-all.sh
+          CGO_ENABLED=0 go vet ./...
+          go test -race -count=1 ./...
+          python3 scripts/validate_manifests.py
+
+      - name: Pack all 4 plugins (linux/amd64, linux/arm64, darwin/arm64, darwin/amd64)
+        id: pack
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          FDBASE_SIGNING_KEY_B64: ${{ secrets.FDBASE_SIGNING_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          rm -rf dist bin
+          mkdir -p bin
+          go build -trimpath -buildvcs=false -o bin/fdbpkg-sign ./cmd/fdbpkg-sign
+
+          SIGN_ARGS=()
+          SIGNED="false"
+          if [[ -n "${FDBASE_SIGNING_KEY_B64}" ]]; then
+            SIGN_ARGS+=(--require-signature)
+            SIGNED="true"
+            echo "Ed25519 signing enabled (--require-signature)."
+          else
+            echo "::notice::FDBASE_SIGNING_KEY_B64 secret is not configured; packing deterministic Tier 2 .fdbpkg archives with SHA256SUMS.txt and checksums.json without Ed25519 signature."
+          fi
+
+          bash scripts/pack-all.sh \
+            --plugins all \
+            --targets "linux/amd64,linux/arm64,darwin/arm64,darwin/amd64" \
+            --version "${RELEASE_VERSION}" \
+            --out-dir dist \
+            "${SIGN_ARGS[@]}"
+
+          for pkg in dist/*.fdbpkg; do
+            ./bin/fdbpkg-sign verify -archive "${pkg}"
+          done
+
+          SIGNED="${SIGNED}" RELEASE_VERSION="${RELEASE_VERSION}" python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import tarfile
+
+          out_dir = pathlib.Path("dist")
+          version = os.environ["RELEASE_VERSION"]
+          signed = os.environ["SIGNED"] == "true"
+
+          plugins = [
+              "workspace-calendar",
+              "workspace-meetings",
+              "workspace-projects",
+              "workspace-hub-chat",
+          ]
+          targets = [
+              "linux-amd64",
+              "linux-arm64",
+              "darwin-arm64",
+              "darwin-amd64",
+          ]
+          expected_names = sorted(f"{p}-{version}-{t}.fdbpkg" for p in plugins for t in targets)
+          actual_names = sorted(p.name for p in out_dir.glob("*.fdbpkg"))
+          if actual_names != expected_names:
+              raise SystemExit(
+                  f"ERROR: archive list mismatch\nexpected={expected_names}\nactual={actual_names}"
+              )
+
+          req_entries = [
+              "checksums.json",
+              "fitout.json",
+              "fdbase-extension.json",
+              "icon.svg",
+              "README.md",
+              "README.zh-CN.md",
+              "LICENSE",
+              "NOTICE",
+              "migrations/0001_init.sql",
+          ]
+          if signed:
+              req_entries.append("signature.ed25519")
+
+          release_checksums = {}
+          summary_lines = [
+              f"### Tier 2 `.fdbpkg` Release Artifacts (`v{version}`, signed={str(signed).lower()})",
+              "",
+              "| File | Size (bytes) | SHA256 |",
+              "| :--- | ---: | :--- |",
+          ]
+
+          for name in expected_names:
+              pkg_path = out_dir / name
+              with tarfile.open(pkg_path, "r:gz") as tf:
+                  names = set(tf.getnames())
+                  for req in req_entries:
+                      if req not in names:
+                          raise SystemExit(f"ERROR: {name} missing required entry {req}")
+                  if signed:
+                      sig_doc = json.loads(tf.extractfile("signature.ed25519").read().decode("utf-8"))
+                      if not sig_doc.get("signature_b64") or not sig_doc.get("key_id"):
+                          raise SystemExit(f"ERROR: {name} has incomplete signature.ed25519")
+              digest = hashlib.sha256(pkg_path.read_bytes()).hexdigest()
+              size = pkg_path.stat().st_size
+              release_checksums[name] = digest
+              summary_lines.append(f"| `{name}` | {size} | `{digest}` |")
+
+          checksums_path = out_dir / "checksums.json"
+          checksums_path.write_text(
+              json.dumps(release_checksums, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(summary_lines) + "\n\n")
+
+          print(f"VERIFIED {len(expected_names)} .fdbpkg archives and wrote dist/checksums.json")
+          PY
+
+          echo "signed=${SIGNED}" >> "${GITHUB_OUTPUT}"
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance for Tier 2 .fdbpkg archives
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/*.fdbpkg
+            dist/SHA256SUMS.txt
+            dist/checksums.json
+
+      - name: Upload Tier 2 .fdbpkg workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fdbase-workspace-suite-tier2-${{ steps.meta.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: FDBase Workspace Suite ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.fdbpkg
+            dist/SHA256SUMS.txt
+            dist/checksums.json
+
+  publish-oci:
+    name: Build & Push ghcr.io/${{ needs.package-tier2.outputs.owner }}/${{ matrix.plugin }}
+    needs: [package-tier2]
+    if: needs.package-tier2.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin:
+          - workspace-calendar
+          - workspace-meetings
+          - workspace-projects
+          - workspace-hub-chat
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute OCI image tags
+        id: tags
+        env:
+          OWNER: ${{ needs.package-tier2.outputs.owner }}
+          PLUGIN: ${{ matrix.plugin }}
+          VERSION: ${{ needs.package-tier2.outputs.version }}
+          IS_PRE: ${{ needs.package-tier2.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo "image_name=ghcr.io/${OWNER}/${PLUGIN}"
+            echo "tags<<EOF"
+            echo "ghcr.io/${OWNER}/${PLUGIN}:${VERSION}"
+            if [[ "${IS_PRE}" != "true" ]]; then
+              echo "ghcr.io/${OWNER}/${PLUGIN}:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push multi-arch OCI image (linux/amd64, linux/arm64)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          target: ${{ matrix.plugin }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ needs.package-tier2.outputs.version }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.package-tier2.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=workspace-${{ matrix.plugin }}
+          cache-to: type=gha,mode=max,scope=workspace-${{ matrix.plugin }}
+
+      - name: Attest SLSA build provenance for OCI image
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ steps.tags.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record published OCI digest
+        env:
+          OWNER: ${{ needs.package-tier2.outputs.owner }}
+          PLUGIN: ${{ matrix.plugin }}
+          VERSION: ${{ needs.package-tier2.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "OCI_PUBLISHED ghcr.io/${OWNER}/${PLUGIN}:${VERSION} ${DIGEST}"
+          echo "- \`ghcr.io/${OWNER}/${PLUGIN}:${VERSION}\` -> \`${DIGEST}\`" >> "${GITHUB_STEP_SUMMARY}"
