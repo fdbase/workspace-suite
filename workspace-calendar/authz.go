@@ -28,7 +28,7 @@ func IsOrgAdmin(p extsdk.Principal) bool {
 
 func roleCanWrite(role string) bool {
 	switch strings.ToLower(strings.TrimSpace(role)) {
-	case extsdk.RoleOwner, extsdk.RoleAdmin, extsdk.RoleFDE, extsdk.RoleMember:
+	case extsdk.RoleOwner, extsdk.RoleAdmin, extsdk.RoleFDE, extsdk.RoleMember, "editor", "write":
 		return true
 	default:
 		return false
@@ -37,11 +37,30 @@ func roleCanWrite(role string) bool {
 
 func roleCanRead(role string) bool {
 	switch strings.ToLower(strings.TrimSpace(role)) {
-	case extsdk.RoleOwner, extsdk.RoleAdmin, extsdk.RoleFDE, extsdk.RoleMember, extsdk.RoleViewer, extsdk.RoleChannelPublic:
+	case extsdk.RoleOwner, extsdk.RoleAdmin, extsdk.RoleFDE, extsdk.RoleMember, "editor", "write", extsdk.RoleViewer, "read", extsdk.RoleChannelPublic:
 		return true
 	default:
 		return false
 	}
+}
+
+func publicChannelBoundSpaceID(p extsdk.Principal) string {
+	for _, key := range []string{"public_space_id", "space_id"} {
+		if rawID, ok := p.Attr(key); ok {
+			if sid := strings.TrimSpace(fmt.Sprint(rawID)); sid != "" {
+				return sid
+			}
+		}
+	}
+	return ""
+}
+
+func hasReadScope(p extsdk.Principal) bool {
+	return p.HasScope("space:read") || p.HasScope("space:write") || p.HasScope("read") || p.HasScope("write")
+}
+
+func hasWriteScope(p extsdk.Principal) bool {
+	return p.HasScope("space:write") || p.HasScope("write")
 }
 
 func lookupSpaceRole(p extsdk.Principal, spaceID, spaceSlug string) (string, bool) {
@@ -76,13 +95,11 @@ func CheckSpaceAccess(p extsdk.Principal, spaceID, spaceSlug string, requireWrit
 		if boundSlug := strings.TrimSpace(p.SpaceSlug); boundSlug != "" && strings.TrimSpace(spaceSlug) != "" && !strings.EqualFold(boundSlug, strings.TrimSpace(spaceSlug)) {
 			return fmt.Errorf("%w: public channel principal is restricted to space %q", ErrForbidden, boundSlug)
 		}
-		if rawID, ok := p.Attr("space_id"); ok {
-			if boundID := strings.TrimSpace(fmt.Sprint(rawID)); boundID != "" && strings.TrimSpace(spaceID) != "" && !strings.EqualFold(boundID, strings.TrimSpace(spaceID)) {
-				return fmt.Errorf("%w: public channel principal is restricted to its bound space", ErrForbidden)
-			}
+		if boundID := publicChannelBoundSpaceID(p); boundID != "" && strings.TrimSpace(spaceID) != "" && !strings.EqualFold(boundID, strings.TrimSpace(spaceID)) {
+			return fmt.Errorf("%w: public channel principal is restricted to its bound space", ErrForbidden)
 		}
 		if len(p.SpaceRoles) > 0 {
-			if _, ok := lookupSpaceRole(p, spaceID, spaceSlug); !ok {
+			if sr, ok := lookupSpaceRole(p, spaceID, spaceSlug); !ok || !roleCanRead(sr) {
 				return fmt.Errorf("%w: space access denied", ErrForbidden)
 			}
 		}
@@ -91,10 +108,10 @@ func CheckSpaceAccess(p extsdk.Principal, spaceID, spaceSlug string, requireWrit
 
 	// Enforce explicit scopes when present on the Principal envelope.
 	if len(p.Scopes) > 0 {
-		if requireWrite && !p.HasScope("space:write") {
+		if requireWrite && !hasWriteScope(p) {
 			return fmt.Errorf("%w: missing required scope space:write", ErrForbidden)
 		}
-		if !requireWrite && !p.HasScope("space:read") && !p.HasScope("space:write") {
+		if !requireWrite && !hasReadScope(p) {
 			return fmt.Errorf("%w: missing required scope space:read", ErrForbidden)
 		}
 	}
@@ -233,7 +250,7 @@ func buildReadScope(p extsdk.Principal, reqSpaceID, reqSpaceSlug string, reqSpac
 	if err := RequireAuthenticated(p); err != nil {
 		return accessScope{}, err
 	}
-	if len(p.Scopes) > 0 && !p.HasScope("space:read") && !p.HasScope("space:write") {
+	if len(p.Scopes) > 0 && !hasReadScope(p) {
 		return accessScope{}, fmt.Errorf("%w: missing required scope space:read", ErrForbidden)
 	}
 	if role := strings.TrimSpace(p.Role); role != "" && !roleCanRead(role) {
@@ -284,6 +301,17 @@ func buildReadScope(p extsdk.Principal, reqSpaceID, reqSpaceSlug string, reqSpac
 		return scope, nil
 	}
 
+	if p.IsPublicChannelPrincipal() {
+		if boundID := publicChannelBoundSpaceID(p); boundID != "" {
+			scope.SpaceID = boundID
+			scope.SpaceIDs = []string{boundID}
+			if len(scope.SpaceSlugs) == 0 && strings.TrimSpace(p.SpaceSlug) != "" {
+				scope.SpaceSlugs = []string{strings.TrimSpace(p.SpaceSlug)}
+			}
+			return scope, nil
+		}
+	}
+
 	// Default scoping when caller did not specify space filters.
 	if len(p.SpaceRoles) > 0 && !admin {
 		for k, r := range p.SpaceRoles {
@@ -304,13 +332,6 @@ func buildReadScope(p extsdk.Principal, reqSpaceID, reqSpaceSlug string, reqSpac
 	}
 	if pSlug := strings.TrimSpace(p.SpaceSlug); pSlug != "" && !admin {
 		scope.SpaceSlug = pSlug
-	}
-	if p.IsPublicChannelPrincipal() {
-		if rawID, ok := p.Attr("space_id"); ok {
-			if sid := strings.TrimSpace(fmt.Sprint(rawID)); sid != "" {
-				scope.SpaceID = sid
-			}
-		}
 	}
 	return scope, nil
 }

@@ -182,6 +182,25 @@ WHERE c.contype = 'f'
 	if err != nil || len(crossOrgHits) != 0 {
 		t.Fatalf("cross-org SearchEvents must return 0 hits, err=%v hits=%+v", err, crossOrgHits)
 	}
+	// Blank OrgID with FilterPrivate=true MUST fail closed in PGStore SQL.
+	blankOrgCals, err := store.ListCalendars(ctx, CalendarFilter{OrgID: "", FilterPrivate: true, ViewerUserID: ownerID})
+	if err != nil || len(blankOrgCals) != 0 {
+		t.Fatalf("blank OrgID PG ListCalendars must fail closed, err=%v len=%d", err, len(blankOrgCals))
+	}
+	blankOrgHits, err := store.SearchEvents(ctx, SearchFilter{OrgID: "", Query: "Architecture", FilterPrivate: true, ViewerUserID: ownerID, Limit: 10})
+	if err != nil || len(blankOrgHits) != 0 {
+		t.Fatalf("blank OrgID PG SearchEvents must fail closed, err=%v len=%d", err, len(blankOrgHits))
+	}
+	// Literal '%' in query must be escaped and NOT act as wildcard matching all events.
+	pctHits, err := store.SearchEvents(ctx, SearchFilter{OrgID: orgID, Query: "%", SpaceSlugs: []string{spaceSlug}, FilterPrivate: true, ViewerUserID: ownerID, Limit: 10})
+	if err != nil || len(pctHits) != 0 {
+		t.Fatalf("escaped ILIKE '%%' must return 0 hits when no event contains '%%', err=%v hits=%+v", err, pctHits)
+	}
+	// Empty CalendarIDs in PGStore.FreeBusy MUST return empty (zero cross-calendar leak).
+	fbEmpty, err := store.FreeBusy(ctx, FreeBusyQuery{OrgID: orgID, CalendarIDs: []string{}, Start: t0.Add(-time.Hour), End: t0.Add(4 * time.Hour), Timezone: "UTC"})
+	if err != nil || len(fbEmpty.Calendars) != 0 || len(fbEmpty.MergedBusy) != 0 {
+		t.Fatalf("PGStore.FreeBusy with empty CalendarIDs must return empty, err=%v fb=%+v", err, fbEmpty)
+	}
 
 	// Recurring event + single occurrence override + single delete + this_and_following split in PG17.
 	recEv, err := store.CreateEvent(ctx, Event{

@@ -231,9 +231,82 @@ func TestCalendarSecurityCrossTenantSpacePrivateAndReadOnlyIDOR(t *testing.T) {
 	if !roToolRes.IsError || !strings.Contains(roToolRes.Content, "read-only") {
 		t.Fatalf("expected read-only tool error, got %+v", roToolRes)
 	}
-	// Non-owner member (Bob) MUST NOT be able to unlock a read-only calendar via PATCH.
+	// Non-owner member (Bob) MUST NOT be able to unlock or delete a read-only calendar via PATCH/DELETE.
 	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: bobSameSpace, Method: http.MethodPatch, Path: "/calendars/" + roCal.ID, Body: []byte(`{"is_read_only":false}`)}); res.StatusCode != http.StatusForbidden {
 		t.Fatalf("non-owner member must NOT toggle is_read_only on read-only calendar, got %d", res.StatusCode)
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: bobSameSpace, Method: http.MethodDelete, Path: "/calendars/" + roCal.ID}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-owner member must NOT delete a read-only calendar, got %d", res.StatusCode)
+	}
+
+	// 9. Blocker 1 regression: user with 0 visible calendars calling FreeBusy / FindSlots with omitted calendar_ids MUST NOT leak private/other-space calendars.
+	emptySpaceUser := extsdk.Principal{
+		UserID:     "user-empty",
+		OrgID:      "org-alpha",
+		Role:       extsdk.RoleMember,
+		SpaceRoles: map[string]string{"empty-space": extsdk.RoleMember},
+	}
+	fbEmptyRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: emptySpaceUser,
+		Method:    http.MethodPost,
+		Path:      "/freebusy",
+		Body:      []byte(`{"start":"2026-12-27T00:00:00Z","end":"2026-12-28T00:00:00Z"}`),
+	})
+	if err != nil || fbEmptyRes.StatusCode != http.StatusOK {
+		t.Fatalf("empty-space FreeBusy failed: err=%v res=%+v", err, fbEmptyRes)
+	}
+	var fbEmpty FreeBusyResult
+	_ = json.Unmarshal(fbEmptyRes.Body, &fbEmpty)
+	if len(fbEmpty.Calendars) != 0 || len(fbEmpty.MergedBusy) != 0 {
+		t.Fatalf("FreeBusy with 0 visible calendars MUST NOT leak other calendars/busy spans! got=%+v", fbEmpty)
+	}
+
+	// 10. Blocker 3 regression: extsdk.DerivePublicChannelPrincipal (public_space_id + SpaceRoles["read"] + Scopes["read"]) & "read"/"write" space roles.
+	derivedPub := extsdk.DerivePublicChannelPrincipal(alice, "sp-eng", nil)
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: derivedPub, Method: http.MethodGet, Path: "/calendars"}); res.StatusCode != http.StatusOK {
+		t.Fatalf("DerivePublicChannelPrincipal GET /calendars expected 200, got %d (%s)", res.StatusCode, string(res.Body))
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: derivedPub, Method: http.MethodGet, Path: "/events/" + sharedEv.ID}); res.StatusCode != http.StatusOK {
+		t.Fatalf("DerivePublicChannelPrincipal GET shared event in bound space expected 200, got %d (%s)", res.StatusCode, string(res.Body))
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: derivedPub, Method: http.MethodGet, Path: "/events/" + privEv.ID}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("DerivePublicChannelPrincipal GET private event expected 403, got %d", res.StatusCode)
+	}
+	otherSpaceCal, _ := p.Store().CreateCalendar(ctx, Calendar{
+		OrgID: "org-alpha", SpaceID: "sp-sales", SpaceSlug: "sales", OwnerID: "user-carol",
+		Name: "Sales Shared", Visibility: VisibilityShared,
+	})
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: derivedPub, Method: http.MethodGet, Path: "/calendars/" + otherSpaceCal.ID}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("DerivePublicChannelPrincipal MUST be bound to public_space_id sp-eng, got %d on sp-sales", res.StatusCode)
+	}
+
+	readOnlySpacePrincipal := extsdk.Principal{
+		UserID:     "user-ro-space",
+		OrgID:      "org-alpha",
+		Role:       extsdk.RoleMember,
+		Scopes:     []string{"read"},
+		SpaceRoles: map[string]string{"eng": "read"},
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: readOnlySpacePrincipal, Method: http.MethodGet, Path: "/events/" + sharedEv.ID}); res.StatusCode != http.StatusOK {
+		t.Fatalf("principal with SpaceRoles[eng]=read and Scopes=[read] expected 200 GET, got %d", res.StatusCode)
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: readOnlySpacePrincipal, Method: http.MethodPatch, Path: "/events/" + sharedEv.ID, Body: []byte(`{"title":"No"}`)}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("principal with SpaceRoles[eng]=read expected 403 PATCH, got %d", res.StatusCode)
+	}
+
+	// 11. Blocker 4 regression: blank OrgID principal MUST fail closed on list/search rather than reading across tenants.
+	blankOrgUser := extsdk.Principal{UserID: "user-blank-org", OrgID: "", Role: extsdk.RoleMember}
+	if blankCalsRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: blankOrgUser, Method: http.MethodGet, Path: "/calendars"}); blankCalsRes.StatusCode == http.StatusOK {
+		var payload struct {
+			Calendars []Calendar `json:"calendars"`
+		}
+		_ = json.Unmarshal(blankCalsRes.Body, &payload)
+		if len(payload.Calendars) != 0 {
+			t.Fatalf("blank OrgID principal MUST NOT list org-scoped calendars, got %+v", payload.Calendars)
+		}
+	}
+	if blankSR, err := p.Search(ctx, blankOrgUser, extsdk.SearchQuery{Query: "Sprint"}); err == nil && len(blankSR.Hits) != 0 {
+		t.Fatalf("blank OrgID principal MUST NOT see org-scoped search hits, got %+v", blankSR.Hits)
 	}
 
 	// 8. Export ICS header injection neutralization.

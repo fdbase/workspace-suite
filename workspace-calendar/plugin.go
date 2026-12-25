@@ -682,6 +682,9 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := CheckCalendarAccess(inv.Principal, cur, true); err != nil {
 			return suitekit.ToolErr(err.Error()), nil
 		}
+		if cur.IsReadOnly && !IsOrgAdmin(inv.Principal) && !strings.EqualFold(strings.TrimSpace(cur.OwnerID), strings.TrimSpace(inv.Principal.UserID)) {
+			return suitekit.ToolErr(fmt.Errorf("%w: only calendar owner or org admin can delete a read-only calendar", ErrForbidden).Error()), nil
+		}
 		if cur.Visibility != VisibilityPrivate || !strings.EqualFold(cur.OwnerID, strings.TrimSpace(inv.Principal.UserID)) {
 			return p.requestHITLApproval(
 				ctx, inv, extsdk.RiskL2, cur.SpaceID, cur.SpaceSlug, CalendarURI(cur.SpaceSlug, cur.ID),
@@ -1867,6 +1870,9 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 		case http.MethodDelete:
 			if err := CheckCalendarAccess(req.Principal, cal, true); err != nil {
 				return mapCalendarStoreErr(err), nil
+			}
+			if cal.IsReadOnly && !IsOrgAdmin(req.Principal) && !strings.EqualFold(strings.TrimSpace(cal.OwnerID), strings.TrimSpace(req.Principal.UserID)) {
+				return suitekit.HTTPError(http.StatusForbidden, "forbidden", "only calendar owner or org admin can delete a read-only calendar"), nil
 			}
 			if err := p.store.DeleteCalendar(ctx, cal.ID); err != nil {
 				return mapCalendarStoreErr(err), nil

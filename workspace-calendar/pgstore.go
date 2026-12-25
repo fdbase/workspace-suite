@@ -223,7 +223,15 @@ WHERE calendar_id = $1::uuid AND deleted_at IS NULL`, id); err != nil {
 	return tx.Commit(ctx)
 }
 
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
 func (s *PGStore) ListCalendars(ctx context.Context, filter CalendarFilter) ([]Calendar, error) {
+	if filter.FilterPrivate && strings.TrimSpace(filter.OrgID) == "" {
+		return []Calendar{}, nil
+	}
 	if filter.OrgID != "" && !suitekit.IsUUID(filter.OrgID) {
 		return []Calendar{}, nil
 	}
@@ -1127,6 +1135,9 @@ UPDATE app_workspace_calendar.calendar_events SET recurrence_horizon_until = $2 
 }
 
 func (s *PGStore) ListEvents(ctx context.Context, filter EventFilter) ([]Event, error) {
+	if filter.FilterPrivate && strings.TrimSpace(filter.OrgID) == "" {
+		return []Event{}, nil
+	}
 	if filter.OrgID != "" && !suitekit.IsUUID(filter.OrgID) {
 		return []Event{}, nil
 	}
@@ -1150,6 +1161,8 @@ func (s *PGStore) ListEvents(ctx context.Context, filter EventFilter) ([]Event, 
 	if limit <= 0 {
 		limit = 200
 	}
+	qText := strings.TrimSpace(filter.Query)
+	likePat := "%" + escapeLikePattern(qText) + "%"
 
 	var (
 		rows pgx.Rows
@@ -1171,18 +1184,18 @@ WHERE e.deleted_at IS NULL
   )
   AND ($6 = '' OR e.calendar_id = NULLIF($6, '')::uuid)
   AND (COALESCE(cardinality($7::uuid[]), 0) = 0 OR e.calendar_id = ANY($7::uuid[]))
-  AND ($8 = '' OR e.title ILIKE '%%' || $8 || '%%' OR e.description ILIKE '%%' || $8 || '%%' OR e.location ILIKE '%%' || $8 || '%%')
-  AND ($9::timestamptz IS NULL OR e.end_utc >= $9::timestamptz)
-  AND ($10::timestamptz IS NULL OR e.start_utc <= $10::timestamptz)
-  AND ($11::boolean OR (NOT e.is_cancelled AND e.status <> 'cancelled'))
-  AND (NOT $12::boolean OR c.visibility <> 'private' OR $13::boolean OR ($14 <> '' AND c.owner_id = NULLIF($14, '')::uuid))
+  AND ($8 = '' OR e.title ILIKE $9 ESCAPE '\' OR e.description ILIKE $9 ESCAPE '\' OR e.location ILIKE $9 ESCAPE '\')
+  AND ($10::timestamptz IS NULL OR e.end_utc >= $10::timestamptz)
+  AND ($11::timestamptz IS NULL OR e.start_utc <= $11::timestamptz)
+  AND ($12::boolean OR (NOT e.is_cancelled AND e.status <> 'cancelled'))
+  AND (NOT $13::boolean OR c.visibility <> 'private' OR $14::boolean OR ($15 <> '' AND c.owner_id = NULLIF($15, '')::uuid))
 ORDER BY e.start_utc ASC
-LIMIT $15`, s.eventSelectColumns("e"))
+LIMIT $16`, s.eventSelectColumns("e"))
 		rows, err = s.pool.Query(ctx, q,
 			filter.OrgID, filter.SpaceSlug, filter.SpaceID,
 			spaceSlugs, spaceUUIDs,
 			filter.CalendarID, calUUIDs,
-			filter.Query, filter.FromUTC, filter.ToUTC,
+			qText, likePat, filter.FromUTC, filter.ToUTC,
 			filter.IncludeCancelled, filter.FilterPrivate, filter.ViewerIsAdmin, viewerUUID, limit,
 		)
 	} else {
@@ -1196,17 +1209,17 @@ WHERE e.deleted_at IS NULL
   AND (COALESCE(cardinality($3::uuid[]), 0) = 0 OR e.space_id = ANY($3::uuid[]))
   AND ($4 = '' OR e.calendar_id = NULLIF($4, '')::uuid)
   AND (COALESCE(cardinality($5::uuid[]), 0) = 0 OR e.calendar_id = ANY($5::uuid[]))
-  AND ($6 = '' OR e.title ILIKE '%%' || $6 || '%%' OR e.description ILIKE '%%' || $6 || '%%' OR e.location ILIKE '%%' || $6 || '%%')
-  AND ($7::timestamptz IS NULL OR e.end_utc >= $7::timestamptz)
-  AND ($8::timestamptz IS NULL OR e.start_utc <= $8::timestamptz)
-  AND ($9::boolean OR (NOT e.is_cancelled AND e.status <> 'cancelled'))
-  AND (NOT $10::boolean OR c.visibility <> 'private' OR $11::boolean OR ($12 <> '' AND c.owner_id = NULLIF($12, '')::uuid))
+  AND ($6 = '' OR e.title ILIKE $7 ESCAPE '\' OR e.description ILIKE $7 ESCAPE '\' OR e.location ILIKE $7 ESCAPE '\')
+  AND ($8::timestamptz IS NULL OR e.end_utc >= $8::timestamptz)
+  AND ($9::timestamptz IS NULL OR e.start_utc <= $9::timestamptz)
+  AND ($10::boolean OR (NOT e.is_cancelled AND e.status <> 'cancelled'))
+  AND (NOT $11::boolean OR c.visibility <> 'private' OR $12::boolean OR ($13 <> '' AND c.owner_id = NULLIF($13, '')::uuid))
 ORDER BY e.start_utc ASC
-LIMIT $13`, s.eventSelectColumns("e"))
+LIMIT $14`, s.eventSelectColumns("e"))
 		rows, err = s.pool.Query(ctx, q,
 			filter.OrgID, filter.SpaceID, spaceUUIDs,
 			filter.CalendarID, calUUIDs,
-			filter.Query, filter.FromUTC, filter.ToUTC,
+			qText, likePat, filter.FromUTC, filter.ToUTC,
 			filter.IncludeCancelled, filter.FilterPrivate, filter.ViewerIsAdmin, viewerUUID, limit,
 		)
 	}
@@ -1380,6 +1393,9 @@ WHERE e.deleted_at IS NULL
 }
 
 func (s *PGStore) SearchEvents(ctx context.Context, filter SearchFilter) ([]Event, error) {
+	if filter.FilterPrivate && strings.TrimSpace(filter.OrgID) == "" {
+		return []Event{}, nil
+	}
 	if filter.OrgID != "" && !suitekit.IsUUID(filter.OrgID) {
 		return []Event{}, nil
 	}
@@ -1394,7 +1410,7 @@ func (s *PGStore) SearchEvents(ctx context.Context, filter SearchFilter) ([]Even
 	spaceUUIDs := filterUUIDs(filter.SpaceIDs)
 	viewerUUID := optionalUUID(filter.ViewerUserID)
 	qText := strings.TrimSpace(filter.Query)
-	likePat := "%" + qText + "%"
+	likePat := "%" + escapeLikePattern(qText) + "%"
 
 	var (
 		rows pgx.Rows
@@ -1418,9 +1434,9 @@ WHERE e.deleted_at IS NULL
   AND (
     $7 = ''
     OR to_tsvector('simple', coalesce(e.title,'') || ' ' || coalesce(e.description,'') || ' ' || coalesce(e.location,'')) @@ plainto_tsquery('simple', $7)
-    OR e.title ILIKE $8
-    OR e.description ILIKE $8
-    OR e.location ILIKE $8
+    OR e.title ILIKE $8 ESCAPE '\'
+    OR e.description ILIKE $8 ESCAPE '\'
+    OR e.location ILIKE $8 ESCAPE '\'
   )
 ORDER BY e.updated_at DESC
 LIMIT $9`, s.eventSelectColumns("e"))
@@ -1443,9 +1459,9 @@ WHERE e.deleted_at IS NULL
   AND (
     $6 = ''
     OR to_tsvector('simple', coalesce(e.title,'') || ' ' || coalesce(e.description,'') || ' ' || coalesce(e.location,'')) @@ plainto_tsquery('simple', $6)
-    OR e.title ILIKE $7
-    OR e.description ILIKE $7
-    OR e.location ILIKE $7
+    OR e.title ILIKE $7 ESCAPE '\'
+    OR e.description ILIKE $7 ESCAPE '\'
+    OR e.location ILIKE $7 ESCAPE '\'
   )
 ORDER BY e.updated_at DESC
 LIMIT $8`, s.eventSelectColumns("e"))
@@ -1483,6 +1499,15 @@ func (s *PGStore) FreeBusy(ctx context.Context, query FreeBusyQuery) (*FreeBusyR
 	}
 	start := query.Start.UTC()
 	end := query.End.UTC()
+	if len(query.CalendarIDs) == 0 {
+		return &FreeBusyResult{
+			Start:      start,
+			End:        end,
+			Timezone:   resolvedTZ,
+			Calendars:  map[string][]BusyInterval{},
+			MergedBusy: []BusyInterval{},
+		}, nil
+	}
 	occs, err := s.ListOccurrences(ctx, EventFilter{
 		OrgID:       query.OrgID,
 		CalendarIDs: query.CalendarIDs,

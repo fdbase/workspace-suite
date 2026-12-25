@@ -531,6 +531,9 @@ func (m *MemoryStore) ListCalendars(_ context.Context, filter CalendarFilter) ([
 }
 
 func calendarMatchesFilter(cal Calendar, filter CalendarFilter) bool {
+	if filter.FilterPrivate && strings.TrimSpace(filter.OrgID) == "" && cal.OrgID != "" {
+		return false
+	}
 	if filter.OrgID != "" && cal.OrgID != "" && !strings.EqualFold(cal.OrgID, filter.OrgID) {
 		return false
 	}
@@ -1231,6 +1234,15 @@ func (m *MemoryStore) FreeBusy(ctx context.Context, query FreeBusyQuery) (*FreeB
 	}
 	start := query.Start.UTC()
 	end := query.End.UTC()
+	if len(query.CalendarIDs) == 0 {
+		return &FreeBusyResult{
+			Start:      start,
+			End:        end,
+			Timezone:   resolvedTZ,
+			Calendars:  map[string][]BusyInterval{},
+			MergedBusy: []BusyInterval{},
+		}, nil
+	}
 	occs, err := m.ListOccurrences(ctx, EventFilter{
 		OrgID:       query.OrgID,
 		CalendarIDs: query.CalendarIDs,
