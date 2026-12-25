@@ -1,0 +1,128 @@
+name: Workspace Suite CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Go Vet, Race Tests, Static Build, Manifest & Tier 2 Packaging Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOPROXY: https://proxy.golang.org,direct
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+
+      - name: Setup Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore & save unified Go cache (GOMODCACHE + GOCACHE)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Hygiene, workflow YAML, SHA-pin & manifest gate
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*replace[[:space:]]' go.mod; then
+            echo "ERROR: go.mod must not contain local replace directives" >&2
+            exit 1
+          fi
+          bash -n scripts/pack-all.sh
+          python3 - <<'PY'
+          import pathlib, re, yaml
+          uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"#\s]+)['\"]?(?:\s+#.*)?$")
+          sha_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
+          for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              text = path.read_text(encoding="utf-8")
+              data = yaml.safe_load(text)
+              assert isinstance(data, dict) and data, f"Empty/invalid YAML: {path}"
+              assert "permissions" in data, f"Missing top-level permissions: {path}"
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  s = line.strip()
+                  if not s or s.startswith("#"):
+                      continue
+                  m = uses_re.match(line)
+                  if m and not m.group(1).startswith(("./", "docker://")):
+                      assert sha_re.match(m.group(1)), f"{path}:{lineno}: action not SHA-pinned: {m.group(1)}"
+              print(f"YAML+SHA OK: {path}")
+          PY
+          python3 scripts/validate_manifests.py
+
+      - name: Go vet & test suite (fast on PR, full -race on main/dispatch)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go vet ./...
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            go test -p 4 ./...
+          else
+            go test -race -count=1 ./...
+          fi
+
+      - name: Static build all 4 Workspace Suite sidecar binaries
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          for slug in workspace-calendar workspace-meetings workspace-projects workspace-hub-chat; do
+            CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "bin/${slug}" "./${slug}/cmd"
+          done
+
+      - name: Tier 2 .fdbpkg smoke & determinism gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
+          else
+            bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1 &
+            p1=$!
+            bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run2 &
+            p2=$!
+            wait "$p1"
+            wait "$p2"
+            diff -u dist-run1/SHA256SUMS.txt dist-run2/SHA256SUMS.txt
+          fi
+          python3 - <<'PY'
+          import hashlib, json, pathlib, tarfile
+
+          out_dir = pathlib.Path("dist-run1")
+          pkgs = sorted(out_dir.glob("*.fdbpkg"))
+          assert len(pkgs) == 4, f"Expected 4 .fdbpkg archives, got {len(pkgs)}"
+          for pkg in pkgs:
+              with tarfile.open(pkg, "r:gz") as tf:
+                  names = set(tf.getnames())
+                  for req in ("checksums.json", "fdbase-extension.json", "icon.svg", "README.md", "README.zh-CN.md", "LICENSE", "NOTICE", "migrations/0001_init.sql"):
+                      assert req in names, f"{pkg.name}: missing {req}"
+                  sums = json.loads(tf.extractfile("checksums.json").read().decode("utf-8"))
+                  assert sums["algorithm"] == "sha256"
+                  for rel, expected in sums["files"].items():
+                      actual = hashlib.sha256(tf.extractfile(rel).read()).hexdigest()
+                      assert actual == expected, f"{pkg.name}:{rel} checksum mismatch"
+                  print(f"VERIFIED {pkg.name} ({len(sums['files'])} files, {pkg.stat().st_size} bytes)")
+          PY
+          rm -rf dist-run1 dist-run2

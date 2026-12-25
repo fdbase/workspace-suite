@@ -1,0 +1,122 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.workspace-hub-chat",
+  "slug": "workspace-hub-chat",
+  "version": "0.9.0",
+  "name": {
+    "en": "Workspace Hub Chat",
+    "zh-CN": "协作频道与编排室"
+  },
+  "description": {
+    "en": "Team channels, DMs, thread read cursors, and multi-agent rooms powered by FDBase Headless Agent Run API.",
+    "zh-CN": "面向 FDBase 空间的多人频道、私聊、未读游标与多 Agent 编排室插件，通过无头推理接口安全触发 AI 回复。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_workspace_hub_chat",
+    "migrationsDir": "migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "host_api_url": {
+        "type": "string",
+        "default": "http://fdbase:8080",
+        "title": "FDBase Host API URL",
+        "description": "Internal base URL of fdbased for invoking the Headless Agent Run API."
+      },
+      "host_api_token": {
+        "type": "string",
+        "title": "Headless Agent Run API Token",
+        "description": "Scoped service token used to invoke fdbased Headless Agent Run API, managed by FDBase Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "enforce_dec20_public_guard": {
+        "type": "boolean",
+        "default": true,
+        "title": "Enforce DECISIONS #20 Public Channel Guard",
+        "description": "Always narrow public #channel visibility to the minimal space intersection even for owners/admins."
+      }
+    }
+  },
+  "provides": [
+    "fdb.tool.provider",
+    "fdb.search.provider",
+    "fdb.resource.resolver",
+    "cap.workspace.hub-chat/v1"
+  ],
+  "events": {
+    "subscribes": [
+      "space.deleted",
+      "agent.run.finished"
+    ],
+    "emits": [
+      "conv.message.created",
+      "conv.channel.created",
+      "conv.agent.mentioned",
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "workspace-hub-chat-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Hub Chat",
+        "zh-CN": "协作频道"
+      },
+      "icon": "message-square",
+      "path": "/workspace/hub-chat",
+      "order": 10,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "workspace-hub-chat-view",
+      "slot": "view.route",
+      "title": {
+        "en": "Workspace Hub Chat",
+        "zh-CN": "协作频道与编排室"
+      },
+      "path": "/workspace/hub-chat",
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "workspace-hub-chat-drawer",
+      "slot": "resource.drawer",
+      "title": {
+        "en": "Conversation Thread",
+        "zh-CN": "会话详情"
+      },
+      "uri_pattern": "fdb://*/workspace-hub-chat/conversation/*",
+      "order": 10,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ]
+}

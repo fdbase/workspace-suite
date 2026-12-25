@@ -1,0 +1,128 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.workspace-projects",
+  "slug": "workspace-projects",
+  "version": "0.9.0",
+  "name": {
+    "en": "Workspace Projects",
+    "zh-CN": "协作项目"
+  },
+  "description": {
+    "en": "Project spaces, private membership, polymorphic fdb:// links, governed project memory, and AI context packs.",
+    "zh-CN": "面向 FDBase 空间的项目管理、私有成员权限、多态 fdb:// 关联、受控项目记忆与 AI 上下文包插件。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_workspace_projects",
+    "migrationsDir": "migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_context_budget": {
+        "type": "integer",
+        "default": 32000,
+        "minimum": 1024,
+        "maximum": 200000,
+        "title": "Default Context Pack Budget",
+        "description": "Default prompt context budget (in LLM tokens) used when assembling deterministic project context packs."
+      },
+      "auto_stale_on_source_change": {
+        "type": "boolean",
+        "default": true,
+        "title": "Mark Memory Stale on Source Change",
+        "description": "Automatically mark active project memory stale when a referenced fdb:// resource emits resource.upserted or resource.deleted."
+      }
+    }
+  },
+  "provides": [
+    "fdb.tool.provider",
+    "fdb.search.provider",
+    "fdb.resource.resolver",
+    "fdb.context.provider",
+    "cap.workspace.projects/v1"
+  ],
+  "events": {
+    "subscribes": [
+      "space.deleted",
+      "resource.upserted",
+      "resource.deleted"
+    ],
+    "emits": [
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "workspace-projects-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Projects",
+        "zh-CN": "项目"
+      },
+      "icon": "folder-kanban",
+      "path": "/workspace/projects",
+      "order": 20,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "workspace-projects-view",
+      "slot": "view.route",
+      "title": {
+        "en": "Workspace Projects",
+        "zh-CN": "协作项目"
+      },
+      "path": "/workspace/projects",
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "workspace-projects-drawer",
+      "slot": "resource.drawer",
+      "title": {
+        "en": "Project Overview",
+        "zh-CN": "项目详情"
+      },
+      "uri_pattern": "fdb://*/workspace-projects/project/*",
+      "order": 20,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "workspace-projects-context",
+      "slot": "hub.contextProvider",
+      "title": {
+        "en": "Project Context Pack",
+        "zh-CN": "项目上下文包"
+      },
+      "order": 10,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ]
+}

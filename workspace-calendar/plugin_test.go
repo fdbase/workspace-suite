@@ -1,0 +1,198 @@
+package calendar
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+)
+
+func TestCalendarManifestAndSchemaIsolation(t *testing.T) {
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin failed: %v", err)
+	}
+	defer p.Close()
+
+	m := p.Manifest()
+	if m.Slug != DefaultSlug || m.Storage == nil || m.Storage.SchemaName != SchemaName {
+		t.Fatalf("unexpected manifest metadata: %+v", m)
+	}
+	if !strings.Contains(embeddedMigrationSQL, "CREATE SCHEMA IF NOT EXISTS app_workspace_calendar") {
+		t.Fatalf("migration must create isolated app_workspace_calendar schema")
+	}
+	for _, forbidden := range []string{"REFERENCES organizations", "REFERENCES spaces", "REFERENCES users", "REFERENCES public."} {
+		if strings.Contains(embeddedMigrationSQL, forbidden) {
+			t.Fatalf("migration contains forbidden cross-public FK %q", forbidden)
+		}
+	}
+}
+
+func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore()
+	p, err := NewPlugin(Config{Store: mem})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	principal := extsdk.Principal{UserID: "user-1", OrgID: "org-1", Role: extsdk.RoleMember}
+	calArgs, _ := json.Marshal(map[string]any{
+		"space_slug": "eng",
+		"space_id":   "sp-eng",
+		"name":       "Engineering Sync",
+		"timezone":   "Asia/Shanghai",
+	})
+	calRes, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolCreateCalendar,
+		Arguments: calArgs,
+		Principal: principal,
+		SpaceSlug: "eng",
+	})
+	if err != nil || calRes.IsError {
+		t.Fatalf("create calendar failed: err=%v res=%+v", err, calRes)
+	}
+	var cal Calendar
+	if err := json.Unmarshal(calRes.Data, &cal); err != nil {
+		t.Fatalf("unmarshal calendar: %v", err)
+	}
+
+	start := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	evArgs, _ := json.Marshal(map[string]any{
+		"calendar_id": cal.ID,
+		"title":       "Weekly Architecture Review, Q4",
+		"description": "Review ADR-0006\nPlan B rollout",
+		"location":    "Room 301; Floor 3",
+		"start_utc":   start,
+		"end_utc":     end,
+	})
+	evRes, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolCreateEvent,
+		Arguments: evArgs,
+		Principal: principal,
+		SpaceSlug: "eng",
+	})
+	if err != nil || evRes.IsError {
+		t.Fatalf("create event failed: err=%v res=%+v", err, evRes)
+	}
+	var ev Event
+	if err := json.Unmarshal(evRes.Data, &ev); err != nil {
+		t.Fatalf("unmarshal event: %v", err)
+	}
+	if mem.OutboxLen() != 1 {
+		t.Fatalf("expected 1 outbox entry, got %d", mem.OutboxLen())
+	}
+
+	// Resolve fdb://<space>/workspace-calendar/event/<id>
+	uri := EventURI("eng", ev.ID)
+	resolved, err := p.ResolveResource(ctx, principal, uri)
+	if err != nil {
+		t.Fatalf("ResolveResource(%q) failed: %v", uri, err)
+	}
+	if resolved.Title != ev.Title || resolved.Provider != DefaultSlug || resolved.Kind != "event" {
+		t.Fatalf("unexpected resolved resource: %+v", resolved)
+	}
+
+	// Search
+	sr, err := p.Search(ctx, principal, extsdk.SearchQuery{Query: "Architecture", SpaceSlugs: []string{"eng"}})
+	if err != nil || len(sr.Hits) != 1 || sr.Hits[0].URI != uri {
+		t.Fatalf("unexpected search response: err=%v res=%+v", err, sr)
+	}
+
+	// ICS Export over HTTP
+	httpRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: principal,
+		Method:    http.MethodGet,
+		Path:      "/calendars/" + cal.ID + "/export.ics",
+	})
+	if err != nil || httpRes.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP ICS export failed: err=%v res=%+v", err, httpRes)
+	}
+	var icsBody string
+	if err := json.Unmarshal(httpRes.Body, &icsBody); err != nil {
+		t.Fatalf("unmarshal ICS body: %v", err)
+	}
+	for _, want := range []string{
+		"BEGIN:VCALENDAR\r\n",
+		"BEGIN:VEVENT\r\n",
+		`SUMMARY:Weekly Architecture Review\, Q4`,
+		`LOCATION:Room 301\; Floor 3`,
+		`DESCRIPTION:Review ADR-0006\nPlan B rollout`,
+		"END:VCALENDAR\r\n",
+	} {
+		if !strings.Contains(icsBody, want) {
+			t.Fatalf("ICS export missing %q:\n%s", want, icsBody)
+		}
+	}
+
+	// Update & Delete via HTTP
+	patchBody, _ := json.Marshal(map[string]any{"title": "Updated Review"})
+	updRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: principal,
+		Method:    http.MethodPatch,
+		Path:      "/events/" + ev.ID,
+		Body:      patchBody,
+	})
+	if err != nil || updRes.StatusCode != http.StatusOK {
+		t.Fatalf("update event failed: err=%v res=%+v", err, updRes)
+	}
+
+	// Space deleted CloudEvent purges all space data
+	evtData, _ := json.Marshal(map[string]string{"space_id": "sp-eng", "space_slug": "eng"})
+	if err := p.HandleEvent(ctx, &extsdk.DomainEvent{
+		Type: extsdk.EventSpaceDeleted,
+		Data: evtData,
+	}); err != nil {
+		t.Fatalf("HandleEvent space.deleted failed: %v", err)
+	}
+	calsAfter, _ := mem.ListCalendars(ctx, "eng")
+	evsAfter, _ := mem.ListEvents(ctx, EventFilter{SpaceSlug: "eng"})
+	if len(calsAfter) != 0 || len(evsAfter) != 0 {
+		t.Fatalf("expected space.deleted to purge calendars & events, got cals=%d evs=%d", len(calsAfter), len(evsAfter))
+	}
+}
+
+func TestCalendarConcurrentRace(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	cal, err := p.Store().CreateCalendar(ctx, Calendar{SpaceSlug: "ops", Name: "Ops"})
+	if err != nil {
+		t.Fatalf("CreateCalendar: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	base := time.Now().UTC().Truncate(time.Second)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ev, err := p.Store().CreateEvent(ctx, Event{
+				CalendarID: cal.ID,
+				SpaceSlug:  "ops",
+				Title:      "Shift",
+				StartUTC:   base.Add(time.Duration(idx) * time.Hour),
+				EndUTC:     base.Add(time.Duration(idx+1) * time.Hour),
+			})
+			if err != nil {
+				t.Errorf("concurrent create event: %v", err)
+				return
+			}
+			_, _ = p.Search(ctx, extsdk.Principal{}, extsdk.SearchQuery{Query: "Shift", SpaceSlugs: []string{"ops"}})
+			_, _ = p.ResolveResource(ctx, extsdk.Principal{}, EventURI("ops", ev.ID))
+		}(i)
+	}
+	wg.Wait()
+}
