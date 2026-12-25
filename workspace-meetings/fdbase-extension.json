@@ -88,8 +88,7 @@
   ],
   "events": {
     "subscribes": [
-      "space.deleted",
-      "approval.decided"
+      "space.deleted"
     ],
     "emits": [
       "resource.upserted",
