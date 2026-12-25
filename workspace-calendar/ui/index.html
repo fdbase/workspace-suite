@@ -18,6 +18,8 @@
           <button type="button" class="tone-tab" id="tab-week" role="tab" aria-selected="true">Week</button>
           <button type="button" class="tone-tab" id="tab-month" role="tab" aria-selected="false">Month</button>
         </div>
+        <button type="button" class="tone-btn" id="btn-find-slots">Find Slots</button>
+        <button type="button" class="tone-btn" id="btn-import-ics">Import .ics</button>
         <button type="button" class="tone-btn" id="btn-export-ics">Export .ics</button>
         <button type="button" class="tone-btn tone-btn-primary" id="btn-new-event">New Event</button>
       </div>
@@ -37,6 +39,14 @@
           <div class="tone-field">
             <label class="tone-label" for="cal-tz" id="lbl-cal-tz">Timezone</label>
             <input class="tone-input" id="cal-tz" type="text" value="UTC">
+          </div>
+          <div class="tone-field">
+            <label class="tone-label" for="cal-visibility" id="lbl-cal-vis">Visibility</label>
+            <select class="tone-input" id="cal-visibility">
+              <option value="shared">shared</option>
+              <option value="private">private</option>
+              <option value="public">public</option>
+            </select>
           </div>
           <div class="tone-inline">
             <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-save-cal">Create</button>
@@ -71,6 +81,19 @@
               <label class="tone-label" for="ev-end" id="lbl-ev-end">End</label>
               <input class="tone-input" id="ev-end" type="datetime-local" required>
             </div>
+            <div class="tone-field">
+              <label class="tone-label" for="ev-rrule" id="lbl-ev-rrule">Recurrence (RRULE)</label>
+              <select class="tone-input" id="ev-rrule">
+                <option value="">None</option>
+                <option value="FREQ=DAILY">Daily</option>
+                <option value="FREQ=WEEKLY">Weekly</option>
+                <option value="FREQ=MONTHLY">Monthly</option>
+              </select>
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="ev-conf" id="lbl-ev-conf">Conference URL</label>
+              <input class="tone-input" id="ev-conf" type="url" placeholder="meet.example.com/room">
+            </div>
           </div>
           <div class="tone-field">
             <label class="tone-label" for="ev-desc" id="lbl-ev-desc">Description</label>
@@ -80,6 +103,41 @@
             <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-event">Save Event</button>
           </div>
         </form>
+
+        <form id="import-ics-form" class="tone-panel tone-hidden" novalidate>
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-import-ics">Import RFC 5545 (.ics)</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-close-import">Close</button>
+          </div>
+          <div class="tone-field">
+            <label class="tone-label" for="ics-import-input" id="lbl-import-content">iCalendar Payload</label>
+            <textarea class="tone-textarea" id="ics-import-input" rows="5" placeholder="BEGIN:VCALENDAR..."></textarea>
+          </div>
+          <div class="tone-inline">
+            <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-import">Import</button>
+          </div>
+        </form>
+
+        <section id="slots-panel" class="tone-panel tone-hidden" aria-label="Find Available Slots">
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-slots-title">Available Meeting Slots</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-close-slots">Close</button>
+          </div>
+          <form id="slots-form" class="tone-form-grid" novalidate>
+            <div class="tone-field">
+              <label class="tone-label" for="slots-duration" id="lbl-slots-dur">Duration (min)</label>
+              <input class="tone-input" id="slots-duration" type="number" min="5" max="480" value="30">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="slots-tz" id="lbl-slots-tz">Timezone</label>
+              <input class="tone-input" id="slots-tz" type="text" value="UTC">
+            </div>
+            <div class="tone-inline">
+              <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-run-slots">Search Slots</button>
+            </div>
+          </form>
+          <div class="tone-stack" id="slots-list"></div>
+        </section>
 
         <section id="ics-panel" class="tone-panel tone-hidden" aria-label="ICS Export">
           <div class="tone-panel-header">
