@@ -153,3 +153,87 @@ func TestProjectsLifecycleMemoryContextPackAndPrivateACL(t *testing.T) {
 		t.Fatalf("expected project purged after space.deleted, got %v", err)
 	}
 }
+
+func TestProjectsPrivateSubresourceAndToolIDORGuard(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	alice := extsdk.Principal{UserID: "u-alice", OrgID: "org-1", Role: extsdk.RoleMember}
+	attacker := extsdk.Principal{UserID: "u-attacker", OrgID: "org-1", Role: extsdk.RoleMember}
+
+	proj, err := p.Store().CreateProject(ctx, Project{
+		OrgID:      "org-1",
+		SpaceID:    "sp-sec",
+		SpaceSlug:  "sec",
+		Name:       "Confidential Deal",
+		Visibility: "private",
+		OwnerID:    alice.UserID,
+	})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mem, err := p.Store().ProposeMemory(ctx, ProjectMemory{
+		ProjectID:  proj.ID,
+		Kind:       "decision",
+		Title:      "Pricing Cap",
+		ContentMD:  "Max discount 10%",
+		ProposedBy: alice.UserID,
+	})
+	if err != nil {
+		t.Fatalf("ProposeMemory: %v", err)
+	}
+	if mem.SourceLinks == nil {
+		t.Fatalf("expected non-nil empty SourceLinks slice for PG JSONB safety")
+	}
+
+	// All HTTP subroutes must return 403 Forbidden for non-member attacker
+	httpCases := []wireclient.HTTPInvokeParams{
+		{Principal: attacker, Method: http.MethodGet, Path: "/projects/" + proj.ID + "/members"},
+		{Principal: attacker, Method: http.MethodPost, Path: "/projects/" + proj.ID + "/members", Body: json.RawMessage(`{"user_id":"u-attacker","role":"owner"}`)},
+		{Principal: attacker, Method: http.MethodGet, Path: "/projects/" + proj.ID + "/links"},
+		{Principal: attacker, Method: http.MethodPost, Path: "/projects/" + proj.ID + "/links", Body: json.RawMessage(`{"target_uri":"fdb://sec/kb/doc/x"}`)},
+		{Principal: attacker, Method: http.MethodGet, Path: "/projects/" + proj.ID + "/memory"},
+		{Principal: attacker, Method: http.MethodPost, Path: "/projects/" + proj.ID + "/memory", Body: json.RawMessage(`{"title":"Inject","content_md":"bad"}`)},
+		{Principal: attacker, Method: http.MethodPost, Path: "/projects/" + proj.ID + "/memory/" + mem.ID + "/approve"},
+	}
+	for _, tc := range httpCases {
+		res, err := p.HandleHTTP(ctx, tc)
+		if err != nil {
+			t.Fatalf("HandleHTTP(%s %s) error: %v", tc.Method, tc.Path, err)
+		}
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("IDOR VIOLATION: %s %s returned HTTP %d, expected 403", tc.Method, tc.Path, res.StatusCode)
+		}
+	}
+
+	// All 4 mutating tools must reject non-member attacker
+	toolCases := []extsdk.ToolInvocation{
+		{ToolName: ToolAddMember, Principal: attacker, Arguments: json.RawMessage(`{"project_id":"` + proj.ID + `","user_id":"u-attacker","role":"owner"}`)},
+		{ToolName: ToolAddLink, Principal: attacker, Arguments: json.RawMessage(`{"project_id":"` + proj.ID + `","target_uri":"fdb://sec/kb/doc/x"}`)},
+		{ToolName: ToolProposeMemory, Principal: attacker, Arguments: json.RawMessage(`{"project_id":"` + proj.ID + `","title":"Inject","content_md":"bad"}`)},
+		{ToolName: ToolApproveMemory, Principal: attacker, Arguments: json.RawMessage(`{"project_id":"` + proj.ID + `","memory_id":"` + mem.ID + `"}`)},
+	}
+	for _, inv := range toolCases {
+		res, err := p.ExecuteTool(ctx, inv)
+		if err != nil {
+			t.Fatalf("ExecuteTool(%s) unexpected error: %v", inv.ToolName, err)
+		}
+		if !res.IsError {
+			t.Fatalf("IDOR VIOLATION: tool %s succeeded for non-member attacker: %+v", inv.ToolName, res)
+		}
+	}
+
+	// Verify attacker was never added as member and memory remains proposed
+	isMem, _ := p.Store().IsMember(ctx, proj.ID, attacker.UserID)
+	if isMem {
+		t.Fatalf("IDOR VIOLATION: attacker escalated into project_members")
+	}
+	activeMems, _ := p.Store().ListMemories(ctx, proj.ID, "active")
+	if len(activeMems) != 0 {
+		t.Fatalf("IDOR VIOLATION: attacker approved private memory")
+	}
+}

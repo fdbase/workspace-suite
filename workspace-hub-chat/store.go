@@ -452,6 +452,9 @@ func (m *MemoryStore) CompleteRunMessage(_ context.Context, runID, contentMD, st
 }
 
 func (m *MemoryStore) MarkRead(_ context.Context, conversationID, userID string, lastReadSeq int64, rootMessageID int64) (int64, error) {
+	if strings.TrimSpace(userID) == "" {
+		return 0, fmt.Errorf("%w: user_id is required", ErrInvalidInput)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.conversations[conversationID]
@@ -850,11 +853,14 @@ RETURNING id::text, last_read_seq, joined_at`
 }
 
 func (s *PGStore) IsParticipant(ctx context.Context, conversationID, userID string) (bool, error) {
+	if strings.TrimSpace(userID) == "" {
+		return false, nil
+	}
 	const q = `
 SELECT EXISTS (
-  SELECT 1 FROM app_workspace_hub_chat.conversations WHERE id = $1::uuid AND owner_id = $2::uuid
+  SELECT 1 FROM app_workspace_hub_chat.conversations WHERE id = $1::uuid AND owner_id = NULLIF($2, '')::uuid
   UNION ALL
-  SELECT 1 FROM app_workspace_hub_chat.conversation_participants WHERE conversation_id = $1::uuid AND subject_type = 'user' AND subject_id = $2::uuid AND status <> 'left'
+  SELECT 1 FROM app_workspace_hub_chat.conversation_participants WHERE conversation_id = $1::uuid AND subject_type = 'user' AND subject_id = NULLIF($2, '')::uuid AND status <> 'left'
 )`
 	var ok bool
 	if err := s.pool.QueryRow(ctx, q, conversationID, userID).Scan(&ok); err != nil {
@@ -966,6 +972,9 @@ RETURNING id, conversation_id::text, seq, sender_type, message_kind, content_md,
 }
 
 func (s *PGStore) MarkRead(ctx context.Context, conversationID, userID string, lastReadSeq int64, rootMessageID int64) (int64, error) {
+	if strings.TrimSpace(userID) == "" {
+		return 0, fmt.Errorf("%w: user_id is required", ErrInvalidInput)
+	}
 	c, err := s.GetConversation(ctx, conversationID)
 	if err != nil {
 		return 0, err
@@ -1005,7 +1014,7 @@ func (s *PGStore) GetUnreadCount(ctx context.Context, conversationID, userID str
 SELECT GREATEST(c.last_seq - COALESCE(p.last_read_seq, 0), 0)
 FROM app_workspace_hub_chat.conversations c
 LEFT JOIN app_workspace_hub_chat.conversation_participants p
-  ON p.conversation_id = c.id AND p.subject_type = 'user' AND p.subject_id = $2::uuid
+  ON p.conversation_id = c.id AND p.subject_type = 'user' AND p.subject_id = NULLIF($2, '')::uuid
 WHERE c.id = $1::uuid`
 	var unread int64
 	err := s.pool.QueryRow(ctx, q, conversationID, userID).Scan(&unread)
@@ -1035,6 +1044,9 @@ func (s *PGStore) UpsertAgentProfile(ctx context.Context, prof AgentProfile) (*A
 	}
 	if prof.Status == "" {
 		prof.Status = "active"
+	}
+	if prof.ToolScope == nil {
+		prof.ToolScope = map[string]any{}
 	}
 	toolScopeRaw, _ := json.Marshal(prof.ToolScope)
 	const q = `
@@ -1125,15 +1137,15 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
-	ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE ($1 <> '' AND space_id = $1::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err
 	}
-	ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE ($1 <> '' AND space_id = $1::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err
 	}
-	ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE ($1 <> '' AND space_id = $1::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err
 	}

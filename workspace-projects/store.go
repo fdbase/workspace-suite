@@ -487,6 +487,9 @@ func validateProjectMemory(mem *ProjectMemory) error {
 	if mem.Confidence <= 0 {
 		mem.Confidence = 0.7
 	}
+	if mem.SourceLinks == nil {
+		mem.SourceLinks = []string{}
+	}
 	return nil
 }
 
@@ -654,11 +657,14 @@ ORDER BY user_id ASC`
 }
 
 func (s *PGStore) IsMember(ctx context.Context, projectID, userID string) (bool, error) {
+	if strings.TrimSpace(userID) == "" {
+		return false, nil
+	}
 	const q = `
 SELECT EXISTS (
-  SELECT 1 FROM app_workspace_projects.projects WHERE id = $1::uuid AND owner_id = $2::uuid
+  SELECT 1 FROM app_workspace_projects.projects WHERE id = $1::uuid AND owner_id = NULLIF($2, '')::uuid
   UNION ALL
-  SELECT 1 FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND user_id = $2::uuid
+  SELECT 1 FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND user_id = NULLIF($2, '')::uuid
 )`
 	var exists bool
 	if err := s.pool.QueryRow(ctx, q, projectID, userID).Scan(&exists); err != nil {
@@ -873,7 +879,7 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
-	const q = `DELETE FROM app_workspace_projects.projects WHERE ($1 <> '' AND space_id = $1::uuid) OR ($2 <> '' AND space_slug = $2)`
+	const q = `DELETE FROM app_workspace_projects.projects WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`
 	ct, err := s.pool.Exec(ctx, q, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err

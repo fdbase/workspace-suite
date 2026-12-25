@@ -599,10 +599,20 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 			LastReadSeq    int64  `json:"last_read_seq"`
 			RootMessageID  int64  `json:"root_message_id"`
 		}
-		if err := json.Unmarshal(inv.Arguments, &in); err != nil || in.ConversationID == "" {
+		if err := json.Unmarshal(inv.Arguments, &in); err != nil || strings.TrimSpace(in.ConversationID) == "" {
 			return suitekit.ToolErr("conversation_id is required"), nil
 		}
-		unread, err := p.store.MarkRead(ctx, in.ConversationID, inv.Principal.UserID, in.LastReadSeq, in.RootMessageID)
+		if strings.TrimSpace(inv.Principal.UserID) == "" {
+			return suitekit.ToolErr(ErrForbidden.Error()), nil
+		}
+		conv, err := p.store.GetConversation(ctx, in.ConversationID)
+		if err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		if err := p.authorizeConversation(ctx, inv.Principal, conv); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		unread, err := p.store.MarkRead(ctx, conv.ID, inv.Principal.UserID, in.LastReadSeq, in.RootMessageID)
 		if err != nil {
 			return suitekit.ToolErr(err.Error()), nil
 		}
@@ -920,6 +930,9 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 			}
 		}
 		if len(segs) == 3 && segs[2] == "read" && method == http.MethodPost {
+			if strings.TrimSpace(req.Principal.UserID) == "" {
+				return suitekit.HTTPError(http.StatusForbidden, "forbidden", "authenticated user_id is required to mark read"), nil
+			}
 			var in struct {
 				LastReadSeq   int64 `json:"last_read_seq"`
 				RootMessageID int64 `json:"root_message_id"`

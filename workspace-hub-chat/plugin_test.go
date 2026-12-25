@@ -200,3 +200,62 @@ func TestHubChatDECISIONS20PublicChannelGuardAndHeadlessRunAPI(t *testing.T) {
 		t.Fatalf("expected conversation purged after space.deleted, got %v", err)
 	}
 }
+
+func TestHubChatMarkReadCannotSelfJoinPrivateConversation(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	alice := extsdk.Principal{UserID: "u-alice", OrgID: "org-1", Role: extsdk.RoleMember}
+	attacker := extsdk.Principal{UserID: "u-attacker", OrgID: "org-1", Role: extsdk.RoleMember}
+
+	dm, err := p.Store().CreateConversation(ctx, Conversation{
+		OrgID:      "org-1",
+		SpaceID:    "sp-sec",
+		SpaceSlug:  "sec",
+		Title:      "Executive DM",
+		Kind:       "dm",
+		Visibility: "private",
+		OwnerID:    alice.UserID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	// Attacker tries hub.mark_read on private DM -> MUST fail and MUST NOT insert attacker into participants
+	args, _ := json.Marshal(map[string]any{"conversation_id": dm.ID, "last_read_seq": 1})
+	res, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolMarkRead,
+		Arguments: args,
+		Principal: attacker,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteTool hub.mark_read unexpected err: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("PRIVILEGE ESCALATION: non-member hub.mark_read succeeded on private DM: %+v", res)
+	}
+
+	// Attacker must still NOT be a participant and MUST remain blocked from resolving or posting
+	isPart, _ := p.Store().IsParticipant(ctx, dm.ID, attacker.UserID)
+	if isPart {
+		t.Fatalf("PRIVILEGE ESCALATION: attacker became participant via hub.mark_read")
+	}
+	if _, err := p.ResolveResource(ctx, attacker, ConversationURI("sec", dm.ID)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden after blocked mark_read, got %v", err)
+	}
+
+	// Anonymous principal (empty UserID) must also be rejected on hub.mark_read and HTTP /read
+	anon := extsdk.Principal{OrgID: "org-1"}
+	anonRes, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolMarkRead,
+		Arguments: args,
+		Principal: anon,
+	})
+	if err != nil || !anonRes.IsError {
+		t.Fatalf("expected anonymous hub.mark_read to be rejected, err=%v res=%+v", err, anonRes)
+	}
+}

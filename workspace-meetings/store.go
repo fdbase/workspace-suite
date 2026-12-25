@@ -663,11 +663,11 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
-	ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meetings WHERE ($1 <> '' AND space_id = $1::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meetings WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err
 	}
-	ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meeting_rules WHERE ($1 <> '' AND space_id = $1::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meeting_rules WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err
 	}

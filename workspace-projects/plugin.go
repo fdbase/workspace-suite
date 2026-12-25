@@ -508,6 +508,13 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid member payload: " + err.Error()), nil
 		}
+		proj, err := p.store.GetProject(ctx, in.ProjectID)
+		if err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		if err := p.authorizeProject(ctx, inv.Principal, proj); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
 		if in.AddedBy == "" {
 			in.AddedBy = inv.Principal.UserID
 		}
@@ -522,6 +529,13 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid link payload: " + err.Error()), nil
 		}
+		proj, err := p.store.GetProject(ctx, in.ProjectID)
+		if err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		if err := p.authorizeProject(ctx, inv.Principal, proj); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
 		if in.AddedBy == "" {
 			in.AddedBy = inv.Principal.UserID
 		}
@@ -535,6 +549,13 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		var in ProjectMemory
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid memory payload: " + err.Error()), nil
+		}
+		proj, err := p.store.GetProject(ctx, in.ProjectID)
+		if err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		if err := p.authorizeProject(ctx, inv.Principal, proj); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
 		}
 		if in.ProposedBy == "" {
 			in.ProposedBy = inv.Principal.UserID
@@ -552,6 +573,13 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		}
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid approve payload"), nil
+		}
+		proj, err := p.store.GetProject(ctx, in.ProjectID)
+		if err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		if err := p.authorizeProject(ctx, inv.Principal, proj); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
 		}
 		mem, err := p.store.ApproveMemory(ctx, in.ProjectID, in.MemoryID, inv.Principal.UserID)
 		if err != nil {
@@ -715,14 +743,14 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 
 	if len(segs) >= 2 && segs[0] == "projects" {
 		pid := segs[1]
+		proj, err := p.store.GetProject(ctx, pid)
+		if err != nil {
+			return mapProjectErr(err), nil
+		}
+		if err := p.authorizeProject(ctx, req.Principal, proj); err != nil {
+			return mapProjectErr(err), nil
+		}
 		if len(segs) == 2 && method == http.MethodGet {
-			proj, err := p.store.GetProject(ctx, pid)
-			if err != nil {
-				return mapProjectErr(err), nil
-			}
-			if err := p.authorizeProject(ctx, req.Principal, proj); err != nil {
-				return mapProjectErr(err), nil
-			}
 			return wireclient.JSONResponse(http.StatusOK, proj), nil
 		}
 		if len(segs) == 3 && segs[2] == "members" {

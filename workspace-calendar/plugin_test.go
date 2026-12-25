@@ -87,6 +87,9 @@ func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
 	if err := json.Unmarshal(evRes.Data, &ev); err != nil {
 		t.Fatalf("unmarshal event: %v", err)
 	}
+	if stored, err := mem.GetEvent(ctx, ev.ID); err != nil || stored.LinkedURIs == nil {
+		t.Fatalf("expected stored event to normalize LinkedURIs to non-nil empty slice for PG NOT NULL safety, err=%v stored=%+v", err, stored)
+	}
 	if mem.OutboxLen() != 1 {
 		t.Fatalf("expected 1 outbox entry, got %d", mem.OutboxLen())
 	}

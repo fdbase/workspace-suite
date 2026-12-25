@@ -455,6 +455,9 @@ func validateEventInput(ev *Event) error {
 	if len(ev.ReminderMinutes) == 0 {
 		ev.ReminderMinutes = []int{15}
 	}
+	if ev.LinkedURIs == nil {
+		ev.LinkedURIs = []string{}
+	}
 	return nil
 }
 
@@ -722,7 +725,7 @@ SELECT id::text, org_id::text, space_id::text, space_slug, calendar_id::text,
 FROM app_workspace_calendar.calendar_events
 WHERE deleted_at IS NULL
   AND ($1 = '' OR space_slug = $1)
-  AND ($2 = '' OR calendar_id = $2::uuid)
+  AND ($2 = '' OR calendar_id = NULLIF($2, '')::uuid)
   AND ($3 = '' OR title ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR location ILIKE '%' || $3 || '%')
 ORDER BY start_utc ASC
 LIMIT $4`
@@ -788,7 +791,7 @@ LIMIT $3`
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
 	const q = `
 DELETE FROM app_workspace_calendar.calendars
-WHERE ($1 <> '' AND space_id = $1::uuid) OR ($2 <> '' AND space_slug = $2)`
+WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`
 	ct, err := s.pool.Exec(ctx, q, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err
