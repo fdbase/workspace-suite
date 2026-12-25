@@ -1,0 +1,230 @@
+package projects
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/workspace-suite/pkg/suitekit"
+)
+
+func requirePGTestDSN(t *testing.T) string {
+	t.Helper()
+	for _, key := range []string{"WORKSPACE_TEST_DATABASE_URL", suitekit.EnvPluginDatabaseURL, "TEST_DATABASE_URL"} {
+		if dsn := strings.TrimSpace(os.Getenv(key)); dsn != "" {
+			return dsn
+		}
+	}
+	if strings.TrimSpace(os.Getenv("WORKSPACE_REQUIRE_PG_TESTS")) == "1" {
+		t.Fatal("WORKSPACE_REQUIRE_PG_TESTS=1 is set but no WORKSPACE_TEST_DATABASE_URL was provided")
+	}
+	t.Skip("skipping PGStore integration test: set WORKSPACE_TEST_DATABASE_URL to run against PostgreSQL 17")
+	return ""
+}
+
+func TestProjectsPGStoreEndToEnd(t *testing.T) {
+	dsn := requirePGTestDSN(t)
+	ctx := context.Background()
+
+	// Idempotent migration check.
+	st1, err := NewPGStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPGStore (1st): %v", err)
+	}
+	st1.Close()
+
+	store, err := NewPGStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPGStore (2nd): %v", err)
+	}
+	defer store.Close()
+
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("PGStore.Ping: %v", err)
+	}
+
+	// Verify zero cross-public FKs in PostgreSQL catalog.
+	var badFKCount int
+	if err := store.pool.QueryRow(ctx, `
+SELECT count(*)
+FROM pg_constraint c
+JOIN pg_class src ON src.oid = c.conrelid
+JOIN pg_namespace src_ns ON src_ns.oid = src.relnamespace
+JOIN pg_class dst ON dst.oid = c.confrelid
+JOIN pg_namespace dst_ns ON dst_ns.oid = dst.relnamespace
+WHERE c.contype = 'f'
+  AND src_ns.nspname = $1
+  AND dst_ns.nspname <> $1`, SchemaName).Scan(&badFKCount); err != nil {
+		t.Fatalf("inspect pg_constraint: %v", err)
+	}
+	if badFKCount != 0 {
+		t.Fatalf("expected 0 cross-schema FKs in %s, found %d", SchemaName, badFKCount)
+	}
+
+	orgID := suitekit.NewUUID()
+	spaceID := suitekit.NewUUID()
+	aliceID := suitekit.NewUUID()
+	bobID := suitekit.NewUUID()
+	attackerID := suitekit.NewUUID()
+	spaceSlug := "pg-proj-" + suitekit.NewUUID()[:8]
+	t.Cleanup(func() {
+		_, _ = store.DeleteBySpace(context.Background(), spaceID, spaceSlug)
+	})
+
+	if _, err := store.GetProject(ctx, "not-a-uuid"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for non-UUID project id, got %v", err)
+	}
+
+	proj, err := store.CreateProject(ctx, Project{
+		OrgID:      orgID,
+		SpaceID:    spaceID,
+		SpaceSlug:  spaceSlug,
+		Name:       "PG17 Apollo Launch",
+		BriefMD:    "Launch isolated workspace sidecars on PostgreSQL 17.",
+		Visibility: "private",
+		OwnerID:    aliceID,
+	})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// Owner is automatically member; non-member and non-UUID userID return false cleanly.
+	if ok, err := store.IsMember(ctx, proj.ID, aliceID); err != nil || !ok {
+		t.Fatalf("expected owner to be member, ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.IsMember(ctx, proj.ID, attackerID); err != nil || ok {
+		t.Fatalf("expected attacker NOT to be member, ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.IsMember(ctx, proj.ID, "non-uuid-user"); err != nil || ok {
+		t.Fatalf("expected non-UUID userID to return false cleanly, ok=%v err=%v", ok, err)
+	}
+
+	// Add Bob & add/update polymorphic fdb:// link.
+	if _, err := store.UpsertMember(ctx, ProjectMember{ProjectID: proj.ID, UserID: bobID, Role: "editor", AddedBy: aliceID}); err != nil {
+		t.Fatalf("UpsertMember bob: %v", err)
+	}
+	members, err := store.ListMembers(ctx, proj.ID)
+	if err != nil || len(members) != 2 {
+		t.Fatalf("ListMembers: err=%v len=%d", err, len(members))
+	}
+
+	sourceURI := "fdb://" + spaceSlug + "/kb/doc/adr-0006"
+	if _, err := store.AddLink(ctx, ProjectLink{
+		ProjectID: proj.ID,
+		TargetURI: sourceURI,
+		Relation:  "decision",
+		Pinned:    true,
+		Weight:    2.0,
+		Note:      "Plan B isolation",
+		AddedBy:   bobID,
+	}); err != nil {
+		t.Fatalf("AddLink: %v", err)
+	}
+	links, err := store.ListLinks(ctx, proj.ID)
+	if err != nil || len(links) != 1 || !links[0].Pinned {
+		t.Fatalf("ListLinks: err=%v links=%+v", err, links)
+	}
+
+	// Propose, approve, supersede memory, and verify memory_version increments.
+	mem1, err := store.ProposeMemory(ctx, ProjectMemory{
+		ProjectID:   proj.ID,
+		Kind:        "decision",
+		Title:       "Schema Isolation Rule",
+		ContentMD:   "No cross-public foreign keys permitted.",
+		SourceLinks: []string{sourceURI},
+		ProposedBy:  bobID,
+	})
+	if err != nil {
+		t.Fatalf("ProposeMemory mem1: %v", err)
+	}
+	if _, err := store.ApproveMemory(ctx, proj.ID, mem1.ID, aliceID); err != nil {
+		t.Fatalf("ApproveMemory mem1: %v", err)
+	}
+
+	mem2, err := store.ProposeMemory(ctx, ProjectMemory{
+		ProjectID:    proj.ID,
+		Kind:         "decision",
+		Title:        "Schema Isolation Rule v2",
+		ContentMD:    "Verified by real PG17 integration suite with unique token QUASAR99.",
+		SourceLinks:  []string{sourceURI},
+		SupersedesID: mem1.ID,
+		ProposedBy:   bobID,
+	})
+	if err != nil {
+		t.Fatalf("ProposeMemory mem2: %v", err)
+	}
+	if _, err := store.ApproveMemory(ctx, proj.ID, mem2.ID, aliceID); err != nil {
+		t.Fatalf("ApproveMemory mem2: %v", err)
+	}
+
+	reloaded, err := store.GetProject(ctx, proj.ID)
+	if err != nil || reloaded.MemoryVersion != 2 {
+		t.Fatalf("expected memory_version=2, got err=%v proj=%+v", err, reloaded)
+	}
+	activeMems, err := store.ListMemories(ctx, proj.ID, "active")
+	if err != nil || len(activeMems) != 1 || activeMems[0].ID != mem2.ID {
+		t.Fatalf("expected only mem2 active after supersede, err=%v mems=%+v", err, activeMems)
+	}
+
+	// SearchProjects with nil spaceSlugs and matching active memory content (MemoryStore parity).
+	nilHits, err := store.SearchProjects(ctx, "Apollo", nil, 10)
+	if err != nil || len(nilHits) == 0 {
+		t.Fatalf("SearchProjects(nil spaceSlugs) failed: err=%v hits=%+v", err, nilHits)
+	}
+	memHits, err := store.SearchProjects(ctx, "QUASAR99", []string{spaceSlug}, 10)
+	if err != nil || len(memHits) != 1 || memHits[0].ID != proj.ID {
+		t.Fatalf("SearchProjects(active memory match) failed: err=%v hits=%+v", err, memHits)
+	}
+
+	// MarkMemoryStaleBySourceURI updates active memory.
+	marked, err := store.MarkMemoryStaleBySourceURI(ctx, sourceURI, "upstream resource.upserted")
+	if err != nil || marked != 1 {
+		t.Fatalf("MarkMemoryStaleBySourceURI: marked=%d err=%v", marked, err)
+	}
+
+	// Wire Plugin with PGStore and verify private ACL + ContextPack HTTP endpoint.
+	plug, err := NewPlugin(Config{Store: store})
+	if err != nil {
+		t.Fatalf("NewPlugin(PGStore): %v", err)
+	}
+	bob := extsdk.Principal{UserID: bobID, OrgID: orgID, Role: extsdk.RoleMember}
+	attacker := extsdk.Principal{UserID: attackerID, OrgID: orgID, Role: extsdk.RoleMember}
+
+	deniedRes, err := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: attacker,
+		Method:    http.MethodGet,
+		Path:      "/projects/" + proj.ID + "/context-pack",
+	})
+	if err != nil || deniedRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for attacker over PGStore, err=%v res=%+v", err, deniedRes)
+	}
+
+	okRes, err := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: bob,
+		Method:    http.MethodGet,
+		Path:      "/projects/" + proj.ID + "/context-pack",
+		Query:     "budget_tokens=4096",
+	})
+	if err != nil || okRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 context-pack for Bob over PGStore, err=%v res=%+v", err, okRes)
+	}
+	var pack ContextPack
+	if err := json.Unmarshal(okRes.Body, &pack); err != nil || len(pack.Items) != 3 || pack.MemoryVersion != 2 {
+		t.Fatalf("unexpected PGStore context pack: err=%v pack=%+v", err, pack)
+	}
+
+	// DeleteBySpace with non-UUID spaceID cleans up project and cascaded child rows.
+	removed, err := store.DeleteBySpace(ctx, "non-uuid-space", spaceSlug)
+	if err != nil || removed != 1 {
+		t.Fatalf("DeleteBySpace(non-uuid, slug) failed: removed=%d err=%v", removed, err)
+	}
+	if _, err := store.GetProject(ctx, proj.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected project purged after DeleteBySpace, got %v", err)
+	}
+}

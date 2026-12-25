@@ -148,6 +148,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 
+	suitekit.NormalizePluginTransport(&cfg.Transport, &cfg.Endpoint, &cfg.SocketPath, m.Runtime.Transport)
 	mCopy := suitekit.ApplyRuntimeOverrides(m, cfg.Slug, cfg.Version, cfg.Transport, cfg.Endpoint)
 	p := &Plugin{
 		cfg:          cfg,

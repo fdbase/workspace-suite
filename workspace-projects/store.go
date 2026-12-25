@@ -616,6 +616,9 @@ RETURNING created_at, updated_at`
 }
 
 func (s *PGStore) GetProject(ctx context.Context, id string) (*Project, error) {
+	if !suitekit.IsUUID(id) {
+		return nil, ErrNotFound
+	}
 	q := fmt.Sprintf(`
 SELECT id::text, org_id::text, space_id::text, %s, slug, name, brief_md,
        status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
@@ -684,6 +687,9 @@ RETURNING created_at`
 }
 
 func (s *PGStore) ListMembers(ctx context.Context, projectID string) ([]ProjectMember, error) {
+	if !suitekit.IsUUID(projectID) {
+		return []ProjectMember{}, nil
+	}
 	const q = `
 SELECT project_id::text, user_id::text, role, COALESCE(added_by::text, ''), created_at
 FROM app_workspace_projects.project_members
@@ -706,7 +712,10 @@ ORDER BY user_id ASC`
 }
 
 func (s *PGStore) IsMember(ctx context.Context, projectID, userID string) (bool, error) {
-	if strings.TrimSpace(userID) == "" {
+	if !suitekit.IsUUID(projectID) {
+		return false, ErrNotFound
+	}
+	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
 		return false, nil
 	}
 	const q = `
@@ -756,6 +765,9 @@ RETURNING id::text, created_at`
 }
 
 func (s *PGStore) ListLinks(ctx context.Context, projectID string) ([]ProjectLink, error) {
+	if !suitekit.IsUUID(projectID) {
+		return []ProjectLink{}, nil
+	}
 	const q = `
 SELECT id::text, org_id::text, space_id::text, project_id::text, target_uri, relation, pinned, weight, note, COALESCE(added_by::text, ''), created_at
 FROM app_workspace_projects.project_links
@@ -811,6 +823,9 @@ RETURNING created_at, updated_at`
 }
 
 func (s *PGStore) ApproveMemory(ctx context.Context, projectID, memoryID, approverID string) (*ProjectMemory, error) {
+	if !suitekit.IsUUID(projectID) || !suitekit.IsUUID(memoryID) {
+		return nil, ErrNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -865,6 +880,9 @@ RETURNING approved_at, updated_at`, memoryID, approverID).Scan(&approvedAt, &mem
 }
 
 func (s *PGStore) ListMemories(ctx context.Context, projectID, status string) ([]ProjectMemory, error) {
+	if !suitekit.IsUUID(projectID) {
+		return []ProjectMemory{}, nil
+	}
 	const q = `
 SELECT id::text, org_id::text, project_id::text, kind, title, content_md, status, authority, confidence,
        source_links, COALESCE(supersedes_id::text, ''), version, stale, stale_reason,
@@ -911,27 +929,52 @@ func (s *PGStore) SearchProjects(ctx context.Context, query string, spaceSlugs [
 	if limit <= 0 {
 		limit = 20
 	}
+	if spaceSlugs == nil {
+		spaceSlugs = []string{}
+	}
 	var (
 		rows pgx.Rows
 		err  error
 	)
 	if s.projectsHasSpaceSlug {
 		const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, slug, name, brief_md,
-       status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
-FROM app_workspace_projects.projects
-WHERE (cardinality($1::text[]) = 0 OR space_slug = ANY($1::text[]))
-  AND ($2 = '' OR name ILIKE '%' || $2 || '%' OR brief_md ILIKE '%' || $2 || '%')
-ORDER BY updated_at DESC
+SELECT p.id::text, p.org_id::text, p.space_id::text, p.space_slug, p.slug, p.name, p.brief_md,
+       p.status, p.visibility, COALESCE(p.owner_id::text, ''), p.context_policy, p.memory_version, p.created_at, p.updated_at
+FROM app_workspace_projects.projects p
+WHERE (COALESCE(cardinality($1::text[]), 0) = 0 OR p.space_slug = ANY($1::text[]))
+  AND (
+    $2 = ''
+    OR p.name ILIKE '%' || $2 || '%'
+    OR p.brief_md ILIKE '%' || $2 || '%'
+    OR EXISTS (
+      SELECT 1
+      FROM app_workspace_projects.project_memory m
+      WHERE m.project_id = p.id
+        AND m.status = 'active'
+        AND (m.title ILIKE '%' || $2 || '%' OR m.content_md ILIKE '%' || $2 || '%')
+    )
+  )
+ORDER BY p.updated_at DESC
 LIMIT $3`
 		rows, err = s.pool.Query(ctx, q, spaceSlugs, query, limit)
 	} else {
 		const q = `
-SELECT id::text, org_id::text, space_id::text, ''::text, slug, name, brief_md,
-       status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
-FROM app_workspace_projects.projects
-WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR brief_md ILIKE '%' || $1 || '%')
-ORDER BY updated_at DESC
+SELECT p.id::text, p.org_id::text, p.space_id::text, ''::text, p.slug, p.name, p.brief_md,
+       p.status, p.visibility, COALESCE(p.owner_id::text, ''), p.context_policy, p.memory_version, p.created_at, p.updated_at
+FROM app_workspace_projects.projects p
+WHERE (
+    $1 = ''
+    OR p.name ILIKE '%' || $1 || '%'
+    OR p.brief_md ILIKE '%' || $1 || '%'
+    OR EXISTS (
+      SELECT 1
+      FROM app_workspace_projects.project_memory m
+      WHERE m.project_id = p.id
+        AND m.status = 'active'
+        AND (m.title ILIKE '%' || $1 || '%' OR m.content_md ILIKE '%' || $1 || '%')
+    )
+  )
+ORDER BY p.updated_at DESC
 LIMIT $2`
 		rows, err = s.pool.Query(ctx, q, query, limit)
 	}
@@ -943,7 +986,14 @@ LIMIT $2`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
+	if !suitekit.IsUUID(spaceID) {
+		spaceID = ""
+	}
+	spaceSlug = strings.TrimSpace(spaceSlug)
 	if s.projectsHasSpaceSlug {
+		if spaceID == "" && spaceSlug == "" {
+			return 0, nil
+		}
 		const q = `DELETE FROM app_workspace_projects.projects WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`
 		ct, err := s.pool.Exec(ctx, q, spaceID, spaceSlug)
 		if err != nil {
@@ -951,7 +1001,7 @@ func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) 
 		}
 		return int(ct.RowsAffected()), nil
 	}
-	if strings.TrimSpace(spaceID) == "" {
+	if spaceID == "" {
 		return 0, nil
 	}
 	const q = `DELETE FROM app_workspace_projects.projects WHERE space_id = $1::uuid`

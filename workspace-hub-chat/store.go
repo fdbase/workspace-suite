@@ -867,6 +867,9 @@ RETURNING created_at, updated_at`
 }
 
 func (s *PGStore) GetConversation(ctx context.Context, id string) (*Conversation, error) {
+	if !suitekit.IsUUID(id) {
+		return nil, ErrNotFound
+	}
 	q := fmt.Sprintf(`
 SELECT id::text, org_id::text, space_id::text, %s, COALESCE(group_id::text, ''), slug, title, topic,
        kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
@@ -936,7 +939,10 @@ INSERT INTO app_workspace_hub_chat.conversation_participants
   (conversation_id, subject_type, subject_id, role, status, notification_level, display_name)
 VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7)
 ON CONFLICT (conversation_id, subject_type, subject_id) DO UPDATE
-SET role = EXCLUDED.role, status = EXCLUDED.status, notification_level = EXCLUDED.notification_level
+SET role = EXCLUDED.role,
+    status = EXCLUDED.status,
+    notification_level = EXCLUDED.notification_level,
+    display_name = CASE WHEN COALESCE(EXCLUDED.display_name, '') <> '' THEN EXCLUDED.display_name ELSE app_workspace_hub_chat.conversation_participants.display_name END
 RETURNING id::text, last_read_seq, joined_at`
 	if err := s.pool.QueryRow(ctx, q, p.ConversationID, p.SubjectType, p.SubjectID, p.Role, p.Status, p.NotificationLevel, p.DisplayName).Scan(&p.ID, &p.LastReadSeq, &p.JoinedAt); err != nil {
 		return nil, err
@@ -945,7 +951,10 @@ RETURNING id::text, last_read_seq, joined_at`
 }
 
 func (s *PGStore) IsParticipant(ctx context.Context, conversationID, userID string) (bool, error) {
-	if strings.TrimSpace(userID) == "" {
+	if !suitekit.IsUUID(conversationID) {
+		return false, ErrNotFound
+	}
+	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
 		return false, nil
 	}
 	const q = `
@@ -996,10 +1005,10 @@ RETURNING last_seq`, msg.ConversationID).Scan(&nextSeq); err != nil {
 
 	const ins = `
 INSERT INTO app_workspace_hub_chat.conversation_messages
-  (conversation_id, seq, sender_type, message_kind, content_md, run_id, status, parent_message_id, search_tokens)
-VALUES ($1::uuid, $2, $3, $4, $5, NULLIF($6,'')::uuid, $7, NULLIF($8, 0), to_tsvector('simple', $5))
-RETURNING id, sent_at`
-	if err := tx.QueryRow(ctx, ins, msg.ConversationID, msg.Seq, msg.SenderType, msg.MessageKind, msg.ContentMD, msg.RunID, msg.Status, msg.ParentMessageID).Scan(&msg.ID, &msg.SentAt); err != nil {
+  (conversation_id, seq, sender_type, message_kind, content_md, run_id, status, parent_message_id, search_tokens, completed_at)
+VALUES ($1::uuid, $2, $3, $4, $5, NULLIF($6,'')::uuid, $7, NULLIF($8, 0), to_tsvector('simple', $5), CASE WHEN $7 = 'complete' THEN now() ELSE NULL END)
+RETURNING id, sent_at, completed_at`
+	if err := tx.QueryRow(ctx, ins, msg.ConversationID, msg.Seq, msg.SenderType, msg.MessageKind, msg.ContentMD, msg.RunID, msg.Status, msg.ParentMessageID).Scan(&msg.ID, &msg.SentAt, &msg.CompletedAt); err != nil {
 		return nil, err
 	}
 	if msg.ParentMessageID > 0 {
@@ -1012,16 +1021,25 @@ RETURNING id, sent_at`
 }
 
 func (s *PGStore) ListMessages(ctx context.Context, conversationID string, limit int) ([]Message, error) {
+	if _, err := s.GetConversation(ctx, conversationID); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 100
 	}
 	const q = `
-SELECT id, conversation_id::text, seq, sender_type, message_kind, content_md,
-       COALESCE(run_id::text, ''), status, COALESCE(error, ''), COALESCE(parent_message_id, 0), reply_count, sent_at, completed_at
-FROM app_workspace_hub_chat.conversation_messages
-WHERE conversation_id = $1::uuid AND deleted_at IS NULL
-ORDER BY seq ASC
-LIMIT $2`
+SELECT id, conversation_id, seq, sender_type, message_kind, content_md,
+       run_id, status, error, parent_message_id, reply_count, sent_at, completed_at
+FROM (
+  SELECT id, conversation_id::text AS conversation_id, seq, sender_type, message_kind, content_md,
+         COALESCE(run_id::text, '') AS run_id, status, COALESCE(error, '') AS error,
+         COALESCE(parent_message_id, 0) AS parent_message_id, reply_count, sent_at, completed_at
+  FROM app_workspace_hub_chat.conversation_messages
+  WHERE conversation_id = $1::uuid AND deleted_at IS NULL
+  ORDER BY seq DESC
+  LIMIT $2
+) sub
+ORDER BY seq ASC`
 	rows, err := s.pool.Query(ctx, q, conversationID, limit)
 	if err != nil {
 		return nil, err
@@ -1039,6 +1057,9 @@ LIMIT $2`
 }
 
 func (s *PGStore) CompleteRunMessage(ctx context.Context, runID, contentMD, status, errMsg string) (*Message, error) {
+	if !suitekit.IsUUID(strings.TrimSpace(runID)) {
+		return nil, ErrNotFound
+	}
 	if status == "" {
 		status = "complete"
 	}
@@ -1085,16 +1106,18 @@ SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_thread_reads.la
 			return 0, err
 		}
 	}
-	_, err = s.pool.Exec(ctx, `
+	var effectiveReadSeq int64
+	err = s.pool.QueryRow(ctx, `
 INSERT INTO app_workspace_hub_chat.conversation_participants (conversation_id, subject_type, subject_id, last_read_seq, last_read_at)
 VALUES ($1::uuid, 'user', $2::uuid, $3, now())
 ON CONFLICT (conversation_id, subject_type, subject_id) DO UPDATE
-SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_participants.last_read_seq, EXCLUDED.last_read_seq), last_read_at = now()`,
-		conversationID, userID, lastReadSeq)
+SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_participants.last_read_seq, EXCLUDED.last_read_seq), last_read_at = now()
+RETURNING last_read_seq`,
+		conversationID, userID, lastReadSeq).Scan(&effectiveReadSeq)
 	if err != nil {
 		return 0, err
 	}
-	unread := c.LastSeq - lastReadSeq
+	unread := c.LastSeq - effectiveReadSeq
 	if unread < 0 {
 		unread = 0
 	}
@@ -1102,6 +1125,12 @@ SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_participants.la
 }
 
 func (s *PGStore) GetUnreadCount(ctx context.Context, conversationID, userID string) (int64, error) {
+	if !suitekit.IsUUID(conversationID) {
+		return 0, ErrNotFound
+	}
+	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
+		userID = ""
+	}
 	const q = `
 SELECT GREATEST(c.last_seq - COALESCE(p.last_read_seq, 0), 0)
 FROM app_workspace_hub_chat.conversations c
@@ -1266,27 +1295,52 @@ func (s *PGStore) SearchConversations(ctx context.Context, query string, spaceSl
 	if limit <= 0 {
 		limit = 20
 	}
+	if spaceSlugs == nil {
+		spaceSlugs = []string{}
+	}
 	var (
 		rows pgx.Rows
 		err  error
 	)
 	if s.conversationsHasSpaceSlug {
 		const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, COALESCE(group_id::text, ''), slug, title, topic,
-       kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
-FROM app_workspace_hub_chat.conversations
-WHERE (cardinality($1::text[]) = 0 OR space_slug = ANY($1::text[]))
-  AND ($2 = '' OR title ILIKE '%' || $2 || '%' OR topic ILIKE '%' || $2 || '%')
-ORDER BY updated_at DESC
+SELECT c.id::text, c.org_id::text, c.space_id::text, c.space_slug, COALESCE(c.group_id::text, ''), c.slug, c.title, c.topic,
+       c.kind, c.mode, c.visibility, c.posting_policy, c.status, COALESCE(c.owner_id::text, ''), c.pinned, c.last_seq, c.last_message_at, c.created_at, c.updated_at
+FROM app_workspace_hub_chat.conversations c
+WHERE (COALESCE(cardinality($1::text[]), 0) = 0 OR c.space_slug = ANY($1::text[]))
+  AND (
+    $2 = ''
+    OR c.title ILIKE '%' || $2 || '%'
+    OR c.topic ILIKE '%' || $2 || '%'
+    OR EXISTS (
+      SELECT 1
+      FROM app_workspace_hub_chat.conversation_messages m
+      WHERE m.conversation_id = c.id
+        AND m.deleted_at IS NULL
+        AND m.content_md ILIKE '%' || $2 || '%'
+    )
+  )
+ORDER BY c.updated_at DESC
 LIMIT $3`
 		rows, err = s.pool.Query(ctx, q, spaceSlugs, query, limit)
 	} else {
 		const q = `
-SELECT id::text, org_id::text, space_id::text, ''::text, COALESCE(group_id::text, ''), slug, title, topic,
-       kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
-FROM app_workspace_hub_chat.conversations
-WHERE ($1 = '' OR title ILIKE '%' || $1 || '%' OR topic ILIKE '%' || $1 || '%')
-ORDER BY updated_at DESC
+SELECT c.id::text, c.org_id::text, c.space_id::text, ''::text, COALESCE(c.group_id::text, ''), c.slug, c.title, c.topic,
+       c.kind, c.mode, c.visibility, c.posting_policy, c.status, COALESCE(c.owner_id::text, ''), c.pinned, c.last_seq, c.last_message_at, c.created_at, c.updated_at
+FROM app_workspace_hub_chat.conversations c
+WHERE (
+    $1 = ''
+    OR c.title ILIKE '%' || $1 || '%'
+    OR c.topic ILIKE '%' || $1 || '%'
+    OR EXISTS (
+      SELECT 1
+      FROM app_workspace_hub_chat.conversation_messages m
+      WHERE m.conversation_id = c.id
+        AND m.deleted_at IS NULL
+        AND m.content_md ILIKE '%' || $1 || '%'
+    )
+  )
+ORDER BY c.updated_at DESC
 LIMIT $2`
 		rows, err = s.pool.Query(ctx, q, query, limit)
 	}
@@ -1298,6 +1352,13 @@ LIMIT $2`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
+	if !suitekit.IsUUID(spaceID) {
+		spaceID = ""
+	}
+	spaceSlug = strings.TrimSpace(spaceSlug)
+	if spaceID == "" && spaceSlug == "" {
+		return 0, nil
+	}
 	var total int64
 	if s.conversationsHasSpaceSlug {
 		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
@@ -1305,7 +1366,7 @@ func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) 
 			return 0, err
 		}
 		total += ct1.RowsAffected()
-	} else if strings.TrimSpace(spaceID) != "" {
+	} else if spaceID != "" {
 		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE space_id = $1::uuid`, spaceID)
 		if err != nil {
 			return 0, err
@@ -1319,7 +1380,7 @@ func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) 
 			return 0, err
 		}
 		total += ct2.RowsAffected()
-	} else if strings.TrimSpace(spaceID) != "" {
+	} else if spaceID != "" {
 		ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE space_id = $1::uuid`, spaceID)
 		if err != nil {
 			return 0, err
@@ -1333,7 +1394,7 @@ func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) 
 			return 0, err
 		}
 		total += ct3.RowsAffected()
-	} else if strings.TrimSpace(spaceID) != "" {
+	} else if spaceID != "" {
 		ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE space_id = $1::uuid`, spaceID)
 		if err != nil {
 			return 0, err

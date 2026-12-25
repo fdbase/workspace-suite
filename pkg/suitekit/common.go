@@ -47,6 +47,27 @@ func NewUUID() string {
 	return string(out[:])
 }
 
+// IsUUID reports whether s is a valid canonical 36-character hexadecimal UUID string.
+func IsUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // EnvOrDefault returns a trimmed environment variable or fallback when unset/blank.
 func EnvOrDefault(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
@@ -113,9 +134,9 @@ func DeriveHTTPBaseFromGateway(gatewayURL string) string {
 	return u.String()
 }
 
-// EnvWireEndpoint resolves the ext/wire v2 host endpoint from environment variables:
+// ResolveEnvWireEndpoint resolves the ext/wire v2 host endpoint from environment variables:
 // FDBASE_WIRE_ENDPOINT -> FDBASE_WIRE_URL -> FDBASE_GATEWAY_URL -> fallback.
-func EnvWireEndpoint(fallback string) string {
+func ResolveEnvWireEndpoint(fallback string) string {
 	for _, key := range []string{"FDBASE_WIRE_ENDPOINT", "FDBASE_WIRE_URL"} {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			return v
@@ -329,16 +350,30 @@ func ApplyRuntimeOverrides(m *extsdk.ManifestV2, slug, version, transport, endpo
 	if strings.TrimSpace(version) != "" {
 		cp.Version = strings.TrimSpace(version)
 	}
-	if strings.TrimSpace(endpoint) != "" {
-		cp.Runtime.Endpoint = strings.TrimSpace(endpoint)
-	}
-	switch strings.TrimSpace(transport) {
+	tr := strings.TrimSpace(transport)
+	ep := strings.TrimSpace(endpoint)
+	switch tr {
 	case string(extsdk.TransportUnixSocket):
 		cp.Runtime.Transport = extsdk.TransportUnixSocket
+		if strings.HasPrefix(strings.ToLower(ep), "unix://") {
+			cp.Runtime.Endpoint = ep
+		} else {
+			cp.Runtime.Endpoint = ""
+		}
 	case string(extsdk.TransportStreamableHTTP):
 		cp.Runtime.Transport = extsdk.TransportStreamableHTTP
-	case string(extsdk.TransportReverseWS), "":
+		if ep != "" {
+			cp.Runtime.Endpoint = ep
+		}
+	case string(extsdk.TransportReverseWS):
 		cp.Runtime.Transport = extsdk.TransportReverseWS
+		if ep != "" {
+			cp.Runtime.Endpoint = ep
+		}
+	case "":
+		if ep != "" && (cp.Runtime.Transport != extsdk.TransportUnixSocket || strings.HasPrefix(strings.ToLower(ep), "unix://")) {
+			cp.Runtime.Endpoint = ep
+		}
 	}
 	return &cp
 }

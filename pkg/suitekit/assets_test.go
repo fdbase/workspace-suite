@@ -64,7 +64,7 @@ func TestGatewayEndpointDerivation(t *testing.T) {
 	t.Setenv("FDBASE_HOST_API_URL", "")
 	t.Setenv("FDBASE_GATEWAY_URL", "https://fdbase.internal:8443")
 
-	if got := EnvWireEndpoint("ws://fallback/ws"); got != "wss://fdbase.internal:8443/api/v1/ext/wire/ws" {
+	if got := ResolveEnvWireEndpoint("ws://fallback/ws"); got != "wss://fdbase.internal:8443/api/v1/ext/wire/ws" {
 		t.Fatalf("unexpected derived wire endpoint: %q", got)
 	}
 	if got := EnvHostAPIURL("", "http://fallback"); got != "https://fdbase.internal:8443" {
@@ -72,7 +72,7 @@ func TestGatewayEndpointDerivation(t *testing.T) {
 	}
 
 	t.Setenv("FDBASE_GATEWAY_URL", "ws://fdbase:8080/api/v1/ext/wire/ws")
-	if got := EnvWireEndpoint("ws://fallback/ws"); got != "ws://fdbase:8080/api/v1/ext/wire/ws" {
+	if got := ResolveEnvWireEndpoint("ws://fallback/ws"); got != "ws://fdbase:8080/api/v1/ext/wire/ws" {
 		t.Fatalf("unexpected passthrough ws endpoint: %q", got)
 	}
 	if got := EnvHostAPIURL("", "http://fallback"); got != "http://fdbase:8080" {
