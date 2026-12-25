@@ -137,12 +137,22 @@ func authorizeAccess(p extsdk.Principal, targetOrgID, targetSpaceID, targetSpace
 		}
 	}
 
-	// 4. Enforce pinned principal.SpaceSlug (cannot be bypassed by supplying an unrelated space_id).
-	if pSpaceSlug != "" && tSpaceSlug != "" && !strings.EqualFold(pSpaceSlug, tSpaceSlug) && !isOrgAdmin {
-		roleBySlug, hasSlug := lookupExactSpaceRole(p.SpaceRoles, tSpaceSlug)
-		wildRole, hasWild := lookupExactSpaceRole(p.SpaceRoles, "*")
-		if !((hasSlug && spaceRoleAllows(roleBySlug, level)) || (hasWild && spaceRoleAllows(wildRole, level))) {
-			return fmt.Errorf("%w: cross-space access from %q to %q denied", ErrForbidden, pSpaceSlug, tSpaceSlug)
+	// 4. Enforce pinned principal.SpaceSlug (cannot be bypassed by supplying an unrelated space_id,
+	// and fails closed on legacy adopted rows lacking space_slug).
+	if pSpaceSlug != "" && !isOrgAdmin {
+		if tSpaceSlug != "" && !strings.EqualFold(pSpaceSlug, tSpaceSlug) {
+			roleBySlug, hasSlug := lookupExactSpaceRole(p.SpaceRoles, tSpaceSlug)
+			wildRole, hasWild := lookupExactSpaceRole(p.SpaceRoles, "*")
+			if !((hasSlug && spaceRoleAllows(roleBySlug, level)) || (hasWild && spaceRoleAllows(wildRole, level))) {
+				return fmt.Errorf("%w: cross-space access from %q to %q denied", ErrForbidden, pSpaceSlug, tSpaceSlug)
+			}
+		} else if len(p.SpaceRoles) == 0 && tSpaceSlug == "" && tSpaceID != "" {
+			matchesAttr := attrSpaceID != "" && strings.EqualFold(tSpaceID, attrSpaceID)
+			matchesPub := pubSpaceID != "" && strings.EqualFold(tSpaceID, pubSpaceID)
+			matchesDeterministic := strings.EqualFold(tSpaceID, deterministicSpaceUUID(pOrg, pSpaceSlug))
+			if !matchesAttr && !matchesPub && !matchesDeterministic {
+				return fmt.Errorf("%w: principal scoped to %q cannot access space_id without matching space_slug", ErrForbidden, pSpaceSlug)
+			}
 		}
 	}
 
@@ -274,8 +284,8 @@ func resolveCreateTenantScope(p extsdk.Principal, reqOrgID, reqSpaceID, reqSpace
 		return "", "", "", fmt.Errorf("%w: space_slug or space_id is required", ErrInvalidInput)
 	}
 
-	// Prevent slug-only SpaceRoles callers from injecting an arbitrary victim space_id UUID.
-	if spaceID != "" && !isOrgAdmin && len(p.SpaceRoles) > 0 {
+	// Prevent non-admin callers from injecting an arbitrary victim space_id UUID.
+	if spaceID != "" && !isOrgAdmin {
 		roleByID, hasID := lookupExactSpaceRole(p.SpaceRoles, spaceID)
 		wildRole, hasWild := lookupExactSpaceRole(p.SpaceRoles, "*")
 		matchesVerified := verifiedSpaceID != "" && strings.EqualFold(spaceID, verifiedSpaceID)
