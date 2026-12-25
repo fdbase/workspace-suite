@@ -14,7 +14,7 @@
 
 ## 2. Layout
 - `workspace-calendar/` (`app_workspace_calendar`, 5 tables: calendar/events/recurrence/ICS)
-- `workspace-meetings/` (`app_workspace_meetings`, 11 tables: meetings/rules/attachments/voiceprints/glossary/evolution/capture sessions/audio segments/action proposals + `scoped-ticket`/`vfs-stream`)
+- `workspace-meetings/` (`app_workspace_meetings`, 12 tables: meetings/rules/attachments/voiceprints/glossary/evolution/capture sessions/audio segments/action proposals/evidence links + `scoped-ticket`/`vfs-stream`)
 - `workspace-projects/` (`app_workspace_projects`, 4 tables: projects/membership/`fdb://`/memory/context packs)
 - `workspace-hub-chat/` (`app_workspace_hub_chat`, 6 tables: channels/DMs/read cursors/agent profiles/`#20` guard/Headless Agent Run)
 - `pkg/suitekit/` (sidecar lifecycle, `/healthz`, SSRF guard, secret scrubbing, `app_workspace_*` migrations) · `deploy/docker-compose.workspace.yml` · `scripts/{validate_manifests.py,pack-all.sh}`.

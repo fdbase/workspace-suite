@@ -18,8 +18,9 @@ const (
 	ToolTranscriptQuery = "meetings.transcript_query"
 	ToolTranscriptSeek  = "meetings.transcript_seek"
 	ToolPromoteMeeting  = "meetings.promote"
-	ToolProposeAction   = "meetings.propose_action"
-	ToolEvolveDiff      = "meetings.evolve_diff"
+	ToolProposeAction         = "meetings.propose_action"
+	ToolProposeOntologyAction = "meetings.propose_ontology_action"
+	ToolEvolveDiff            = "meetings.evolve_diff"
 	ToolClaimSpeaker    = "meetings.claim_speaker"
 )
 
@@ -113,6 +114,33 @@ func (p *Plugin) adr0011ToolSpecs() []extsdk.ToolSpec {
 			},
 		},
 		{
+			Name:           ToolProposeOntologyAction,
+			Title:          "Propose Evidence-Backed Ontology Action (HITL)",
+			Description:    "Verify a verbatim millisecond quote anchor against the meeting transcript and propose an Ontology action strictly gated by L1 HITL approval (never silently commits).",
+			PluginSlug:     p.cfg.Slug,
+			RiskLevel:      extsdk.RiskL2,
+			RequiredScopes: []string{"space:write"},
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"meeting_id", "start_ms", "end_ms", "quote", "target_type"},
+				"properties": map[string]any{
+					"meeting_id":  map[string]any{"type": "string"},
+					"segment_idx": map[string]any{"type": "integer"},
+					"start_ms":    map[string]any{"type": "integer"},
+					"end_ms":      map[string]any{"type": "integer"},
+					"speaker":     map[string]any{"type": "string"},
+					"quote":       map[string]any{"type": "string"},
+					"namespace":   map[string]any{"type": "string"},
+					"target_kind": map[string]any{"type": "string", "enum": []string{TargetKindOntologyObject, TargetKindOntologyAction, TargetKindApprovalCard}},
+					"target_type": map[string]any{"type": "string"},
+					"target_id":   map[string]any{"type": "string"},
+					"risk_level":  map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "critical"}},
+					"title":       map[string]any{"type": "string"},
+					"parameters":  map[string]any{"type": "object"},
+				},
+			},
+		},
+		{
 			Name:           ToolEvolveDiff,
 			Title:          "Extract ASR Glossary Evolution Diff",
 			Description:    "Diff original ASR raw segments against manually revised transcript and queue correction candidates into asr_evolution_candidates.",
@@ -155,7 +183,7 @@ func (p *Plugin) adr0011ToolSpecs() []extsdk.ToolSpec {
 
 func (p *Plugin) executeADR0011Tool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, bool) {
 	switch inv.ToolName {
-	case ToolTranscriptQuery:
+	case ToolTranscriptQuery, "transcript_query":
 		var in HonestSearchInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid transcript_query payload: " + err.Error()), true
@@ -174,7 +202,7 @@ func (p *Plugin) executeADR0011Tool(ctx context.Context, inv extsdk.ToolInvocati
 		tr, _ := suitekit.ToolOK(content, res)
 		return tr, true
 
-	case ToolTranscriptSeek:
+	case ToolTranscriptSeek, "transcript_seek":
 		var in struct {
 			MeetingID string `json:"meeting_id"`
 			StartMS   int64  `json:"start_ms"`
@@ -246,6 +274,22 @@ func (p *Plugin) executeADR0011Tool(ctx context.Context, inv extsdk.ToolInvocati
 			return suitekit.ToolErr(err.Error()), true
 		}
 		tr, _ := suitekit.ToolOK("promoted meeting "+promoted.ID, promoted)
+		return tr, true
+
+	case ToolProposeOntologyAction, "propose_ontology_action":
+		var in struct {
+			MeetingID string `json:"meeting_id"`
+			ProposeEvidenceActionInput
+		}
+		if err := json.Unmarshal(inv.Arguments, &in); err != nil || strings.TrimSpace(in.MeetingID) == "" {
+			return suitekit.ToolErr("meeting_id, start_ms, end_ms, quote, and target_type are required"), true
+		}
+		in.ActorType = "agent" // AI agents ALWAYS require L1 HITL approval.
+		res, err := p.ProposeEvidenceAction(ctx, inv.Principal, in.MeetingID, in.ProposeEvidenceActionInput)
+		if err != nil {
+			return suitekit.ToolErr(err.Error()), true
+		}
+		tr, _ := suitekit.ToolOK(fmt.Sprintf("proposed %s (status=%s approval_id=%s deep_link=%s)", res.Link.TargetType, res.Status, res.ApprovalID, res.DeepLink), res)
 		return tr, true
 
 	case ToolProposeAction:
@@ -557,6 +601,29 @@ func (p *Plugin) handleADR0011HTTP(ctx context.Context, req wireclient.HTTPInvok
 			return mapMeetingErr(err), true
 		}
 		return wireclient.JSONResponse(http.StatusOK, res), true
+	}
+
+	// POST /meetings/{id}/evidence-actions
+	if len(segs) == 3 && segs[0] == "meetings" && segs[2] == "evidence-actions" && method == http.MethodPost {
+		var in ProposeEvidenceActionInput
+		if err := json.Unmarshal(req.Body, &in); err != nil {
+			return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), true
+		}
+		in.ActorType = "user"
+		res, err := p.ProposeEvidenceAction(ctx, req.Principal, segs[1], in)
+		if err != nil {
+			return mapMeetingErr(err), true
+		}
+		return wireclient.JSONResponse(http.StatusCreated, res), true
+	}
+
+	// GET /meetings/{id}/evidence-links
+	if len(segs) == 3 && segs[0] == "meetings" && segs[2] == "evidence-links" && method == http.MethodGet {
+		items, err := p.ListEvidenceLinks(ctx, req.Principal, segs[1])
+		if err != nil {
+			return mapMeetingErr(err), true
+		}
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{"items": items, "total": len(items)}), true
 	}
 
 	// GET/POST /meetings/{id}/action-proposals

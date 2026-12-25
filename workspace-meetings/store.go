@@ -82,6 +82,9 @@ type Store interface {
 	ClaimPendingProposalByApproval(ctx context.Context, approvalID, spaceID, targetStatus, actorID, errMsg string, decidedAt time.Time) (*MeetingActionProposal, bool, error)
 	CompleteActionProposal(ctx context.Context, proposalID, status string, execResult map[string]any, errMsg string, now time.Time) error
 
+	CreateEvidenceLink(ctx context.Context, link MeetingEvidenceLink) (*MeetingEvidenceLink, error)
+	ListEvidenceLinks(ctx context.Context, meetingID string) ([]MeetingEvidenceLink, error)
+
 	Ping(ctx context.Context) error
 	Close()
 }
@@ -100,6 +103,7 @@ type MemoryStore struct {
 	captureSessions      map[string]CaptureSession
 	audioSegments        map[string][]AudioSegment
 	actionProposals      map[string]MeetingActionProposal
+	evidenceLinks        map[string][]MeetingEvidenceLink
 }
 
 // NewMemoryStore creates an initialized MemoryStore.
@@ -116,6 +120,7 @@ func NewMemoryStore() *MemoryStore {
 		captureSessions:      make(map[string]CaptureSession),
 		audioSegments:        make(map[string][]AudioSegment),
 		actionProposals:      make(map[string]MeetingActionProposal),
+		evidenceLinks:        make(map[string][]MeetingEvidenceLink),
 	}
 }
 
@@ -959,7 +964,7 @@ type PGStore struct {
 // non-owner DDL on tables adopted via migrate-adopt-external), and inspects actual columns
 // and CHECK constraints for full fresh + legacy adopted compatibility.
 func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
-	pool, err := suitekit.OpenPGPool(ctx, dsn, SchemaName, embeddedMigrationSQL)
+	pool, err := suitekit.OpenPGPool(ctx, dsn, SchemaName, combinedMigrationSQL())
 	if err != nil {
 		return nil, err
 	}

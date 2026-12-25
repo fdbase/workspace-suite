@@ -88,14 +88,21 @@ type HonestSearchHit struct {
 
 // HonestSearchResult is the deterministic 7-state honest retrieval envelope.
 type HonestSearchResult struct {
-	Status           string            `json:"status"` // found | truncated | not_found | disabled | privacy_off | no_permission | no_coverage
-	Message          string            `json:"message"`
-	Query            string            `json:"query"`
-	TotalHits        int               `json:"total_hits"`
-	Truncated        bool              `json:"truncated"`
-	Matches          []HonestSearchHit `json:"matches"`
-	MissingIntervals []MissingInterval `json:"missing_intervals,omitempty"`
-	PromptDataBlock  string            `json:"prompt_data_block,omitempty"`
+	Status                string                  `json:"status"` // found | truncated | not_found | disabled | privacy_off | no_permission | no_coverage
+	Message               string                  `json:"message"`
+	Query                 string                  `json:"query"`
+	TotalHits             int                     `json:"total_hits"`
+	Truncated             bool                    `json:"truncated"`
+	Matches               []HonestSearchHit       `json:"matches"`
+	MissingIntervals      []MissingInterval       `json:"missing_intervals,omitempty"`
+	PromptDataBlock       string                  `json:"prompt_data_block,omitempty"`
+	RetrievalState        RetrievalState          `json:"retrieval_state"`
+	HonestReason          string                  `json:"honest_reason,omitempty"`
+	SearchedMeetingsCount int                     `json:"searched_meetings_count"`
+	CoverageGaps          []string                `json:"coverage_gaps,omitempty"`
+	Coverage              HonestSearchCoverage    `json:"coverage"`
+	Anchors               []MeetingEvidenceAnchor `json:"anchors"`
+	ConflictPairs         []EvidenceConflictPair  `json:"conflict_pairs,omitempty"`
 }
 
 // FormatUntrustedTranscriptBlock isolates untrusted meeting transcript text inside an explicit
@@ -332,7 +339,7 @@ func (p *Plugin) SearchMeetingsHonest(ctx context.Context, principal extsdk.Prin
 			status = HonestStatusTruncated
 			msg = fmt.Sprintf("Found %d evidence hit(s); results truncated to limit=%d.", totalHits, limit)
 		}
-		return &HonestSearchResult{
+		return enrichHonestSearchResult(searched, &HonestSearchResult{
 			Status:           status,
 			Message:          msg,
 			Query:            q,
@@ -341,12 +348,12 @@ func (p *Plugin) SearchMeetingsHonest(ctx context.Context, principal extsdk.Prin
 			Matches:          hits,
 			MissingIntervals: missingIntervals,
 			PromptDataBlock:  buildHonestPromptDataBlock(hits),
-		}, nil
+		}), nil
 	}
 
 	// 4. Zero hits: check no_coverage first when a time window was requested and uncovered/gap intervals exist.
 	if hasWindow && len(missingIntervals) > 0 {
-		return &HonestSearchResult{
+		return enrichHonestSearchResult(searched, &HonestSearchResult{
 			Status:           HonestStatusNoCoverage,
 			Message:          "No recording coverage or capture gap detected in the requested time window.",
 			Query:            q,
@@ -354,23 +361,23 @@ func (p *Plugin) SearchMeetingsHonest(ctx context.Context, principal extsdk.Prin
 			Truncated:        false,
 			Matches:          []HonestSearchHit{},
 			MissingIntervals: missingIntervals,
-		}, nil
+		}), nil
 	}
 
 	// 5. Check personal-* privacy wall without leaking any private transcript text.
 	if !in.IncludePrivatePersonal && strings.TrimSpace(principal.UserID) != "" && q != "" {
 		hasPriv, pErr := p.store.HasUnpromotedPersonalMatch(ctx, principal.OrgID, principal.UserID, requestedSpaceIDs, spaceSlug, q)
 		if pErr == nil && hasPriv {
-			return &HonestSearchResult{
+			return enrichHonestSearchResult(searched, &HonestSearchResult{
 				Status:  HonestStatusPrivacyOff,
 				Message: "Matching content exists only in a private personal-* space that has not been promoted to this team space.",
 				Query:   q,
 				Matches: []HonestSearchHit{},
-			}, nil
+			}), nil
 		}
 	}
 
-	return &HonestSearchResult{
+	return enrichHonestSearchResult(searched, &HonestSearchResult{
 		Status:           HonestStatusNotFound,
 		Message:          "No matching meeting transcript evidence found.",
 		Query:            q,
@@ -378,7 +385,7 @@ func (p *Plugin) SearchMeetingsHonest(ctx context.Context, principal extsdk.Prin
 		Truncated:        false,
 		Matches:          []HonestSearchHit{},
 		MissingIntervals: missingIntervals,
-	}, nil
+	}), nil
 }
 
 type utcInterval struct {
