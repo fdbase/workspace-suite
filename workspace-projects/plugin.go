@@ -883,6 +883,9 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid create payload: " + err.Error()), nil
 		}
+		// Clear server-owned fields to prevent ID overwrite or version spoofing.
+		in.ID = ""
+		in.MemoryVersion = 0
 		if in.SpaceSlug == "" {
 			in.SpaceSlug = inv.SpaceSlug
 		}
@@ -928,7 +931,7 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 			return suitekit.ToolErr(err.Error()), nil
 		}
 		act := actionWrite
-		if in.Visibility != nil {
+		if in.Visibility != nil && !strings.EqualFold(strings.TrimSpace(*in.Visibility), proj.Visibility) {
 			act = actionManage
 		}
 		if err := p.authorizeProject(ctx, inv.Principal, proj, act); err != nil {
@@ -1010,6 +1013,7 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid link payload: " + err.Error()), nil
 		}
+		in.ID = ""
 		proj, err := p.store.GetProject(ctx, in.ProjectID)
 		if err != nil {
 			return suitekit.ToolErr(err.Error()), nil
@@ -1017,12 +1021,15 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := p.authorizeProject(ctx, inv.Principal, proj, actionWrite); err != nil {
 			return suitekit.ToolErr(err.Error()), nil
 		}
-		if !p.canReadLinkedURI(ctx, inv.Principal, proj, in.TargetURI) {
-			return suitekit.ToolErr(ErrForbidden.Error()), nil
-		}
 		in.OrgID = proj.OrgID
 		in.SpaceID = proj.SpaceID
 		in.AddedBy = inv.Principal.UserID
+		if err := validateProjectLink(&in); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		if !p.canReadLinkedURI(ctx, inv.Principal, proj, in.TargetURI) {
+			return suitekit.ToolErr(ErrForbidden.Error()), nil
+		}
 		link, err := p.store.AddLink(ctx, in)
 		if err != nil {
 			return suitekit.ToolErr(err.Error()), nil
@@ -1072,6 +1079,14 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid memory payload: " + err.Error()), nil
 		}
+		// Clear server-owned fields to prevent ID overwrite or version/status spoofing.
+		in.ID = ""
+		in.Version = 0
+		in.Status = ""
+		in.ApprovedBy = ""
+		in.ApprovedAt = nil
+		in.Stale = false
+		in.StaleReason = ""
 		proj, err := p.store.GetProject(ctx, in.ProjectID)
 		if err != nil {
 			return suitekit.ToolErr(err.Error()), nil
@@ -1423,6 +1438,9 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 			if err := json.Unmarshal(req.Body, &proj); err != nil {
 				return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
 			}
+			// Clear server-owned fields to prevent ID overwrite or version spoofing.
+			proj.ID = ""
+			proj.MemoryVersion = 0
 			if err := p.authorizeCreateProject(req.Principal, &proj); err != nil {
 				return mapProjectErr(err), nil
 			}
@@ -1455,7 +1473,7 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 					return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
 				}
 				act := actionWrite
-				if in.Visibility != nil {
+				if in.Visibility != nil && !strings.EqualFold(strings.TrimSpace(*in.Visibility), proj.Visibility) {
 					act = actionManage
 				}
 				if err := p.authorizeProject(ctx, req.Principal, proj, act); err != nil {
@@ -1541,6 +1559,7 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 					if err := json.Unmarshal(req.Body, &link); err != nil {
 						return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
 					}
+					link.ID = ""
 					link.ProjectID = pid
 					link.OrgID = proj.OrgID
 					link.SpaceID = proj.SpaceID
@@ -1619,6 +1638,14 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 					if err := json.Unmarshal(req.Body, &mem); err != nil {
 						return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
 					}
+					// Clear server-owned fields to prevent ID overwrite or version/status spoofing.
+					mem.ID = ""
+					mem.Version = 0
+					mem.Status = ""
+					mem.ApprovedBy = ""
+					mem.ApprovedAt = nil
+					mem.Stale = false
+					mem.StaleReason = ""
 					mem.ProjectID = pid
 					mem.OrgID = proj.OrgID
 					// Always bind ProposedBy to authenticated principal to prevent self-approval bypass.

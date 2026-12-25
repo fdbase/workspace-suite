@@ -480,6 +480,10 @@ func (p *Plugin) filterLinksForPrincipal(ctx context.Context, principal extsdk.P
 }
 
 func (p *Plugin) canReadLinkedURI(ctx context.Context, principal extsdk.Principal, proj *Project, targetURI string) bool {
+	targetURI = strings.TrimSpace(targetURI)
+	if targetURI == "" {
+		return false
+	}
 	if strings.HasPrefix(targetURI, extsdk.URIScheme) {
 		parsed, err := extsdk.ParseURI(targetURI)
 		if err != nil {
@@ -498,11 +502,24 @@ func (p *Plugin) canReadLinkedURI(ctx context.Context, principal extsdk.Principa
 				return false
 			}
 		}
-		// If link targets another workspace-projects private project, enforce its project ACL too.
-		if (parsed.Provider == DefaultSlug || parsed.Provider == "projects" || parsed.Provider == "ext:projects") && parsed.Kind == "project" && parsed.ResourceID != proj.ID {
-			if linkedProj, err := p.store.GetProject(ctx, parsed.ResourceID); err == nil {
-				if err := p.authorizeProject(ctx, principal, linkedProj, actionRead); err != nil {
-					return false
+		// If link targets another workspace-projects private project or memory, enforce its project ACL too.
+		if parsed.Provider == DefaultSlug || parsed.Provider == "projects" || parsed.Provider == "ext:projects" {
+			switch parsed.Kind {
+			case "project":
+				if parsed.ResourceID != proj.ID {
+					if linkedProj, err := p.store.GetProject(ctx, parsed.ResourceID); err == nil {
+						if err := p.authorizeProject(ctx, principal, linkedProj, actionRead); err != nil {
+							return false
+						}
+					}
+				}
+			case "memory":
+				if linkedMem, err := p.store.GetMemoryByID(ctx, parsed.ResourceID); err == nil {
+					if linkedProj, err := p.store.GetProject(ctx, linkedMem.ProjectID); err == nil {
+						if err := p.authorizeProject(ctx, principal, linkedProj, actionRead); err != nil {
+							return false
+						}
+					}
 				}
 			}
 		}

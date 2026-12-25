@@ -107,6 +107,9 @@ func (m *MemoryStore) CreateProject(_ context.Context, proj Project) (*Project, 
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, exists := m.projects[proj.ID]; exists {
+		return nil, fmt.Errorf("%w: project id %q already exists", ErrConflict, proj.ID)
+	}
 	m.projects[proj.ID] = proj
 	if proj.OwnerID != "" {
 		if m.members[proj.ID] == nil {
@@ -262,18 +265,22 @@ func (m *MemoryStore) UpsertMember(_ context.Context, member ProjectMember) (*Pr
 	if m.members[member.ProjectID] == nil {
 		m.members[member.ProjectID] = make(map[string]ProjectMember)
 	}
-	// Protect last owner of a private project from demotion.
-	if proj.Visibility == VisibilityPrivate && member.Role != MemberRoleOwner {
-		if existing, exists := m.members[member.ProjectID][member.UserID]; exists && existing.Role == MemberRoleOwner {
-			otherOwners := 0
-			for uid, mem := range m.members[member.ProjectID] {
-				if uid != member.UserID && mem.Role == MemberRoleOwner {
-					otherOwners++
+	// Protect last owner of a private project from demotion, and transfer proj.OwnerID if demoting owner_id.
+	if existing, exists := m.members[member.ProjectID][member.UserID]; exists && existing.Role == MemberRoleOwner && member.Role != MemberRoleOwner {
+		nextOwner := ""
+		for uid, mem := range m.members[member.ProjectID] {
+			if uid != member.UserID && mem.Role == MemberRoleOwner {
+				if nextOwner == "" || uid < nextOwner {
+					nextOwner = uid
 				}
 			}
-			if otherOwners == 0 {
-				return nil, fmt.Errorf("%w: cannot demote the last owner of a private project", ErrInvalidState)
-			}
+		}
+		if proj.Visibility == VisibilityPrivate && nextOwner == "" {
+			return nil, fmt.Errorf("%w: cannot demote the last owner of a private project", ErrInvalidState)
+		}
+		if strings.EqualFold(proj.OwnerID, member.UserID) {
+			proj.OwnerID = nextOwner
+			m.projects[member.ProjectID] = proj
 		}
 	}
 	now := time.Now().UTC()
@@ -304,16 +311,27 @@ func (m *MemoryStore) RemoveMember(_ context.Context, projectID, userID string) 
 	if !ok {
 		return ErrNotFound
 	}
-	if proj.Visibility == VisibilityPrivate && existing.Role == MemberRoleOwner {
-		otherOwners := 0
+	if existing.Role == MemberRoleOwner {
+		nextOwner := ""
 		for uid, mem := range m.members[projectID] {
 			if uid != userID && mem.Role == MemberRoleOwner {
-				otherOwners++
+				if nextOwner == "" || uid < nextOwner {
+					nextOwner = uid
+				}
 			}
 		}
-		if otherOwners == 0 {
+		if proj.Visibility == VisibilityPrivate && nextOwner == "" {
 			return fmt.Errorf("%w: cannot remove the last owner of a private project", ErrInvalidState)
 		}
+		if strings.EqualFold(proj.OwnerID, userID) {
+			proj.OwnerID = nextOwner
+			proj.UpdatedAt = time.Now().UTC()
+			m.projects[projectID] = proj
+		}
+	} else if strings.EqualFold(proj.OwnerID, userID) {
+		proj.OwnerID = ""
+		proj.UpdatedAt = time.Now().UTC()
+		m.projects[projectID] = proj
 	}
 	delete(m.members[projectID], userID)
 	return nil
@@ -479,18 +497,20 @@ func (m *MemoryStore) ProposeMemory(_ context.Context, mem ProjectMemory) (*Proj
 	if mem.OrgID == "" {
 		mem.OrgID = proj.OrgID
 	}
-	mem.Status = MemoryStatusProposed
-	if mem.Version <= 0 {
-		mem.Version = 1
+	for _, mm := range m.memories {
+		if _, exists := mm[mem.ID]; exists {
+			return nil, fmt.Errorf("%w: memory id %q already exists", ErrConflict, mem.ID)
+		}
 	}
+	mem.Status = MemoryStatusProposed
+	// Always derive version server-side (prevent version spoofing).
+	mem.Version = 1
 	if mem.SupersedesID != "" {
 		prev, exists := m.memories[mem.ProjectID][mem.SupersedesID]
 		if !exists {
 			return nil, fmt.Errorf("%w: superseded memory %q not found in project", ErrNotFound, mem.SupersedesID)
 		}
-		if prev.Version+1 > mem.Version {
-			mem.Version = prev.Version + 1
-		}
+		mem.Version = prev.Version + 1
 	}
 	mem.Stale = false
 	mem.StaleReason = ""
@@ -1314,23 +1334,26 @@ func (s *PGStore) UpsertMember(ctx context.Context, member ProjectMember) (*Proj
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var projVis string
-	if err := tx.QueryRow(ctx, `SELECT visibility FROM app_workspace_projects.projects WHERE id = $1::uuid FOR UPDATE`, member.ProjectID).Scan(&projVis); err != nil {
+	var projVis, projOwnerID string
+	if err := tx.QueryRow(ctx, `SELECT visibility, COALESCE(owner_id::text, '') FROM app_workspace_projects.projects WHERE id = $1::uuid FOR UPDATE`, member.ProjectID).Scan(&projVis, &projOwnerID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
 
-	if projVis == VisibilityPrivate && member.Role != MemberRoleOwner {
+	if member.Role != MemberRoleOwner {
 		var curRole string
 		if err := tx.QueryRow(ctx, `SELECT role FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND user_id = $2::uuid`, member.ProjectID, member.UserID).Scan(&curRole); err == nil && curRole == MemberRoleOwner {
-			var otherOwners int
-			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND role = 'owner' AND user_id <> $2::uuid`, member.ProjectID, member.UserID).Scan(&otherOwners); err != nil {
-				return nil, err
-			}
-			if otherOwners == 0 {
+			var nextOwner string
+			_ = tx.QueryRow(ctx, `SELECT user_id::text FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND role = 'owner' AND user_id <> $2::uuid ORDER BY user_id ASC LIMIT 1`, member.ProjectID, member.UserID).Scan(&nextOwner)
+			if projVis == VisibilityPrivate && nextOwner == "" {
 				return nil, fmt.Errorf("%w: cannot demote the last owner of a private project", ErrInvalidState)
+			}
+			if strings.EqualFold(projOwnerID, member.UserID) {
+				if _, err := tx.Exec(ctx, `UPDATE app_workspace_projects.projects SET owner_id = NULLIF($2,'')::uuid, updated_at = now() WHERE id = $1::uuid`, member.ProjectID, nextOwner); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -1359,8 +1382,8 @@ func (s *PGStore) RemoveMember(ctx context.Context, projectID, userID string) er
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var projVis string
-	if err := tx.QueryRow(ctx, `SELECT visibility FROM app_workspace_projects.projects WHERE id = $1::uuid FOR UPDATE`, projectID).Scan(&projVis); err != nil {
+	var projVis, projOwnerID string
+	if err := tx.QueryRow(ctx, `SELECT visibility, COALESCE(owner_id::text, '') FROM app_workspace_projects.projects WHERE id = $1::uuid FOR UPDATE`, projectID).Scan(&projVis, &projOwnerID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -1373,14 +1396,12 @@ func (s *PGStore) RemoveMember(ctx context.Context, projectID, userID string) er
 		}
 		return err
 	}
-	if projVis == VisibilityPrivate && curRole == MemberRoleOwner {
-		var otherOwners int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND role = 'owner' AND user_id <> $2::uuid`, projectID, userID).Scan(&otherOwners); err != nil {
-			return err
-		}
-		if otherOwners == 0 {
-			return fmt.Errorf("%w: cannot remove the last owner of a private project", ErrInvalidState)
-		}
+	var nextOwner string
+	if curRole == MemberRoleOwner || strings.EqualFold(projOwnerID, userID) {
+		_ = tx.QueryRow(ctx, `SELECT user_id::text FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND role = 'owner' AND user_id <> $2::uuid ORDER BY user_id ASC LIMIT 1`, projectID, userID).Scan(&nextOwner)
+	}
+	if projVis == VisibilityPrivate && curRole == MemberRoleOwner && nextOwner == "" {
+		return fmt.Errorf("%w: cannot remove the last owner of a private project", ErrInvalidState)
 	}
 	ct, err := tx.Exec(ctx, `DELETE FROM app_workspace_projects.project_members WHERE project_id = $1::uuid AND user_id = $2::uuid`, projectID, userID)
 	if err != nil {
@@ -1388,6 +1409,11 @@ func (s *PGStore) RemoveMember(ctx context.Context, projectID, userID string) er
 	}
 	if ct.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if strings.EqualFold(projOwnerID, userID) {
+		if _, err := tx.Exec(ctx, `UPDATE app_workspace_projects.projects SET owner_id = NULLIF($2,'')::uuid, updated_at = now() WHERE id = $1::uuid`, projectID, nextOwner); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -1604,9 +1630,8 @@ func (s *PGStore) ProposeMemory(ctx context.Context, mem ProjectMemory) (*Projec
 		return nil, fmt.Errorf("%w: invalid proposed_by", ErrInvalidInput)
 	}
 	mem.Status = MemoryStatusProposed
-	if mem.Version <= 0 {
-		mem.Version = 1
-	}
+	// Always derive version server-side (prevent version spoofing).
+	mem.Version = 1
 	if mem.SupersedesID != "" {
 		if !suitekit.IsUUID(mem.SupersedesID) {
 			return nil, fmt.Errorf("%w: invalid supersedes_id", ErrInvalidInput)
@@ -1619,9 +1644,7 @@ func (s *PGStore) ProposeMemory(ctx context.Context, mem ProjectMemory) (*Projec
 		if err != nil {
 			return nil, err
 		}
-		if prevVersion+1 > mem.Version {
-			mem.Version = prevVersion + 1
-		}
+		mem.Version = prevVersion + 1
 	}
 	mem.Stale = false
 	mem.StaleReason = ""
@@ -2050,31 +2073,44 @@ WHERE 1=1`, s.projectSpaceSlugExpr()))
 		if len(principal.Scopes) > 0 && !principal.HasScope("space:read") && !principal.HasScope("read") {
 			return []Project{}, nil
 		}
-		if orgID := strings.TrimSpace(principal.OrgID); orgID != "" {
-			if !suitekit.IsUUID(orgID) {
-				return []Project{}, nil
-			}
-			b.WriteString(` AND p.org_id = ` + addArg(orgID) + `::uuid`)
+		// Fail closed on empty or invalid OrgID (projects.org_id is NOT NULL).
+		orgID := strings.TrimSpace(principal.OrgID)
+		if orgID == "" || !suitekit.IsUUID(orgID) {
+			return []Project{}, nil
 		}
+		b.WriteString(` AND p.org_id = ` + addArg(orgID) + `::uuid`)
 
-		// Space ACL filtering in SQL.
+		// Space ACL filtering in SQL (strictly mirroring checkPrincipalTenantAndSpace AND semantics).
 		if principal.IsPublicChannelPrincipal() {
-			pubSpaceID := ""
+			matchedSpace := false
 			if rawID, ok := principal.Attr("public_space_id"); ok && rawID != nil {
-				pubSpaceID = strings.TrimSpace(fmt.Sprint(rawID))
+				pubSpaceID := strings.TrimSpace(fmt.Sprint(rawID))
+				if pubSpaceID != "" {
+					if !suitekit.IsUUID(pubSpaceID) {
+						return []Project{}, nil
+					}
+					b.WriteString(` AND p.space_id = ` + addArg(pubSpaceID) + `::uuid`)
+					matchedSpace = true
+				}
 			}
-			allowedIDs, allowedSlugs, wildcard := extractReadableSpaces(*principal)
-			if pubSpaceID != "" && suitekit.IsUUID(pubSpaceID) {
-				allowedIDs = append(allowedIDs, pubSpaceID)
+			if len(principal.SpaceRoles) > 0 {
+				allowedIDs, allowedSlugs, wildcard := extractReadableSpaces(*principal)
+				if !wildcard {
+					if len(allowedIDs) == 0 && len(allowedSlugs) == 0 {
+						return []Project{}, nil
+					}
+					appendSpaceACLClause(&b, addArg, s.projectsHasSpaceSlug, allowedIDs, allowedSlugs)
+				}
+				matchedSpace = true
 			}
 			if ps := strings.TrimSpace(principal.SpaceSlug); ps != "" {
-				allowedSlugs = append(allowedSlugs, ps)
-			}
-			if !wildcard {
-				if len(allowedIDs) == 0 && len(allowedSlugs) == 0 {
-					return []Project{}, nil
+				if s.projectsHasSpaceSlug {
+					b.WriteString(` AND p.space_slug = ` + addArg(ps))
 				}
-				appendSpaceACLClause(&b, addArg, s.projectsHasSpaceSlug, allowedIDs, allowedSlugs)
+				matchedSpace = true
+			}
+			if !matchedSpace {
+				return []Project{}, nil
 			}
 			b.WriteString(` AND p.visibility = 'space'`)
 		} else {

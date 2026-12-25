@@ -317,21 +317,54 @@ WHERE c.contype = 'f'
 		t.Fatalf("PG17 cross-tenant search leak: err=%v hits=%+v", err, srCross)
 	}
 
+	// Blocker 4: Empty OrgID must fail closed in PGStore.SearchProjectsAuthorized (0 rows).
+	emptyOrg := extsdk.Principal{UserID: aliceID, OrgID: "", Role: extsdk.RoleOwner}
+	if emptyHits, err := store.SearchProjectsAuthorized(ctx, emptyOrg, "NEBULA77", nil, 10); err != nil || len(emptyHits) != 0 {
+		t.Fatalf("PG17 empty OrgID search leak: err=%v hits=%+v", err, emptyHits)
+	}
+
+	// Blocker 4: Public-channel principal with mismatched public_space_id + wildcard SpaceRoles must still return 0 rows (AND semantics).
+	otherSpaceID := suitekit.NewUUID()
+	pubMismatch := extsdk.DerivePublicChannelPrincipal(alice, otherSpaceID, nil)
+	pubMismatch.SpaceRoles = map[string]string{"*": "read"}
+	pubMismatch.SpaceSlug = spaceSlug
+	if pubHits, err := store.SearchProjectsAuthorized(ctx, pubMismatch, "NEBULA77", nil, 10); err != nil || len(pubHits) != 0 {
+		t.Fatalf("PG17 public_space_id AND-semantics leak: err=%v hits=%+v", err, pubHits)
+	}
+	pubMatch := extsdk.DerivePublicChannelPrincipal(alice, spaceID, nil)
+	pubMatch.SpaceSlug = spaceSlug
+	if pubOK, err := store.SearchProjectsAuthorized(ctx, pubMatch, "NEBULA77", nil, 10); err != nil || len(pubOK) != 1 || pubOK[0].ID != visProj.ID {
+		t.Fatalf("PG17 public_space_id matching space expected visProj, got err=%v hits=%+v", err, pubOK)
+	}
+
+	// Blocker 2: Removed original owner on PGStore loses owner_id fallback access completely.
+	if _, err := store.UpsertMember(ctx, ProjectMember{ProjectID: proj.ID, UserID: bobID, Role: MemberRoleOwner, AddedBy: aliceID}); err != nil {
+		t.Fatalf("PG17 promote Bob to owner: %v", err)
+	}
+	if err := store.RemoveMember(ctx, proj.ID, aliceID); err != nil {
+		t.Fatalf("PG17 RemoveMember original owner Alice: %v", err)
+	}
+	if role, isMem, err := store.GetMemberRole(ctx, proj.ID, aliceID); err != nil || isMem || role != "" {
+		t.Fatalf("PG17 removed original owner retained role=%q isMem=%v err=%v", role, isMem, err)
+	}
+	if res, _ := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: alice, Method: http.MethodGet, Path: "/projects/" + proj.ID}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("PG17 removed original owner HTTP GET expected 403, got %d", res.StatusCode)
+	}
+
 	// Update/Delete project, link, and member CRUD in PG17.
 	newName := "PG Updated Name"
-	if upd, err := store.UpdateProject(ctx, visProj.ID, UpdateProjectInput{Name: &newName, ActorID: aliceID}); err != nil || upd.Name != newName {
+	if upd, err := store.UpdateProject(ctx, visProj.ID, UpdateProjectInput{Name: &newName, ActorID: bobID}); err != nil || upd.Name != newName {
 		t.Fatalf("PG17 UpdateProject failed: err=%v upd=%+v", err, upd)
 	}
 	if err := store.RemoveMember(ctx, proj.ID, viewerID); err != nil {
 		t.Fatalf("PG17 RemoveMember viewer failed: %v", err)
 	}
-	if err := store.RemoveMember(ctx, proj.ID, aliceID); !errors.Is(err, ErrInvalidState) {
-		t.Fatalf("PG17 RemoveMember last owner expected ErrInvalidState, got %v", err)
+	if err := store.RemoveMember(ctx, proj.ID, bobID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("PG17 RemoveMember last owner Bob expected ErrInvalidState, got %v", err)
 	}
 	if err := store.DeleteLink(ctx, proj.ID, links[0].ID); err != nil {
 		t.Fatalf("PG17 DeleteLink failed: %v", err)
 	}
-	_ = alice
 
 	// DeleteBySpace with non-UUID spaceID cleans up project and cascaded child rows.
 	removed, err := store.DeleteBySpace(ctx, "non-uuid-space", spaceSlug)

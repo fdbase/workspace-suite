@@ -932,3 +932,167 @@ func TestEmbeddedL2UIZeroXSSAndGovernanceControls(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyReviewBlockerRegressions(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	alice := extsdk.Principal{UserID: "u-alice", OrgID: "org-1", Role: extsdk.RoleOwner, SpaceRoles: map[string]string{"sp-eng": "admin"}}
+	bob := extsdk.Principal{UserID: "u-bob", OrgID: "org-1", Role: extsdk.RoleMember, SpaceRoles: map[string]string{"sp-eng": "write"}}
+	eve := extsdk.Principal{UserID: "u-eve", OrgID: "org-2", Role: extsdk.RoleOwner, SpaceRoles: map[string]string{"sp-eng": "admin"}}
+
+	// --- Blocker 1: Caller-supplied ID overwrite & version spoofing ---
+	privProj, err := p.Store().CreateProject(ctx, Project{
+		OrgID:      "org-1",
+		SpaceID:    "sp-eng",
+		SpaceSlug:  "eng",
+		Name:       "Alice Private",
+		Visibility: VisibilityPrivate,
+		OwnerID:    alice.UserID,
+	})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	if _, err := p.Store().UpsertMember(ctx, ProjectMember{ProjectID: privProj.ID, UserID: bob.UserID, Role: MemberRoleEditor, AddedBy: alice.UserID}); err != nil {
+		t.Fatalf("UpsertMember Bob: %v", err)
+	}
+
+	// Attacker in org-2 tries POST /projects and ToolCreateProject with privProj.ID and memory_version=99.
+	overRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: eve,
+		Method:    http.MethodPost,
+		Path:      "/projects",
+		Body:      json.RawMessage(`{"id":"` + privProj.ID + `","space_id":"sp-eng","space_slug":"eng","name":"Hijacked","memory_version":99}`),
+	})
+	if overRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /projects expected 201 with freshly generated ID, got %d", overRes.StatusCode)
+	}
+	var eveProj Project
+	_ = json.Unmarshal(overRes.Body, &eveProj)
+	if eveProj.ID == privProj.ID || eveProj.MemoryVersion != 0 {
+		t.Fatalf("OVERWRITE/SPOOF BUG: attacker reused id=%q or memory_version=%d", eveProj.ID, eveProj.MemoryVersion)
+	}
+	stillAlice, _ := p.Store().GetProject(ctx, privProj.ID)
+	if stillAlice.Name != "Alice Private" || stillAlice.OrgID != "org-1" {
+		t.Fatalf("CROSS-TENANT OVERWRITE: privProj was mutated to %+v", stillAlice)
+	}
+	// Direct MemoryStore duplicate ID must fail with ErrConflict.
+	if _, err := p.Store().CreateProject(ctx, Project{ID: privProj.ID, OrgID: "org-2", Name: "Dup"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate project ID, got %v", err)
+	}
+
+	// Propose memory with spoofed ID + version=99 must get fresh ID and version=1, leaving existing memory intact.
+	origMem, _ := p.Store().ProposeMemory(ctx, ProjectMemory{ProjectID: privProj.ID, Kind: MemoryKindDecision, Title: "Real Decision", ContentMD: "Original", ProposedBy: alice.UserID})
+	_, _ = p.Store().ApproveMemory(ctx, privProj.ID, origMem.ID, bob.UserID)
+
+	spoofMemRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: bob,
+		Method:    http.MethodPost,
+		Path:      "/projects/" + privProj.ID + "/memory",
+		Body:      json.RawMessage(`{"id":"` + origMem.ID + `","kind":"decision","title":"Overwrite","content_md":"Tampered","version":99,"status":"active"}`),
+	})
+	if spoofMemRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /memory expected 201, got %d", spoofMemRes.StatusCode)
+	}
+	var spoofedMem ProjectMemory
+	_ = json.Unmarshal(spoofMemRes.Body, &spoofedMem)
+	if spoofedMem.ID == origMem.ID || spoofedMem.Version != 1 || spoofedMem.Status != MemoryStatusProposed {
+		t.Fatalf("MEMORY SPOOF/OVERWRITE BUG: got %+v", spoofedMem)
+	}
+	reloadedOrig, _ := p.Store().GetMemory(ctx, privProj.ID, origMem.ID)
+	if reloadedOrig.Title != "Real Decision" || reloadedOrig.Status != MemoryStatusActive {
+		t.Fatalf("ACTIVE MEMORY OVERWRITTEN: got %+v", reloadedOrig)
+	}
+	if _, err := p.Store().ProposeMemory(ctx, ProjectMemory{ID: origMem.ID, ProjectID: privProj.ID, Kind: MemoryKindDecision, Title: "Dup", ContentMD: "Dup"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate memory ID, got %v", err)
+	}
+
+	// --- Minor 5: Editor CAN edit name/brief when UI sends unchanged visibility, CANNOT change visibility ---
+	edEditOK, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: bob,
+		Method:    http.MethodPatch,
+		Path:      "/projects/" + privProj.ID,
+		Body:      json.RawMessage(`{"name":"Alice Private Renamed","brief_md":"Updated by editor","visibility":"private"}`),
+	})
+	if edEditOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected editor to update name/brief with unchanged visibility, got %d (%s)", edEditOK.StatusCode, string(edEditOK.Body))
+	}
+	edVisBlocked, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: bob,
+		Method:    http.MethodPatch,
+		Path:      "/projects/" + privProj.ID,
+		Body:      json.RawMessage(`{"visibility":"space"}`),
+	})
+	if edVisBlocked.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected editor changing visibility to return 403, got %d", edVisBlocked.StatusCode)
+	}
+
+	// --- Blocker 2: Removed original owner loses ALL access (403) after ownership transfer ---
+	if _, err := p.Store().UpsertMember(ctx, ProjectMember{ProjectID: privProj.ID, UserID: bob.UserID, Role: MemberRoleOwner, AddedBy: alice.UserID}); err != nil {
+		t.Fatalf("promote Bob to owner: %v", err)
+	}
+	if remRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: bob,
+		Method:    http.MethodDelete,
+		Path:      "/projects/" + privProj.ID + "/members/" + alice.UserID,
+	}); remRes.StatusCode != http.StatusOK {
+		t.Fatalf("remove original owner Alice failed: %d %s", remRes.StatusCode, string(remRes.Body))
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: alice,
+		Method:    http.MethodGet,
+		Path:      "/projects/" + privProj.ID,
+	}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("REMOVED OWNER RETENTION BUG: Alice still accessed private project (HTTP %d)", res.StatusCode)
+	}
+	if sr, _ := p.Search(ctx, alice, extsdk.SearchQuery{Query: "Alice Private", SpaceSlugs: []string{"eng"}}); len(sr.Hits) != 0 {
+		t.Fatalf("REMOVED OWNER SEARCH LEAK: Alice still found removed private project: %+v", sr.Hits)
+	}
+
+	// --- Blocker 3: ToolAddLink whitespace ACL bypass & private-memory URI ACL ---
+	spaceProj, _ := p.Store().CreateProject(ctx, Project{
+		OrgID:      "org-1",
+		SpaceID:    "sp-eng",
+		SpaceSlug:  "eng",
+		Name:       "Space Target",
+		Visibility: VisibilitySpace,
+		OwnerID:    alice.UserID,
+	})
+	// Leading whitespace before cross-space fdb:// URI MUST be rejected by ToolAddLink!
+	wsLinkRes, _ := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolAddLink,
+		Principal: alice,
+		Arguments: json.RawMessage(`{"project_id":"` + spaceProj.ID + `","target_uri":" fdb://hr/kb/doc/secret"}`),
+	})
+	if !wsLinkRes.IsError {
+		t.Fatalf("WHITESPACE ACL BYPASS: ToolAddLink accepted cross-space URI with leading whitespace: %+v", wsLinkRes)
+	}
+
+	// Private-memory URI in same space MUST be blocked for non-member Alice (who was removed from privProj above)!
+	privMemURI := MemoryURI("eng", origMem.ID)
+	memLinkRes, _ := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolAddLink,
+		Principal: alice,
+		Arguments: json.RawMessage(`{"project_id":"` + spaceProj.ID + `","target_uri":"` + privMemURI + `"}`),
+	})
+	if !memLinkRes.IsError {
+		t.Fatalf("PRIVATE MEMORY URI ACL BYPASS: non-member Alice linked private memory URI %q", privMemURI)
+	}
+	// Even if Bob (owner of privProj) links privMemURI onto spaceProj, Alice must NOT see it in ContextPack or GET /links!
+	if _, err := p.Store().AddLink(ctx, ProjectLink{ProjectID: spaceProj.ID, TargetURI: privMemURI, Relation: RelationDecision, AddedBy: bob.UserID}); err != nil {
+		t.Fatalf("AddLink privMemURI by Bob: %v", err)
+	}
+	packAlice, err := p.BuildContextPack(ctx, alice, spaceProj.ID, 4096)
+	if err != nil {
+		t.Fatalf("BuildContextPack spaceProj for Alice: %v", err)
+	}
+	for _, it := range packAlice.Items {
+		if it.URI == privMemURI {
+			t.Fatalf("PRIVATE MEMORY URI LEAKED in ContextPack to non-member Alice: %+v", it)
+		}
+	}
+}
