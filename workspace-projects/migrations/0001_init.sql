@@ -101,3 +101,6 @@ CREATE INDEX IF NOT EXISTS idx_ws_project_memory_active
 
 CREATE INDEX IF NOT EXISTS idx_ws_project_memory_sources
     ON app_workspace_projects.project_memory USING GIN (source_links jsonb_path_ops);
+
+CREATE INDEX IF NOT EXISTS idx_ws_project_memory_search_tokens
+    ON app_workspace_projects.project_memory USING GIN (search_tokens);

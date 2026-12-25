@@ -14,7 +14,8 @@
     memories: [],
     links: [],
     members: [],
-    contextPack: null
+    contextPack: null,
+    showRawContext: false
   };
 
   function $(id) { return document.getElementById(id); }
@@ -40,14 +41,21 @@
     $("lbl-proj-vis").textContent = client.t("Visibility", "可见性");
     $("lbl-proj-brief").textContent = client.t("Project Brief (Markdown)", "项目简介（Markdown）");
     $("btn-submit-proj").textContent = client.t("Create Project", "创建项目");
+    $("btn-edit-project").textContent = client.t("Edit", "编辑");
+    $("btn-delete-project").textContent = client.t("Delete", "删除");
+    $("btn-save-project").textContent = client.t("Save Changes", "保存更改");
+    $("btn-cancel-edit").textContent = client.t("Cancel", "取消");
     $("lbl-memory").textContent = client.t("Governed Memory & Approvals", "受控记忆与审批");
     $("btn-propose-mem").textContent = client.t("Propose Memory", "提交记忆提案");
     $("lbl-links").textContent = client.t("Polymorphic Resource Links", "多态资源关联");
     $("btn-add-link").textContent = client.t("Add Link", "添加关联");
     $("lbl-members").textContent = client.t("Members", "项目成员");
     $("btn-add-member").textContent = client.t("Add Member", "添加成员");
-    $("lbl-context").textContent = client.t("Token-Budgeted AI Context Pack", "AI 上下文包预览");
-    $("btn-refresh-context").textContent = client.t("Refresh", "刷新");
+    $("lbl-context").textContent = client.t("7-Section Token-Budgeted AI Context Pack", "7 段式 AI 上下文包");
+    $("btn-refresh-context").textContent = client.t("Rebuild Pack", "重新组装");
+    $("btn-toggle-raw-context").textContent = state.showRawContext
+      ? client.t("Structured View", "结构化视图")
+      : client.t("Raw JSON", "原始 JSON");
     var ctx = client.getContext();
     $("space-badge").textContent = ctx.spaceSlug ? ("/" + ctx.spaceSlug) : "";
   }
@@ -77,47 +85,141 @@
     });
   }
 
+  function showMemoryDiff(memoryId) {
+    client.api("GET", "/projects/" + encodeURIComponent(state.selectedId) + "/memory/" + encodeURIComponent(memoryId) + "/diff")
+      .then(function (res) {
+        var diff = res.body || {};
+        $("memory-diff-title").textContent = client.t("Memory Diff", "记忆版本差异") + " (v" + (diff.from_version || 0) + " -> v" + (diff.to_version || 1) + ")";
+        $("memory-diff-output").textContent = diff.unified_diff || JSON.stringify(diff, null, 2);
+        $("memory-diff-panel").classList.remove("tone-hidden");
+      })
+      .catch(function (err) { setStatus(err.message, "error"); });
+  }
+
   function renderMemories() {
     var list = $("memory-list");
     clearNode(list);
     $("memory-count").textContent = String(state.memories.length);
     if (!state.memories.length) {
-      list.appendChild(el("div", { class: "tone-empty", text: client.t("No project memories yet", "暂无受控记忆记录") }));
+      list.appendChild(el("div", { class: "tone-empty", text: client.t("No project memories matching filter", "暂无符合条件的记忆记录") }));
       return;
     }
     state.memories.forEach(function (mem) {
-      var statusCls = mem.status === "active" ? " tone-badge-success" : mem.status === "proposed" ? " tone-badge-warning" : "";
+      var statusCls = mem.status === "active"
+        ? " tone-badge-success"
+        : mem.status === "proposed"
+          ? " tone-badge-warning"
+          : mem.status === "rejected"
+            ? " tone-badge-danger"
+            : "";
       var badges = [
         el("span", { class: "tone-badge" + statusCls, text: mem.status }),
-        el("span", { class: "tone-badge", text: mem.kind || "fact" })
+        el("span", { class: "tone-badge", text: mem.kind || "fact" }),
+        el("span", { class: "tone-badge", text: mem.authority || "agent" }),
+        el("span", { class: "tone-badge", text: "v" + (mem.version || 1) })
       ];
       if (mem.stale) {
         badges.push(el("span", { class: "tone-badge tone-badge-danger", text: client.t("stale", "已过期") }));
       }
-      var rightControl = mem.status === "proposed"
-        ? el("button", {
-            type: "button",
-            class: "tone-btn tone-btn-primary tone-btn-sm",
-            text: client.t("Approve", "批准生效"),
-            onClick: function () {
-              client.api("POST", "/projects/" + encodeURIComponent(state.selectedId) + "/memory/" + encodeURIComponent(mem.id) + "/approve")
-                .then(function () {
-                  setStatus(client.t("Memory approved", "记忆已批准生效"), "success");
-                  selectProject(state.selectedId);
-                })
-                .catch(function (err) { setStatus(err.message, "error"); });
-            }
-          })
-        : el("span", { class: "tone-item-meta", text: "v" + (mem.version || 1) });
+      if (mem.expires_at) {
+        badges.push(el("span", { class: "tone-badge tone-badge-info", text: "exp: " + String(mem.expires_at).slice(0, 10) }));
+      }
+
+      var actions = [];
+      if (mem.status === "proposed") {
+        actions.push(el("button", {
+          type: "button",
+          class: "tone-btn tone-btn-primary tone-btn-sm",
+          text: client.t("Approve", "批准"),
+          onClick: function () {
+            client.api("POST", "/projects/" + encodeURIComponent(state.selectedId) + "/memory/" + encodeURIComponent(mem.id) + "/approve")
+              .then(function () {
+                setStatus(client.t("Memory approved", "记忆已批准生效"), "success");
+                selectProject(state.selectedId);
+              })
+              .catch(function (err) { setStatus(err.message, "error"); });
+          }
+        }));
+        actions.push(el("button", {
+          type: "button",
+          class: "tone-btn tone-btn-danger tone-btn-sm",
+          text: client.t("Reject", "驳回"),
+          onClick: function () {
+            client.api("POST", "/projects/" + encodeURIComponent(state.selectedId) + "/memory/" + encodeURIComponent(mem.id) + "/reject")
+              .then(function () {
+                setStatus(client.t("Memory rejected", "记忆提案已驳回"), "success");
+                selectProject(state.selectedId);
+              })
+              .catch(function (err) { setStatus(err.message, "error"); });
+          }
+        }));
+      }
+      if (mem.status === "active") {
+        actions.push(el("button", {
+          type: "button",
+          class: "tone-btn tone-btn-sm",
+          text: client.t("Supersede", "更新取代"),
+          onClick: function () {
+            $("mem-supersedes").value = mem.id;
+            $("mem-kind").value = mem.kind || "decision";
+            $("mem-title").value = mem.title || "";
+            $("mem-content").value = mem.content_md || "";
+            $("mem-title").focus();
+          }
+        }));
+        actions.push(el("button", {
+          type: "button",
+          class: "tone-btn tone-btn-sm",
+          text: mem.expires_at ? client.t("Clear Expiry", "清除过期") : client.t("+30d Expiry", "+30天过期"),
+          onClick: function () {
+            var nextExp = mem.expires_at ? null : new Date(Date.now() + 30 * 86400000).toISOString();
+            client.api("PATCH", "/projects/" + encodeURIComponent(state.selectedId) + "/memory/" + encodeURIComponent(mem.id), {
+              body: { expires_at: nextExp }
+            }).then(function () {
+              setStatus(client.t("Memory expiry updated", "记忆过期时间已更新"), "success");
+              selectProject(state.selectedId);
+            }).catch(function (err) { setStatus(err.message, "error"); });
+          }
+        }));
+      }
+      if (mem.status === "active" || mem.status === "proposed") {
+        actions.push(el("button", {
+          type: "button",
+          class: "tone-btn tone-btn-sm",
+          text: client.t("Archive", "归档"),
+          onClick: function () {
+            client.api("POST", "/projects/" + encodeURIComponent(state.selectedId) + "/memory/" + encodeURIComponent(mem.id) + "/archive")
+              .then(function () {
+                setStatus(client.t("Memory archived", "记忆已归档"), "success");
+                selectProject(state.selectedId);
+              })
+              .catch(function (err) { setStatus(err.message, "error"); });
+          }
+        }));
+      }
+      if (mem.supersedes_id) {
+        actions.push(el("button", {
+          type: "button",
+          class: "tone-btn tone-btn-sm",
+          text: client.t("Diff", "对比"),
+          onClick: function () { showMemoryDiff(mem.id); }
+        }));
+      }
+
+      var metaLine = [];
+      if (mem.proposed_by) metaLine.push("proposed_by=" + mem.proposed_by);
+      if (mem.approved_by) metaLine.push("approved_by=" + mem.approved_by);
+      if (mem.stale && mem.stale_reason) metaLine.push("stale_reason=" + mem.stale_reason);
 
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
           el("div", { class: "tone-inline" }, [
             el("span", { class: "tone-item-title", text: mem.title })
           ].concat(badges)),
-          el("span", { class: "tone-item-meta", text: mem.content_md || "" })
+          el("span", { class: "tone-item-meta", text: mem.content_md || "" }),
+          metaLine.length ? el("span", { class: "tone-item-meta tone-mono", text: metaLine.join(" · ") }) : null
         ]),
-        rightControl
+        el("div", { class: "tone-inline" }, actions)
       ]));
     });
   }
@@ -135,10 +237,23 @@
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
           el("span", { class: "tone-item-title tone-mono", text: link.target_uri }),
-          el("span", { class: "tone-item-meta", text: (link.relation || "reference") + (link.note ? " · " + link.note : "") })
+          el("span", { class: "tone-item-meta", text: (link.relation || "source") + (link.note ? " · " + link.note : "") })
         ]),
         el("div", { class: "tone-inline" }, [
           link.pinned ? el("span", { class: "tone-badge tone-badge-info", text: client.t("pinned", "置顶") }) : null,
+          el("button", {
+            type: "button",
+            class: "tone-btn tone-btn-sm",
+            text: link.pinned ? client.t("Unpin", "取消置顶") : client.t("Pin", "置顶"),
+            onClick: function () {
+              client.api("PATCH", "/projects/" + encodeURIComponent(state.selectedId) + "/links/" + encodeURIComponent(link.id), {
+                body: { pinned: !link.pinned }
+              }).then(function () {
+                setStatus(client.t("Link updated", "关联已更新"), "success");
+                selectProject(state.selectedId);
+              }).catch(function (err) { setStatus(err.message, "error"); });
+            }
+          }),
           isFdb ? el("button", {
             type: "button",
             class: "tone-btn tone-btn-sm",
@@ -147,7 +262,20 @@
               client.openResourceDrawer(link.target_uri, link.note || link.relation)
                 .catch(function () { client.navigateUri(link.target_uri).catch(function () {}); });
             }
-          }) : null
+          }) : null,
+          el("button", {
+            type: "button",
+            class: "tone-btn tone-btn-danger tone-btn-sm",
+            text: client.t("Remove", "移除"),
+            onClick: function () {
+              client.api("DELETE", "/projects/" + encodeURIComponent(state.selectedId) + "/links/" + encodeURIComponent(link.id))
+                .then(function () {
+                  setStatus(client.t("Link removed", "已移除资源关联"), "success");
+                  selectProject(state.selectedId);
+                })
+                .catch(function (err) { setStatus(err.message, "error"); });
+            }
+          })
         ])
       ]));
     });
@@ -164,15 +292,76 @@
     state.members.forEach(function (m) {
       list.appendChild(el("div", { class: "tone-row" }, [
         el("span", { class: "tone-item-title tone-mono", text: m.user_id }),
-        el("span", { class: "tone-badge", text: m.role || "viewer" })
+        el("div", { class: "tone-inline" }, [
+          el("span", { class: "tone-badge", text: m.role || "viewer" }),
+          el("button", {
+            type: "button",
+            class: "tone-btn tone-btn-danger tone-btn-sm",
+            text: client.t("Remove", "移除"),
+            onClick: function () {
+              client.api("DELETE", "/projects/" + encodeURIComponent(state.selectedId) + "/members/" + encodeURIComponent(m.user_id))
+                .then(function () {
+                  setStatus(client.t("Member removed", "成员已移除"), "success");
+                  selectProject(state.selectedId);
+                })
+                .catch(function (err) { setStatus(err.message, "error"); });
+            }
+          })
+        ])
       ]));
     });
   }
 
   function renderContextPack() {
-    $("context-output").textContent = state.contextPack
-      ? JSON.stringify(state.contextPack, null, 2)
-      : client.t("No context pack loaded", "暂无上下文包");
+    var pack = state.contextPack;
+    var sectionsEl = $("context-sections");
+    var rawEl = $("context-output");
+    var metaEl = $("context-manifest-meta");
+    clearNode(sectionsEl);
+
+    if (!pack) {
+      metaEl.textContent = client.t("No context pack loaded", "暂无上下文包");
+      rawEl.textContent = "";
+      return;
+    }
+    var m = pack.manifest || {};
+    metaEl.textContent = "pack_hash=" + String(m.pack_hash || "").slice(0, 12) +
+      " · memory v" + (m.memory_version || pack.memory_version || 0) +
+      " · tokens " + (pack.total_tokens || pack.used_tokens || 0) + "/" + (pack.budget_tokens || 32000) +
+      " · L1=" + (m.l1_tokens || 0);
+
+    rawEl.textContent = JSON.stringify(pack, null, 2);
+    rawEl.classList.toggle("tone-hidden", !state.showRawContext);
+    sectionsEl.classList.toggle("tone-hidden", state.showRawContext);
+
+    var secs = pack.sections || [];
+    secs.forEach(function (sec) {
+      var itemNodes = (sec.items || []).map(function (it) {
+        var freshCls = it.freshness === "fresh" ? " tone-badge-success" : it.freshness === "stale" ? " tone-badge-danger" : "";
+        return el("div", { class: "tone-row" }, [
+          el("div", { class: "tone-row-main" }, [
+            el("div", { class: "tone-inline" }, [
+              el("span", { class: "tone-item-title", text: it.title }),
+              el("span", { class: "tone-badge", text: it.authority || "agent" }),
+              el("span", { class: "tone-badge" + freshCls, text: it.freshness || "unknown" }),
+              it.pinned ? el("span", { class: "tone-badge tone-badge-info", text: "pinned" }) : null,
+              it.compressed ? el("span", { class: "tone-badge tone-badge-warning", text: "compressed" }) : null
+            ]),
+            el("span", { class: "tone-item-meta", text: it.content || "" }),
+            el("span", { class: "tone-item-meta tone-mono", text: (it.citation || "") + " (" + (it.tokens || 0) + " tok)" })
+          ])
+        ]);
+      });
+      if (!itemNodes.length) {
+        itemNodes.push(el("div", { class: "tone-item-meta", text: client.t("Empty section", "该分段暂无条目") }));
+      }
+      sectionsEl.appendChild(el("div", { class: "tone-panel" }, [
+        el("div", { class: "tone-panel-header" }, [
+          el("span", { class: "tone-item-title", text: sec.key + " — " + (sec.title || sec.key) }),
+          el("span", { class: "tone-badge", text: (sec.tokens || 0) + "/" + (sec.allocated_tokens || 0) + " tok" })
+        ])
+      ].concat(itemNodes)));
+    });
   }
 
   function switchTab(tab) {
@@ -197,7 +386,7 @@
     $("project-empty").classList.add("tone-hidden");
     $("project-detail").classList.remove("tone-hidden");
     $("detail-name").textContent = proj.name;
-    $("detail-meta").textContent = (proj.visibility || "space") + " · memory v" + (proj.memory_version || 0);
+    $("detail-meta").textContent = (proj.visibility || "space") + " · " + (proj.status || "active") + " · memory v" + (proj.memory_version || 0);
     $("detail-brief").textContent = proj.brief_md || "";
     renderMemories();
     renderLinks();
@@ -206,16 +395,48 @@
     switchTab(state.activeTab);
   }
 
+  function loadMemoriesOnly() {
+    if (!state.selectedId) return;
+    var query = {};
+    var st = $("mem-filter-status").value;
+    var kd = $("mem-filter-kind").value;
+    var q = $("mem-filter-query").value.trim();
+    if (st) query.status = st;
+    if (kd) query.kind = kd;
+    if (q) query.q = q;
+    client.api("GET", "/projects/" + encodeURIComponent(state.selectedId) + "/memory", { query: query })
+      .then(function (res) {
+        state.memories = (res.body && res.body.memories) || [];
+        renderMemories();
+      })
+      .catch(function (err) { setStatus(err.message, "error"); });
+  }
+
+  function rebuildContextPack() {
+    if (!state.selectedId) return;
+    var budget = parseInt($("ctx-budget").value, 10) || 32000;
+    var query = $("ctx-query").value.trim();
+    client.api("POST", "/projects/" + encodeURIComponent(state.selectedId) + "/context-pack", {
+      body: { query: query, budget_tokens: budget }
+    }).then(function (res) {
+      state.contextPack = res.body;
+      renderContextPack();
+    }).catch(function (err) { setStatus(err.message, "error"); });
+  }
+
   function selectProject(id) {
     state.selectedId = id;
+    $("project-edit-form").classList.add("tone-hidden");
+    $("memory-diff-panel").classList.add("tone-hidden");
     renderProjectList();
     var base = "/projects/" + encodeURIComponent(id);
+    var budget = parseInt($("ctx-budget").value, 10) || 32000;
     Promise.all([
       client.api("GET", base),
       client.api("GET", base + "/memory"),
       client.api("GET", base + "/links"),
       client.api("GET", base + "/members"),
-      client.api("GET", base + "/context-pack", { query: { budget_tokens: 32000 } })
+      client.api("POST", base + "/context-pack", { body: { budget_tokens: budget } })
     ]).then(function (results) {
       state.activeProject = results[0].body;
       state.memories = (results[1].body && results[1].body.memories) || [];
@@ -232,7 +453,16 @@
       .then(function (res) {
         state.projects = (res.body && res.body.projects) || [];
         renderProjectList();
-        if (!state.selectedId && state.projects.length > 0) {
+        if (state.selectedId) {
+          var exists = state.projects.some(function (p) { return p.id === state.selectedId; });
+          if (exists) {
+            selectProject(state.selectedId);
+            return;
+          }
+          state.selectedId = "";
+          state.activeProject = null;
+        }
+        if (state.projects.length > 0) {
           selectProject(state.projects[0].id);
         } else {
           renderDetail();
@@ -269,6 +499,46 @@
       }).catch(function (err) { setStatus(err.message, "error"); });
     });
 
+    $("btn-edit-project").addEventListener("click", function () {
+      var p = state.activeProject;
+      if (!p) return;
+      $("edit-proj-name").value = p.name || "";
+      $("edit-proj-status").value = p.status || "active";
+      $("edit-proj-vis").value = p.visibility || "space";
+      $("edit-proj-brief").value = p.brief_md || "";
+      $("project-edit-form").classList.toggle("tone-hidden");
+    });
+    $("btn-cancel-edit").addEventListener("click", function () {
+      $("project-edit-form").classList.add("tone-hidden");
+    });
+    $("project-edit-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (!state.selectedId) return;
+      client.api("PATCH", "/projects/" + encodeURIComponent(state.selectedId), {
+        body: {
+          name: $("edit-proj-name").value.trim(),
+          status: $("edit-proj-status").value,
+          visibility: $("edit-proj-vis").value,
+          brief_md: $("edit-proj-brief").value.trim()
+        }
+      }).then(function () {
+        $("project-edit-form").classList.add("tone-hidden");
+        setStatus(client.t("Project updated", "项目已更新"), "success");
+        loadProjects();
+      }).catch(function (err) { setStatus(err.message, "error"); });
+    });
+    $("btn-delete-project").addEventListener("click", function () {
+      if (!state.selectedId) return;
+      client.api("DELETE", "/projects/" + encodeURIComponent(state.selectedId))
+        .then(function () {
+          state.selectedId = "";
+          state.activeProject = null;
+          setStatus(client.t("Project deleted", "项目已删除"), "success");
+          loadProjects();
+        })
+        .catch(function (err) { setStatus(err.message, "error"); });
+    });
+
     var tabs = document.querySelectorAll("[data-proj-tab]");
     for (var i = 0; i < tabs.length; i++) {
       tabs[i].addEventListener("click", function (ev) {
@@ -282,14 +552,40 @@
       var title = $("mem-title").value.trim();
       var content = $("mem-content").value.trim();
       if (!title || !content) return;
+      var sourcesRaw = $("mem-sources").value.trim();
+      var sourceLinks = sourcesRaw
+        ? sourcesRaw.split(",").map(function (s) { return s.trim(); }).filter(Boolean)
+        : [];
+      var payload = {
+        kind: $("mem-kind").value,
+        authority: $("mem-authority").value,
+        title: title,
+        content_md: content,
+        source_links: sourceLinks
+      };
+      var sup = $("mem-supersedes").value.trim();
+      if (sup) payload.supersedes_id = sup;
+      var exp = $("mem-expires").value.trim();
+      if (exp) payload.expires_at = exp;
+
       client.api("POST", "/projects/" + encodeURIComponent(state.selectedId) + "/memory", {
-        body: { kind: $("mem-kind").value, title: title, content_md: content }
+        body: payload
       }).then(function () {
         $("mem-title").value = "";
         $("mem-content").value = "";
+        $("mem-sources").value = "";
+        $("mem-supersedes").value = "";
+        $("mem-expires").value = "";
         setStatus(client.t("Memory proposed (awaiting approval)", "已提交记忆提案，等待审批"), "success");
         selectProject(state.selectedId);
       }).catch(function (err) { setStatus(err.message, "error"); });
+    });
+
+    $("mem-filter-status").addEventListener("change", loadMemoriesOnly);
+    $("mem-filter-kind").addEventListener("change", loadMemoriesOnly);
+    $("mem-filter-query").addEventListener("input", loadMemoriesOnly);
+    $("btn-close-diff").addEventListener("click", function () {
+      $("memory-diff-panel").classList.add("tone-hidden");
     });
 
     $("link-form").addEventListener("submit", function (e) {
@@ -298,7 +594,7 @@
       var uri = $("link-uri").value.trim();
       if (!uri) return;
       client.api("POST", "/projects/" + encodeURIComponent(state.selectedId) + "/links", {
-        body: { target_uri: uri, relation: $("link-rel").value.trim() || "reference", note: $("link-note").value.trim(), pinned: true }
+        body: { target_uri: uri, relation: $("link-rel").value || "source", note: $("link-note").value.trim(), pinned: true }
       }).then(function () {
         $("link-uri").value = "";
         $("link-note").value = "";
@@ -321,12 +617,19 @@
       }).catch(function (err) { setStatus(err.message, "error"); });
     });
 
-    $("btn-refresh-context").addEventListener("click", function () {
-      if (state.selectedId) selectProject(state.selectedId);
+    $("btn-refresh-context").addEventListener("click", rebuildContextPack);
+    $("btn-toggle-raw-context").addEventListener("click", function () {
+      state.showRawContext = !state.showRawContext;
+      applyI18n();
+      renderContextPack();
     });
 
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") $("project-form").classList.add("tone-hidden");
+      if (e.key === "Escape") {
+        $("project-form").classList.add("tone-hidden");
+        $("project-edit-form").classList.add("tone-hidden");
+        $("memory-diff-panel").classList.add("tone-hidden");
+      }
     });
   }
 
