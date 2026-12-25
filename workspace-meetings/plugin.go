@@ -1709,7 +1709,7 @@ func (p *Plugin) createMeetingFromPayload(ctx context.Context, principal extsdk.
 	if in.SpaceSlug == "" {
 		in.SpaceSlug = fallbackSpaceSlug
 	}
-	orgID, spaceID, spaceSlug, err := resolveCreateTenantScope(principal, in.OrgID, in.SpaceID, in.SpaceSlug, headers)
+	orgID, spaceID, spaceSlug, err := resolveCreateTenantScope(principal, in.OrgID, in.SpaceID, in.SpaceSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -2441,7 +2441,11 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 			if err := json.Unmarshal(req.Body, &rule); err != nil {
 				return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
 			}
-			orgID, spaceID, spaceSlug, err := resolveCreateTenantScope(req.Principal, rule.OrgID, rule.SpaceID, rule.SpaceSlug, req.Headers)
+			// Always ignore caller-supplied server-owned fields.
+			rule.ID = ""
+			rule.CreatedAt = time.Time{}
+			rule.UpdatedAt = time.Time{}
+			orgID, spaceID, spaceSlug, err := resolveCreateTenantScope(req.Principal, rule.OrgID, rule.SpaceID, rule.SpaceSlug)
 			if err != nil {
 				return mapMeetingErr(err), nil
 			}
@@ -2520,6 +2524,8 @@ func mapMeetingErr(err error) wireclient.HTTPInvokeResult {
 		return suitekit.HTTPError(http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, ErrNotFound):
 		return suitekit.HTTPError(http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, ErrConflict):
+		return suitekit.HTTPError(http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, ErrRawPurged):
 		return suitekit.HTTPError(http.StatusGone, "raw_purged", err.Error())
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrConsentRequired), errors.Is(err, ErrUnsafeServiceURL):

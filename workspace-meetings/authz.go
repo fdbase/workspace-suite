@@ -26,7 +26,20 @@ func requireAuthenticated(p extsdk.Principal) error {
 	return nil
 }
 
-// authorizeAccess checks OrgID tenant isolation, RBAC role, scopes, and SpaceRoles/SpaceSlug ACL.
+func principalAttrString(p extsdk.Principal, key string) string {
+	v, ok := p.Attr(key)
+	if !ok || v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// authorizeAccess checks OrgID tenant isolation, RBAC role, scopes, public_space_id/space_id attrs,
+// SpaceRoles, and SpaceSlug ACL with fail-closed semantics.
 func authorizeAccess(p extsdk.Principal, targetOrgID, targetSpaceID, targetSpaceSlug string, level accessLevel) error {
 	if err := requireAuthenticated(p); err != nil {
 		return err
@@ -52,50 +65,89 @@ func authorizeAccess(p extsdk.Principal, targetOrgID, targetSpaceID, targetSpace
 		}
 	}
 
+	isPublicChan := p.IsPublicChannelPrincipal()
+	isOrgAdmin := !isPublicChan && isOrgAdminRole(p.Role)
+
 	// DECISIONS #20: synthetic channel_public principal is strictly read-only.
-	if p.IsPublicChannelPrincipal() {
-		if level != accessRead {
-			return fmt.Errorf("%w: public channel principal is read-only", ErrForbidden)
-		}
+	if isPublicChan && level != accessRead {
+		return fmt.Errorf("%w: public channel principal is read-only", ErrForbidden)
 	}
 
 	// Admin-only operations (e.g. org-wide purge_raw_at compliance sweep).
-	if level == accessAdmin {
-		if !isOrgAdminRole(p.Role) {
-			return fmt.Errorf("%w: admin or owner role required", ErrForbidden)
-		}
+	if level == accessAdmin && !isOrgAdmin {
+		return fmt.Errorf("%w: admin or owner role required", ErrForbidden)
 	}
 
 	tSpaceID := strings.TrimSpace(targetSpaceID)
 	tSpaceSlug := strings.TrimSpace(targetSpaceSlug)
+	pubSpaceID := principalAttrString(p, "public_space_id")
+	attrSpaceID := principalAttrString(p, "space_id")
+	pSpaceSlug := strings.TrimSpace(p.SpaceSlug)
 
-	// SpaceACL check via SpaceRoles when populated on the principal.
+	// 1. Enforce DECISIONS #20 public_space_id binding strictly.
+	if isPublicChan {
+		if pubSpaceID == "" && len(p.SpaceRoles) == 0 && pSpaceSlug == "" {
+			return fmt.Errorf("%w: public channel principal lacks space binding", ErrForbidden)
+		}
+		if pubSpaceID != "" && tSpaceID != "" && !strings.EqualFold(tSpaceID, pubSpaceID) {
+			return fmt.Errorf("%w: public channel principal cannot access other space", ErrForbidden)
+		}
+	} else if pubSpaceID != "" && tSpaceID != "" && !strings.EqualFold(tSpaceID, pubSpaceID) && !isOrgAdmin {
+		return fmt.Errorf("%w: public_space_id mismatch", ErrForbidden)
+	}
+
+	// 2. Enforce verified principal Attr("space_id") binding (protects legacy adopted tables without space_slug).
+	if attrSpaceID != "" && tSpaceID != "" && !strings.EqualFold(tSpaceID, attrSpaceID) && !isOrgAdmin {
+		roleByID, hasID := lookupExactSpaceRole(p.SpaceRoles, tSpaceID)
+		if !hasID || !spaceRoleAllows(roleByID, level) {
+			return fmt.Errorf("%w: principal space_id does not match target space", ErrForbidden)
+		}
+	}
+
+	// 3. Evaluate SpaceRoles across BOTH targetSpaceID and targetSpaceSlug (never let one bypass a denial on the other).
+	explicitSpaceGrant := false
 	if len(p.SpaceRoles) > 0 && (tSpaceID != "" || tSpaceSlug != "") {
-		spaceRole, found := lookupSpaceRole(p.SpaceRoles, tSpaceID, tSpaceSlug)
-		if !found {
-			// Org owners/admins can traverse spaces within their own org unless explicitly denied,
-			// except channel_public which is always pinned to SpaceRoles.
-			if p.IsPublicChannelPrincipal() || !isOrgAdminRole(p.Role) {
-				return fmt.Errorf("%w: principal has no access to target space", ErrForbidden)
-			}
-		} else {
-			if !spaceRoleAllows(spaceRole, level) {
-				return fmt.Errorf("%w: space role %q does not permit requested operation", ErrForbidden, spaceRole)
-			}
-			return nil
+		roleByID, hasID := lookupExactSpaceRole(p.SpaceRoles, tSpaceID)
+		roleBySlug, hasSlug := lookupExactSpaceRole(p.SpaceRoles, tSpaceSlug)
+		wildRole, hasWild := lookupExactSpaceRole(p.SpaceRoles, "*")
+
+		if hasID && !spaceRoleAllows(roleByID, level) {
+			return fmt.Errorf("%w: space role %q does not permit requested operation", ErrForbidden, roleByID)
+		}
+		if hasSlug && !spaceRoleAllows(roleBySlug, level) {
+			return fmt.Errorf("%w: space role %q does not permit requested operation", ErrForbidden, roleBySlug)
+		}
+
+		// If SpaceRoles carries UUID keys and targetSpaceID is provided, require targetSpaceID to be allowed.
+		if tSpaceID != "" && !hasID && !hasWild && !isOrgAdmin && spaceRolesHasUUIDKeys(p.SpaceRoles) {
+			return fmt.Errorf("%w: principal has no access to target space_id", ErrForbidden)
+		}
+
+		switch {
+		case hasID && spaceRoleAllows(roleByID, level):
+			explicitSpaceGrant = true
+		case hasSlug && spaceRoleAllows(roleBySlug, level):
+			explicitSpaceGrant = true
+		case hasWild && spaceRoleAllows(wildRole, level):
+			explicitSpaceGrant = true
+		case isOrgAdmin:
+			// Org admin/owner not explicitly denied on target space.
+		default:
+			return fmt.Errorf("%w: principal has no access to target space", ErrForbidden)
 		}
 	}
 
-	// Pinned principal.SpaceSlug check when SpaceRoles did not explicitly grant targetSpaceSlug.
-	pSpace := strings.TrimSpace(p.SpaceSlug)
-	if pSpace != "" && tSpaceSlug != "" && !strings.EqualFold(pSpace, tSpaceSlug) {
-		if p.IsPublicChannelPrincipal() || !isOrgAdminRole(p.Role) {
-			return fmt.Errorf("%w: cross-space access from %q to %q denied", ErrForbidden, pSpace, tSpaceSlug)
+	// 4. Enforce pinned principal.SpaceSlug (cannot be bypassed by supplying an unrelated space_id).
+	if pSpaceSlug != "" && tSpaceSlug != "" && !strings.EqualFold(pSpaceSlug, tSpaceSlug) && !isOrgAdmin {
+		roleBySlug, hasSlug := lookupExactSpaceRole(p.SpaceRoles, tSpaceSlug)
+		wildRole, hasWild := lookupExactSpaceRole(p.SpaceRoles, "*")
+		if !((hasSlug && spaceRoleAllows(roleBySlug, level)) || (hasWild && spaceRoleAllows(wildRole, level))) {
+			return fmt.Errorf("%w: cross-space access from %q to %q denied", ErrForbidden, pSpaceSlug, tSpaceSlug)
 		}
 	}
 
-	// Check org-level role for write operations if SpaceRoles did not already grant write.
-	if level == accessWrite && strings.TrimSpace(p.Role) != "" {
+	// 5. Enforce org-level role for write operations when not explicitly granted write via SpaceRoles.
+	if level == accessWrite && !explicitSpaceGrant && strings.TrimSpace(p.Role) != "" {
 		if !roleAllowsWrite(p.Role) {
 			return fmt.Errorf("%w: role %q is read-only", ErrForbidden, p.Role)
 		}
@@ -134,34 +186,29 @@ func roleAllowsWrite(role string) bool {
 	}
 }
 
-func lookupSpaceRole(spaceRoles map[string]string, spaceID, spaceSlug string) (string, bool) {
-	if len(spaceRoles) == 0 {
+func lookupExactSpaceRole(spaceRoles map[string]string, key string) (string, bool) {
+	key = strings.TrimSpace(key)
+	if len(spaceRoles) == 0 || key == "" {
 		return "", false
 	}
-	if spaceID != "" {
-		if r, ok := spaceRoles[spaceID]; ok {
-			return r, true
-		}
-		for k, v := range spaceRoles {
-			if strings.EqualFold(strings.TrimSpace(k), spaceID) {
-				return v, true
-			}
-		}
-	}
-	if spaceSlug != "" {
-		if r, ok := spaceRoles[spaceSlug]; ok {
-			return r, true
-		}
-		for k, v := range spaceRoles {
-			if strings.EqualFold(strings.TrimSpace(k), spaceSlug) {
-				return v, true
-			}
-		}
-	}
-	if r, ok := spaceRoles["*"]; ok {
+	if r, ok := spaceRoles[key]; ok {
 		return r, true
 	}
+	for k, v := range spaceRoles {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			return v, true
+		}
+	}
 	return "", false
+}
+
+func spaceRolesHasUUIDKeys(spaceRoles map[string]string) bool {
+	for k := range spaceRoles {
+		if suitekit.IsUUID(strings.TrimSpace(k)) {
+			return true
+		}
+	}
+	return false
 }
 
 func spaceRoleAllows(spaceRole string, level accessLevel) bool {
@@ -197,8 +244,9 @@ func spaceRoleAllows(spaceRole string, level accessLevel) bool {
 }
 
 // resolveCreateTenantScope validates and resolves canonical (orgID, spaceID, spaceSlug) for create operations.
-// It rejects cross-org spoofing, enforces SpaceACL write permission, and never fabricates random UUIDs.
-func resolveCreateTenantScope(p extsdk.Principal, reqOrgID, reqSpaceID, reqSpaceSlug string, headers map[string]string) (orgID, spaceID, spaceSlug string, err error) {
+// It rejects cross-org spoofing, ignores untrusted HTTP headers, blocks space_id/space_slug mismatch injection,
+// enforces SpaceACL write permission, and never fabricates random UUIDs.
+func resolveCreateTenantScope(p extsdk.Principal, reqOrgID, reqSpaceID, reqSpaceSlug string) (orgID, spaceID, spaceSlug string, err error) {
 	if err := requireAuthenticated(p); err != nil {
 		return "", "", "", err
 	}
@@ -207,21 +255,34 @@ func resolveCreateTenantScope(p extsdk.Principal, reqOrgID, reqSpaceID, reqSpace
 		return "", "", "", fmt.Errorf("%w: cannot create resource in another organization", ErrForbidden)
 	}
 
+	isOrgAdmin := !p.IsPublicChannelPrincipal() && isOrgAdminRole(p.Role)
+
 	spaceSlug = strings.TrimSpace(reqSpaceSlug)
 	if spaceSlug == "" {
 		spaceSlug = strings.TrimSpace(p.SpaceSlug)
 	}
 	spaceID = strings.TrimSpace(reqSpaceID)
-	attrSpaceID := extractPrincipalSpaceID(p, headers)
-	if spaceID != "" && attrSpaceID != "" && !strings.EqualFold(spaceID, attrSpaceID) && !isOrgAdminRole(p.Role) {
+	verifiedSpaceID := extractVerifiedPrincipalSpaceID(p)
+	if spaceID != "" && verifiedSpaceID != "" && !strings.EqualFold(spaceID, verifiedSpaceID) && !isOrgAdmin {
 		return "", "", "", fmt.Errorf("%w: space_id does not match authenticated space context", ErrForbidden)
 	}
 	if spaceID == "" {
-		spaceID = attrSpaceID
+		spaceID = verifiedSpaceID
 	}
 
 	if spaceSlug == "" && spaceID == "" {
 		return "", "", "", fmt.Errorf("%w: space_slug or space_id is required", ErrInvalidInput)
+	}
+
+	// Prevent slug-only SpaceRoles callers from injecting an arbitrary victim space_id UUID.
+	if spaceID != "" && !isOrgAdmin && len(p.SpaceRoles) > 0 {
+		roleByID, hasID := lookupExactSpaceRole(p.SpaceRoles, spaceID)
+		wildRole, hasWild := lookupExactSpaceRole(p.SpaceRoles, "*")
+		matchesVerified := verifiedSpaceID != "" && strings.EqualFold(spaceID, verifiedSpaceID)
+		matchesDeterministic := spaceSlug != "" && strings.EqualFold(spaceID, deterministicSpaceUUID(orgID, spaceSlug))
+		if !matchesVerified && !matchesDeterministic && !(hasID && spaceRoleAllows(roleByID, accessWrite)) && !(hasWild && spaceRoleAllows(wildRole, accessWrite)) {
+			return "", "", "", fmt.Errorf("%w: space_id is not authorized by principal space claims", ErrForbidden)
+		}
 	}
 
 	if err := authorizeAccess(p, orgID, spaceID, spaceSlug, accessWrite); err != nil {
@@ -237,21 +298,14 @@ func resolveCreateTenantScope(p extsdk.Principal, reqOrgID, reqSpaceID, reqSpace
 	return orgID, spaceID, spaceSlug, nil
 }
 
-func extractPrincipalSpaceID(p extsdk.Principal, headers map[string]string) string {
-	if v, ok := p.Attr("space_id"); ok {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
-		}
+// extractVerifiedPrincipalSpaceID reads space_id strictly from verified extsdk.Principal claims
+// (never from caller-controlled HTTP headers).
+func extractVerifiedPrincipalSpaceID(p extsdk.Principal) string {
+	if s := principalAttrString(p, "space_id"); s != "" {
+		return s
 	}
-	if v, ok := p.Attr("public_space_id"); ok {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
-		}
-	}
-	for k, v := range headers {
-		if strings.EqualFold(strings.TrimSpace(k), "X-FDBase-Space-ID") && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
+	if s := principalAttrString(p, "public_space_id"); s != "" {
+		return s
 	}
 	if len(p.SpaceRoles) == 1 {
 		for k := range p.SpaceRoles {
@@ -266,7 +320,6 @@ func extractPrincipalSpaceID(p extsdk.Principal, headers map[string]string) stri
 // deterministicSpaceUUID derives a stable RFC 4122 UUIDv5 for (orgID, spaceSlug) so that
 // space-scoped records created with only space_slug remain stably grouped and never use random UUIDs.
 func deterministicSpaceUUID(orgID, spaceSlug string) string {
-	// Fixed namespace UUID for workspace-meetings space derivation.
 	ns := []byte{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
 	h := sha1.New()
 	_, _ = h.Write(ns)

@@ -80,6 +80,7 @@ const (
 
 var (
 	ErrNotFound                  = errors.New("workspace-meetings: resource not found")
+	ErrConflict                  = errors.New("workspace-meetings: resource already exists")
 	ErrInvalidInput              = errors.New("workspace-meetings: invalid input")
 	ErrUnauthorized              = errors.New("workspace-meetings: authentication required")
 	ErrForbidden                 = errors.New("workspace-meetings: access forbidden")

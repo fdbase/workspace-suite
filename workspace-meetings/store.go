@@ -185,8 +185,11 @@ func (m *MemoryStore) CreateMeeting(_ context.Context, mt Meeting) (*Meeting, er
 		return nil, err
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.meetings[prepared.ID]; exists {
+		return nil, fmt.Errorf("%w: meeting %q already exists", ErrConflict, prepared.ID)
+	}
 	m.meetings[prepared.ID] = prepared
-	m.mu.Unlock()
 	return cloneMeeting(prepared, nil), nil
 }
 
@@ -202,13 +205,16 @@ func (m *MemoryStore) GetMeeting(_ context.Context, id string) (*Meeting, error)
 }
 
 func (m *MemoryStore) ListMeetings(_ context.Context, filter ListMeetingsFilter) ([]Meeting, error) {
+	orgID := strings.TrimSpace(filter.OrgID)
+	if orgID == "" {
+		return []Meeting{}, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
 	status := strings.ToLower(strings.TrimSpace(filter.Status))
 	speaker := strings.ToLower(strings.TrimSpace(filter.Speaker))
-	orgID := strings.TrimSpace(filter.OrgID)
 	slug := strings.TrimSpace(filter.SpaceSlug)
 	allowedSlugs := make(map[string]struct{}, len(filter.SpaceSlugs))
 	for _, s := range filter.SpaceSlugs {
@@ -219,7 +225,7 @@ func (m *MemoryStore) ListMeetings(_ context.Context, filter ListMeetingsFilter)
 
 	out := make([]Meeting, 0, len(m.meetings))
 	for _, mt := range m.meetings {
-		if orgID != "" && !strings.EqualFold(mt.OrgID, orgID) {
+		if !strings.EqualFold(mt.OrgID, orgID) {
 			continue
 		}
 		if slug != "" && mt.SpaceSlug != slug {
@@ -577,8 +583,11 @@ func (m *MemoryStore) CreateRule(_ context.Context, rule MeetingRule) (*MeetingR
 	rule.CreatedAt = now
 	rule.UpdatedAt = now
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.rules[rule.ID]; exists {
+		return nil, fmt.Errorf("%w: rule %q already exists", ErrConflict, rule.ID)
+	}
 	m.rules[rule.ID] = rule
-	m.mu.Unlock()
 	cp := rule
 	return &cp, nil
 }
@@ -595,14 +604,17 @@ func (m *MemoryStore) GetRule(_ context.Context, id string) (*MeetingRule, error
 }
 
 func (m *MemoryStore) ListRules(_ context.Context, orgID, spaceSlug, kind string) ([]MeetingRule, error) {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return []MeetingRule{}, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	orgID = strings.TrimSpace(orgID)
 	spaceSlug = strings.TrimSpace(spaceSlug)
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	out := make([]MeetingRule, 0, len(m.rules))
 	for _, r := range m.rules {
-		if orgID != "" && !strings.EqualFold(r.OrgID, orgID) {
+		if !strings.EqualFold(r.OrgID, orgID) {
 			continue
 		}
 		if spaceSlug != "" && r.SpaceSlug != spaceSlug {
@@ -672,18 +684,21 @@ func (m *MemoryStore) SearchMeetings(ctx context.Context, orgID, query string, s
 }
 
 func (m *MemoryStore) PurgeExpiredRaw(_ context.Context, orgID string, now time.Time) (*PurgeResult, error) {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return &PurgeResult{PurgedMeetingIDs: []string{}}, nil
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
 		now = now.UTC()
 	}
-	orgID = strings.TrimSpace(orgID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	res := &PurgeResult{PurgedMeetingIDs: []string{}}
 	for id, mt := range m.meetings {
-		if orgID != "" && !strings.EqualFold(mt.OrgID, orgID) {
+		if !strings.EqualFold(mt.OrgID, orgID) {
 			continue
 		}
 		if mt.PurgeRawAt == nil || mt.RawPurgedAt != nil {
@@ -920,6 +935,9 @@ RETURNING created_at, updated_at`
 		).Scan(&mt.CreatedAt, &mt.UpdatedAt)
 	}
 	if err != nil {
+		if strings.Contains(err.Error(), "23505") {
+			return nil, fmt.Errorf("%w: meeting %q already exists", ErrConflict, mt.ID)
+		}
 		return nil, fmt.Errorf("insert meeting: %w", err)
 	}
 	hydrateMeetingDerived(&mt)
@@ -947,7 +965,16 @@ func (s *PGStore) GetMeeting(ctx context.Context, id string) (*Meeting, error) {
 	return mt, nil
 }
 
+func escapeLikePattern(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(q)
+}
+
 func (s *PGStore) ListMeetings(ctx context.Context, filter ListMeetingsFilter) ([]Meeting, error) {
+	orgID := strings.TrimSpace(filter.OrgID)
+	if !suitekit.IsUUID(orgID) {
+		return []Meeting{}, nil
+	}
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 100
@@ -956,10 +983,6 @@ func (s *PGStore) ListMeetings(ctx context.Context, filter ListMeetingsFilter) (
 	if offset < 0 {
 		offset = 0
 	}
-	orgID := strings.TrimSpace(filter.OrgID)
-	if orgID != "" && !suitekit.IsUUID(orgID) {
-		return []Meeting{}, nil
-	}
 	slug := strings.TrimSpace(filter.SpaceSlug)
 	slugs := filter.SpaceSlugs
 	if slugs == nil {
@@ -967,6 +990,10 @@ func (s *PGStore) ListMeetings(ctx context.Context, filter ListMeetingsFilter) (
 	}
 	status := strings.TrimSpace(filter.Status)
 	query := strings.TrimSpace(filter.Query)
+	likePat := ""
+	if query != "" {
+		likePat = "%" + escapeLikePattern(query) + "%"
+	}
 
 	var (
 		rows pgx.Rows
@@ -976,26 +1003,30 @@ func (s *PGStore) ListMeetings(ctx context.Context, filter ListMeetingsFilter) (
 		q := fmt.Sprintf(`
 SELECT %s
 FROM app_workspace_meetings.meetings
-WHERE ($1 = '' OR org_id = NULLIF($1, '')::uuid)
+WHERE org_id = $1::uuid
   AND ($2 = '' OR space_slug = $2)
   AND (COALESCE(cardinality($3::text[]), 0) = 0 OR space_slug = ANY($3::text[]))
   AND ($4 = '' OR status = $4)
-  AND ($5 = '' OR to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $5)
-       OR title ILIKE '%%' || $5 || '%%' OR transcript_md ILIKE '%%' || $5 || '%%' OR user_notes_md ILIKE '%%' || $5 || '%%' OR enhanced_md ILIKE '%%' || $5 || '%%')
+  AND ($5 = '' OR (
+       to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $5)
+       OR title ILIKE $6 ESCAPE '\' OR transcript_md ILIKE $6 ESCAPE '\' OR user_notes_md ILIKE $6 ESCAPE '\' OR enhanced_md ILIKE $6 ESCAPE '\'
+  ))
 ORDER BY created_at DESC
-LIMIT $6 OFFSET $7`, s.meetingSelectColumns())
-		rows, err = s.pool.Query(ctx, q, orgID, slug, slugs, status, query, limit, offset)
+LIMIT $7 OFFSET $8`, s.meetingSelectColumns())
+		rows, err = s.pool.Query(ctx, q, orgID, slug, slugs, status, query, likePat, limit, offset)
 	} else {
 		q := fmt.Sprintf(`
 SELECT %s
 FROM app_workspace_meetings.meetings
-WHERE ($1 = '' OR org_id = NULLIF($1, '')::uuid)
+WHERE org_id = $1::uuid
   AND ($2 = '' OR status = $2)
-  AND ($3 = '' OR to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $3)
-       OR title ILIKE '%%' || $3 || '%%' OR transcript_md ILIKE '%%' || $3 || '%%' OR user_notes_md ILIKE '%%' || $3 || '%%' OR enhanced_md ILIKE '%%' || $3 || '%%')
+  AND ($3 = '' OR (
+       to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $3)
+       OR title ILIKE $4 ESCAPE '\' OR transcript_md ILIKE $4 ESCAPE '\' OR user_notes_md ILIKE $4 ESCAPE '\' OR enhanced_md ILIKE $4 ESCAPE '\'
+  ))
 ORDER BY created_at DESC
-LIMIT $4 OFFSET $5`, s.meetingSelectColumns())
-		rows, err = s.pool.Query(ctx, q, orgID, status, query, limit, offset)
+LIMIT $5 OFFSET $6`, s.meetingSelectColumns())
+		rows, err = s.pool.Query(ctx, q, orgID, status, query, likePat, limit, offset)
 	}
 	if err != nil {
 		return nil, err
@@ -1433,6 +1464,9 @@ RETURNING created_at, updated_at`
 		).Scan(&rule.CreatedAt, &rule.UpdatedAt)
 	}
 	if err != nil {
+		if strings.Contains(err.Error(), "23505") {
+			return nil, fmt.Errorf("%w: rule %q already exists", ErrConflict, rule.ID)
+		}
 		return nil, err
 	}
 	return &rule, nil
@@ -1467,7 +1501,7 @@ WHERE id = $1::uuid`, slugExpr)
 
 func (s *PGStore) ListRules(ctx context.Context, orgID, spaceSlug, kind string) ([]MeetingRule, error) {
 	orgID = strings.TrimSpace(orgID)
-	if orgID != "" && !suitekit.IsUUID(orgID) {
+	if !suitekit.IsUUID(orgID) {
 		return []MeetingRule{}, nil
 	}
 	spaceSlug = strings.TrimSpace(spaceSlug)
@@ -1481,7 +1515,7 @@ func (s *PGStore) ListRules(ctx context.Context, orgID, spaceSlug, kind string) 
 SELECT id::text, org_id::text, space_id::text, space_slug, kind, name, prompt_template,
        COALESCE(target_table_id::text, ''), auto_extract, enabled, created_at, updated_at
 FROM app_workspace_meetings.meeting_rules
-WHERE ($1 = '' OR org_id = NULLIF($1, '')::uuid)
+WHERE org_id = $1::uuid
   AND ($2 = '' OR space_slug = $2)
   AND ($3 = '' OR kind = $3)
 ORDER BY created_at DESC`
@@ -1491,7 +1525,7 @@ ORDER BY created_at DESC`
 SELECT id::text, org_id::text, space_id::text, ''::text, kind, name, prompt_template,
        COALESCE(target_table_id::text, ''), auto_extract, enabled, created_at, updated_at
 FROM app_workspace_meetings.meeting_rules
-WHERE ($1 = '' OR org_id = NULLIF($1, '')::uuid)
+WHERE org_id = $1::uuid
   AND ($2 = '' OR kind = $2)
 ORDER BY created_at DESC`
 		rows, err = s.pool.Query(ctx, q, orgID, kind)
@@ -1577,32 +1611,16 @@ func (s *PGStore) SearchMeetings(ctx context.Context, orgID, query string, space
 }
 
 func (s *PGStore) PurgeExpiredRaw(ctx context.Context, orgID string, now time.Time) (*PurgeResult, error) {
+	orgID = strings.TrimSpace(orgID)
+	if !suitekit.IsUUID(orgID) {
+		return &PurgeResult{PurgedMeetingIDs: []string{}}, nil
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
 		now = now.UTC()
 	}
-	orgID = strings.TrimSpace(orgID)
-	if orgID != "" && !suitekit.IsUUID(orgID) {
-		return &PurgeResult{PurgedMeetingIDs: []string{}}, nil
-	}
 
-	const q = `
-UPDATE app_workspace_meetings.meetings
-SET transcript_md = '',
-    segments_json = '[]'::jsonb,
-    audio_file_id = NULL,
-    audio_filename = '',
-    audio_mime_type = '',
-    audio_size_bytes = 0,
-    raw_purged_at = $2,
-    updated_at = $2
-WHERE purge_raw_at IS NOT NULL
-  AND purge_raw_at <= $2
-  AND raw_purged_at IS NULL
-  AND ($1 = '' OR org_id = NULLIF($1, '')::uuid)
-RETURNING id::text, (audio_file_id IS NOT NULL OR audio_filename <> '')`
-	// Capture whether audio existed BEFORE clearing by selecting candidates inside a transaction.
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -1612,10 +1630,10 @@ RETURNING id::text, (audio_file_id IS NOT NULL OR audio_filename <> '')`
 	rows, err := tx.Query(ctx, `
 SELECT id::text, (audio_file_id IS NOT NULL OR audio_filename <> '')
 FROM app_workspace_meetings.meetings
-WHERE purge_raw_at IS NOT NULL
+WHERE org_id = $1::uuid
+  AND purge_raw_at IS NOT NULL
   AND purge_raw_at <= $2
   AND raw_purged_at IS NULL
-  AND ($1 = '' OR org_id = NULLIF($1, '')::uuid)
 ORDER BY purge_raw_at ASC, id ASC
 FOR UPDATE SKIP LOCKED`, orgID, now)
 	if err != nil {
@@ -1638,7 +1656,6 @@ FOR UPDATE SKIP LOCKED`, orgID, now)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	_ = q
 
 	res := &PurgeResult{PurgedMeetingIDs: make([]string, 0, len(cands))}
 	for _, c := range cands {

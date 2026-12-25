@@ -282,6 +282,16 @@ func (c *HTTPScopedTicketClient) UploadVFSStream(ctx context.Context, streamURL,
 	return meta, nil
 }
 
+func validateVFSStreamTicketSegment(seg string) error {
+	if seg == "" || seg == "." || seg == ".." {
+		return fmt.Errorf("%w: invalid vfs-stream ticket path segment", ErrInvalidInput)
+	}
+	if strings.ContainsAny(seg, "/\\?#% \t\r\n") || strings.ContainsRune(seg, '\x00') {
+		return fmt.Errorf("%w: invalid characters in vfs-stream ticket path", ErrInvalidInput)
+	}
+	return nil
+}
+
 func (c *HTTPScopedTicketClient) resolveVFSStreamURL(raw string) (string, error) {
 	base, err := c.baseOrigin()
 	if err != nil {
@@ -293,14 +303,20 @@ func (c *HTTPScopedTicketClient) resolveVFSStreamURL(raw string) (string, error)
 	}
 	if strings.HasPrefix(s, vfsStreamPathPrefix) {
 		ticketPart := strings.TrimPrefix(s, vfsStreamPathPrefix)
-		if ticketPart == "" || strings.ContainsAny(ticketPart, "/\\?# \t\r\n") {
-			return "", fmt.Errorf("%w: invalid vfs-stream ticket path", ErrInvalidInput)
+		if err := validateVFSStreamTicketSegment(ticketPart); err != nil {
+			return "", err
 		}
-		return base + s, nil
+		return base + vfsStreamPathPrefix + ticketPart, nil
 	}
 	parsedTarget, err := url.Parse(s)
 	if err != nil {
 		return "", fmt.Errorf("%w: invalid stream_url: %v", ErrInvalidInput, err)
+	}
+	if parsedTarget.User != nil {
+		return "", fmt.Errorf("%w: stream_url must not contain userinfo", ErrUnsafeServiceURL)
+	}
+	if parsedTarget.RawQuery != "" || parsedTarget.Fragment != "" {
+		return "", fmt.Errorf("%w: stream_url must not contain query or fragment", ErrInvalidInput)
 	}
 	parsedBase, err := url.Parse(base)
 	if err != nil {
@@ -309,14 +325,15 @@ func (c *HTTPScopedTicketClient) resolveVFSStreamURL(raw string) (string, error)
 	if !strings.EqualFold(parsedTarget.Scheme, parsedBase.Scheme) || !strings.EqualFold(parsedTarget.Host, parsedBase.Host) {
 		return "", fmt.Errorf("%w: stream_url host must match configured host origin", ErrUnsafeServiceURL)
 	}
-	if !strings.HasPrefix(parsedTarget.Path, vfsStreamPathPrefix) {
+	escapedPath := parsedTarget.EscapedPath()
+	if !strings.HasPrefix(escapedPath, vfsStreamPathPrefix) || !strings.HasPrefix(parsedTarget.Path, vfsStreamPathPrefix) {
 		return "", fmt.Errorf("%w: stream_url path must start with %s", ErrInvalidInput, vfsStreamPathPrefix)
 	}
-	ticketPart := strings.TrimPrefix(parsedTarget.Path, vfsStreamPathPrefix)
-	if ticketPart == "" || strings.ContainsAny(ticketPart, "/\\ \t\r\n") {
-		return "", fmt.Errorf("%w: invalid vfs-stream ticket path", ErrInvalidInput)
+	ticketPart := strings.TrimPrefix(escapedPath, vfsStreamPathPrefix)
+	if err := validateVFSStreamTicketSegment(ticketPart); err != nil {
+		return "", err
 	}
-	return parsedTarget.String(), nil
+	return base + vfsStreamPathPrefix + ticketPart, nil
 }
 
 func validateHostScopedTicketResponse(resp *HostScopedFileTicketResponse) error {

@@ -101,7 +101,7 @@ func TestMeetingsHostScopedTicketDECISIONS26Contract(t *testing.T) {
 		Role:       extsdk.RoleMember,
 		SpaceSlug:  "product",
 		Scopes:     []string{"space:read", "space:write"},
-		SpaceRoles: map[string]string{"product": "write"},
+		SpaceRoles: map[string]string{"product": "write", "sp-prod": "write"},
 	}
 	viewer := extsdk.Principal{
 		UserID:     "u-viewer",
@@ -599,5 +599,194 @@ func TestMeetingsStaticUICSPAndAPIProxyContract(t *testing.T) {
 		if strings.Contains(js, forbidden) {
 			t.Fatalf("meetings app.js must not use %q (strict sandbox & XSS rule)", forbidden)
 		}
+	}
+}
+
+func TestMeetingsVerifyBlockerRegressions(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{VFSBaseURL: "http://fdbase.local:8080", Token: "plug-tok"})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	org1 := suitekit.NewUUID()
+	org2 := suitekit.NewUUID()
+	spaceA := suitekit.NewUUID()
+	spaceB := suitekit.NewUUID()
+
+	aliceA := extsdk.Principal{
+		UserID:     suitekit.NewUUID(),
+		OrgID:      org1,
+		Role:       extsdk.RoleMember,
+		SpaceSlug:  "space-a",
+		SpaceRoles: map[string]string{spaceA: "member", "space-a": "member"},
+	}
+	malloryOrg2 := extsdk.Principal{
+		UserID:     suitekit.NewUUID(),
+		OrgID:      org2,
+		Role:       extsdk.RoleMember,
+		SpaceSlug:  "space-a",
+		SpaceRoles: map[string]string{spaceA: "member", "space-a": "member"},
+	}
+
+	// Blocker 1: Caller-supplied rule.ID cannot overwrite victim rule; MemoryStore rejects duplicate IDs with ErrConflict.
+	rRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: aliceA,
+		Method:    http.MethodPost,
+		Path:      "/rules",
+		Body:      json.RawMessage(`{"space_id":"` + spaceA + `","space_slug":"space-a","kind":"recipe","name":"Alice Rule","enabled":true}`),
+	})
+	if rRes.StatusCode != http.StatusCreated {
+		t.Fatalf("create Alice rule failed: %d %s", rRes.StatusCode, string(rRes.Body))
+	}
+	var aliceRule MeetingRule
+	_ = json.Unmarshal(rRes.Body, &aliceRule)
+
+	// Mallory tries to hijack aliceRule.ID via POST /rules -> server strips ID and creates a distinct org2 rule; Alice's rule stays intact.
+	mRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: malloryOrg2,
+		Method:    http.MethodPost,
+		Path:      "/rules",
+		Body:      json.RawMessage(`{"id":"` + aliceRule.ID + `","space_id":"` + spaceA + `","space_slug":"space-a","kind":"recipe","name":"Hijacked","enabled":true}`),
+	})
+	if mRes.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 with server-assigned ID, got %d %s", mRes.StatusCode, string(mRes.Body))
+	}
+	var malloryRule MeetingRule
+	_ = json.Unmarshal(mRes.Body, &malloryRule)
+	if malloryRule.ID == aliceRule.ID {
+		t.Fatalf("POST /rules allowed caller-supplied ID %q", aliceRule.ID)
+	}
+	stillAlice, err := p.Store().GetRule(ctx, aliceRule.ID)
+	if err != nil || stillAlice.OrgID != org1 || stillAlice.Name != "Alice Rule" {
+		t.Fatalf("victim rule was overwritten: err=%v rule=%+v", err, stillAlice)
+	}
+	// Direct store duplicate ID returns ErrConflict.
+	if _, err := p.Store().CreateRule(ctx, MeetingRule{ID: aliceRule.ID, OrgID: org2, SpaceID: spaceA, Kind: RuleKindRecipe, Name: "Dup"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate rule ID, got %v", err)
+	}
+	mtA, _ := p.Store().CreateMeeting(ctx, Meeting{OrgID: org1, SpaceID: spaceA, SpaceSlug: "space-a", Title: "Space A Sync"})
+	if _, err := p.Store().CreateMeeting(ctx, Meeting{ID: mtA.ID, OrgID: org2, SpaceID: spaceA, SpaceSlug: "space-a", Title: "Dup"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate meeting ID, got %v", err)
+	}
+	mtB, _ := p.Store().CreateMeeting(ctx, Meeting{OrgID: org1, SpaceID: spaceB, SpaceSlug: "", Title: "Legacy Adopted Space B Sync"})
+
+	// Blocker 2a: channel_public with public_space_id and empty SpaceRoles/SpaceSlug must ONLY read public_space_id.
+	pubChanA := extsdk.Principal{
+		UserID: "space:" + spaceA,
+		OrgID:  org1,
+		Role:   extsdk.RoleChannelPublic,
+		Scopes: []string{"read"},
+		Attrs:  map[string]any{"visibility": "space", "public_space_id": spaceA},
+	}
+	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: pubChanA, Method: http.MethodGet, Path: "/meetings/" + mtA.ID}); r.StatusCode != http.StatusOK {
+		t.Fatalf("expected channel_public to read own public_space_id, got %d", r.StatusCode)
+	}
+	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: pubChanA, Method: http.MethodGet, Path: "/meetings/" + mtB.ID}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected channel_public to be denied other space_id, got %d", r.StatusCode)
+	}
+	pubChanUnbound := extsdk.Principal{
+		UserID: "space:unbound",
+		OrgID:  org1,
+		Role:   extsdk.RoleChannelPublic,
+		Scopes: []string{"read"},
+	}
+	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: pubChanUnbound, Method: http.MethodGet, Path: "/meetings/" + mtA.ID}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected unbound channel_public to fail closed (403), got %d", r.StatusCode)
+	}
+
+	// Blocker 2b: space_id/space_slug mismatch injection & untrusted X-FDBase-Space-ID header.
+	slugOnlyA := extsdk.Principal{
+		UserID:     suitekit.NewUUID(),
+		OrgID:      org1,
+		Role:       extsdk.RoleMember,
+		SpaceSlug:  "space-a",
+		SpaceRoles: map[string]string{"space-a": "member"},
+	}
+	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: slugOnlyA,
+		Method:    http.MethodPost,
+		Path:      "/meetings",
+		Body:      json.RawMessage(`{"space_slug":"space-a","space_id":"` + spaceB + `","title":"Injected Victim SpaceID"}`),
+	}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when slug-only principal injects victim space_id, got %d %s", r.StatusCode, string(r.Body))
+	}
+	// Untrusted X-FDBase-Space-ID header must be ignored, not used to bind space_id to victim spaceB.
+	hdrRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: slugOnlyA,
+		Method:    http.MethodPost,
+		Path:      "/meetings",
+		Headers:   map[string]string{"X-FDBase-Space-ID": spaceB},
+		Body:      json.RawMessage(`{"space_slug":"space-a","title":"Header Spoof Attempt"}`),
+	})
+	if hdrRes.StatusCode == http.StatusCreated {
+		var created Meeting
+		_ = json.Unmarshal(hdrRes.Body, &created)
+		if created.SpaceID == spaceB {
+			t.Fatalf("untrusted X-FDBase-Space-ID header was accepted as space_id")
+		}
+	}
+	// Mixed UUID SpaceRoles + mismatched space_slug must fail closed.
+	mixedAWriteBRead := extsdk.Principal{
+		UserID:     suitekit.NewUUID(),
+		OrgID:      org1,
+		Role:       extsdk.RoleMember,
+		SpaceSlug:  "space-a",
+		SpaceRoles: map[string]string{spaceA: "member", spaceB: "viewer"},
+	}
+	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: mixedAWriteBRead,
+		Method:    http.MethodPost,
+		Path:      "/meetings",
+		Body:      json.RawMessage(`{"space_id":"` + spaceA + `","space_slug":"space-b","title":"Slug Mismatch"}`),
+	}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on space_id/space_slug mismatch, got %d %s", r.StatusCode, string(r.Body))
+	}
+	// Principal Attr("space_id") protects legacy adopted rows where SpaceSlug == "".
+	attrPinnedA := extsdk.Principal{
+		UserID: suitekit.NewUUID(),
+		OrgID:  org1,
+		Role:   extsdk.RoleMember,
+		Attrs:  map[string]any{"space_id": spaceA},
+	}
+	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: attrPinnedA, Method: http.MethodGet, Path: "/meetings/" + mtB.ID}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when Attr(space_id) mismatches legacy adopted meeting space_id, got %d", r.StatusCode)
+	}
+
+	// Blocker 3: MemoryStore fails closed on empty orgID.
+	if mts, err := p.Store().ListMeetings(ctx, ListMeetingsFilter{OrgID: ""}); err != nil || len(mts) != 0 {
+		t.Fatalf("MemoryStore.ListMeetings('') must fail closed, got err=%v len=%d", err, len(mts))
+	}
+	if rules, err := p.Store().ListRules(ctx, "", "", ""); err != nil || len(rules) != 0 {
+		t.Fatalf("MemoryStore.ListRules('') must fail closed, got err=%v len=%d", err, len(rules))
+	}
+	if pr, err := p.Store().PurgeExpiredRaw(ctx, "", time.Now().Add(48*time.Hour)); err != nil || pr.PurgedCount != 0 {
+		t.Fatalf("MemoryStore.PurgeExpiredRaw('') must fail closed, got err=%v purged=%d", err, pr.PurgedCount)
+	}
+
+	// Blocker 4: resolveVFSStreamURL rejects traversal (., ..), userinfo, query, fragment, and percent-encoded slashes.
+	tc := &HTTPScopedTicketClient{BaseURL: "http://fdbase.local:8080", Token: "tok"}
+	badURLs := []string{
+		"/api/v1/ext/vfs-stream/..",
+		"/api/v1/ext/vfs-stream/.",
+		"/api/v1/ext/vfs-stream/%2e%2e",
+		"/api/v1/ext/vfs-stream/tok%2f..%2fadmin",
+		"http://fdbase.local:8080/api/v1/ext/vfs-stream/..",
+		"http://fdbase.local:8080/api/v1/ext/vfs-stream/fdft_v1.a.b?x=1",
+		"http://fdbase.local:8080/api/v1/ext/vfs-stream/fdft_v1.a.b#frag",
+		"http://user:pass@fdbase.local:8080/api/v1/ext/vfs-stream/fdft_v1.a.b",
+		"http://fdbase.local:8080/api/v1/ext/vfs-stream/fdft_v1%2fsecret",
+	}
+	for _, raw := range badURLs {
+		if _, err := tc.resolveVFSStreamURL(raw); err == nil {
+			t.Fatalf("resolveVFSStreamURL(%q) should have been rejected", raw)
+		}
+	}
+	if got, err := tc.resolveVFSStreamURL("/api/v1/ext/vfs-stream/fdft_v1.abc.def"); err != nil || got != "http://fdbase.local:8080/api/v1/ext/vfs-stream/fdft_v1.abc.def" {
+		t.Fatalf("resolveVFSStreamURL valid relative failed: got=%q err=%v", got, err)
+	}
+	if got, err := tc.resolveVFSStreamURL("http://fdbase.local:8080/api/v1/ext/vfs-stream/fdft_v1.abc.def"); err != nil || got != "http://fdbase.local:8080/api/v1/ext/vfs-stream/fdft_v1.abc.def" {
+		t.Fatalf("resolveVFSStreamURL valid absolute failed: got=%q err=%v", got, err)
 	}
 }

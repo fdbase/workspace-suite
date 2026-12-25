@@ -174,7 +174,19 @@ WHERE c.contype = 'f'
 		t.Fatalf("cross-org ListRules leaked rows: err=%v len=%d", err, len(otherRules))
 	}
 
-	// Search with orgID isolation.
+	// Search with orgID isolation & fail-closed empty orgID & escaped ILIKE wildcards.
+	if emptyMts, err := store.ListMeetings(ctx, ListMeetingsFilter{OrgID: ""}); err != nil || len(emptyMts) != 0 {
+		t.Fatalf("PGStore.ListMeetings('') must fail closed, got err=%v len=%d", err, len(emptyMts))
+	}
+	if emptyRules, err := store.ListRules(ctx, "", spaceSlug, ""); err != nil || len(emptyRules) != 0 {
+		t.Fatalf("PGStore.ListRules('') must fail closed, got err=%v len=%d", err, len(emptyRules))
+	}
+	if emptyPurge, err := store.PurgeExpiredRaw(ctx, "", time.Now().UTC()); err != nil || emptyPurge.PurgedCount != 0 {
+		t.Fatalf("PGStore.PurgeExpiredRaw('') must fail closed, got err=%v purged=%d", err, emptyPurge.PurgedCount)
+	}
+	if wildHits, err := store.ListMeetings(ctx, ListMeetingsFilter{OrgID: orgID, Query: "%_%"}); err != nil || len(wildHits) != 0 {
+		t.Fatalf("PGStore.ListMeetings unescaped ILIKE wildcard matched unexpected rows: err=%v len=%d", err, len(wildHits))
+	}
 	scopedHits, err := store.SearchMeetings(ctx, orgID, "PG17", []string{spaceSlug}, 10)
 	if err != nil || len(scopedHits) != 1 || scopedHits[0].ID != mt.ID {
 		t.Fatalf("SearchMeetings(scoped) failed: err=%v hits=%+v", err, scopedHits)
