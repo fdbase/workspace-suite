@@ -753,6 +753,39 @@ func TestMeetingsVerifyBlockerRegressions(t *testing.T) {
 	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: attrPinnedA, Method: http.MethodGet, Path: "/meetings/" + mtB.ID}); r.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 when Attr(space_id) mismatches legacy adopted meeting space_id, got %d", r.StatusCode)
 	}
+	// SpaceSlug-only non-admin (empty SpaceRoles, no Attrs) MUST NOT inject victim space_id on create
+	// and MUST fail closed on legacy adopted rows lacking space_slug.
+	slugOnlyNoRolesA := extsdk.Principal{
+		UserID:    suitekit.NewUUID(),
+		OrgID:     org1,
+		Role:      extsdk.RoleMember,
+		SpaceSlug: "space-a",
+	}
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/meetings", `{"space_id":"` + spaceB + `","title":"Injected Without Slug"}`},
+		{"/meetings", `{"space_id":"` + spaceB + `","space_slug":"space-a","title":"Injected With Slug"}`},
+		{"/rules", `{"space_id":"` + spaceB + `","kind":"recipe","name":"Injected Rule No Slug","enabled":true}`},
+		{"/rules", `{"space_id":"` + spaceB + `","space_slug":"space-a","kind":"recipe","name":"Injected Rule With Slug","enabled":true}`},
+	} {
+		if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+			Principal: slugOnlyNoRolesA,
+			Method:    http.MethodPost,
+			Path:      tc.path,
+			Body:      json.RawMessage(tc.body),
+		}); r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for SpaceSlug-only no-roles POST %s (%s), got %d %s", tc.path, tc.body, r.StatusCode, string(r.Body))
+		}
+	}
+	if r, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: slugOnlyNoRolesA,
+		Method:    http.MethodGet,
+		Path:      "/meetings/" + mtB.ID,
+	}); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when SpaceSlug-only no-roles principal reads legacy adopted meeting without space_slug, got %d %s", r.StatusCode, string(r.Body))
+	}
 
 	// Blocker 3: MemoryStore fails closed on empty orgID.
 	if mts, err := p.Store().ListMeetings(ctx, ListMeetingsFilter{OrgID: ""}); err != nil || len(mts) != 0 {
