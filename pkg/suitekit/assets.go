@@ -2,13 +2,11 @@ package suitekit
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -16,7 +14,6 @@ import (
 	"path"
 	"strings"
 
-	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
@@ -32,85 +29,53 @@ const (
 	// StaticAssetCSP mirrors fdbase's strict L2-03 Content-Security-Policy for sandboxed /apps/<slug>/* UIs,
 	// allowing local blob: media playback without relaxing script/connect/frame isolation.
 	StaticAssetCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts allow-forms"
-
-	// HeaderTransparentBodyEncoding marks transparent text/base64 http.invoke payloads for wire rewriting.
-	HeaderTransparentBodyEncoding = "X-Suite-Body-Encoding"
-	transparentEncodingText       = "text"
-	transparentEncodingBase64     = "base64"
 )
 
-var transparentHeaderMarker = []byte(HeaderTransparentBodyEncoding)
+func buildTransparentHeaders(extraHeaders map[string]string, contentType string) map[string]string {
+	hdrs := make(map[string]string, len(extraHeaders)+2)
+	for k, v := range extraHeaders {
+		hdrs[k] = v
+	}
+	if contentType != "" {
+		hdrs["Content-Type"] = contentType
+	}
+	hdrs["X-Content-Type-Options"] = "nosniff"
+	return hdrs
+}
 
-// TextResponse builds a wireclient.HTTPInvokeResult carrying a transparent UTF-8 text payload
-// (such as HTML, CSS, JS, SVG, or text/calendar .ics). The payload is JSON-string encoded in Body
-// for wireclient struct compatibility and rewritten to L2-03 body_text on the wire by WrapTransparentDialer.
+// TextResponse builds a wireclient.HTTPInvokeResult carrying a native L2-03 UTF-8 text payload
+// (such as HTML, CSS, JS, SVG, SSE, or text/calendar .ics) via extsdk v0.10.0 wireclient.TextResponse.
 func TextResponse(status int, contentType string, extraHeaders map[string]string, body string) wireclient.HTTPInvokeResult {
-	hdrs := make(map[string]string, len(extraHeaders)+3)
-	for k, v := range extraHeaders {
-		hdrs[k] = v
-	}
-	if strings.TrimSpace(contentType) != "" {
-		hdrs["Content-Type"] = contentType
-	}
-	hdrs["X-Content-Type-Options"] = "nosniff"
-	hdrs[HeaderTransparentBodyEncoding] = transparentEncodingText
-
-	var raw json.RawMessage
-	if body != "" {
-		b, _ := json.Marshal(body)
-		raw = json.RawMessage(b)
-	}
-	return wireclient.HTTPInvokeResult{
-		StatusCode: status,
-		Headers:    hdrs,
-		Body:       raw,
-	}
+	ct := strings.TrimSpace(contentType)
+	res := wireclient.TextResponse(status, ct, body)
+	res.Headers = buildTransparentHeaders(extraHeaders, ct)
+	return res
 }
 
-// BinaryResponse builds a wireclient.HTTPInvokeResult carrying a transparent binary payload
-// rewritten to L2-03 body_base64 on the wire by WrapTransparentDialer.
+// BinaryResponse builds a wireclient.HTTPInvokeResult carrying a native L2-03 base64 binary payload
+// via extsdk v0.10.0 wireclient.BinaryResponse.
 func BinaryResponse(status int, contentType string, extraHeaders map[string]string, body []byte) wireclient.HTTPInvokeResult {
-	hdrs := make(map[string]string, len(extraHeaders)+3)
-	for k, v := range extraHeaders {
-		hdrs[k] = v
-	}
-	if strings.TrimSpace(contentType) != "" {
-		hdrs["Content-Type"] = contentType
-	}
-	hdrs["X-Content-Type-Options"] = "nosniff"
-	hdrs[HeaderTransparentBodyEncoding] = transparentEncodingBase64
-
-	var raw json.RawMessage
-	if len(body) > 0 {
-		b, _ := json.Marshal(base64.StdEncoding.EncodeToString(body))
-		raw = json.RawMessage(b)
-	}
-	return wireclient.HTTPInvokeResult{
-		StatusCode: status,
-		Headers:    hdrs,
-		Body:       raw,
-	}
+	ct := strings.TrimSpace(contentType)
+	res := wireclient.BinaryResponse(status, ct, body)
+	res.Headers = buildTransparentHeaders(extraHeaders, ct)
+	return res
 }
 
-// DecodeTransparentBody extracts the raw bytes from a TextResponse or BinaryResponse HTTPInvokeResult.
+// DecodeTransparentBody extracts the raw bytes from a wireclient.HTTPInvokeResult,
+// supporting native extsdk v0.10.0 BodyText / BodyBase64 fields as well as raw JSON Body.
 func DecodeTransparentBody(res wireclient.HTTPInvokeResult) ([]byte, error) {
-	if len(bytes.TrimSpace(res.Body)) == 0 {
-		return nil, nil
+	if res.BodyText != "" {
+		return []byte(res.BodyText), nil
 	}
-	enc := strings.ToLower(strings.TrimSpace(lookupHeaderFold(res.Headers, HeaderTransparentBodyEncoding)))
-	if enc == transparentEncodingText {
-		var s string
-		if err := json.Unmarshal(res.Body, &s); err != nil {
-			return nil, fmt.Errorf("decode transparent text body: %w", err)
-		}
-		return []byte(s), nil
-	}
-	if enc == transparentEncodingBase64 {
-		var b64 string
-		if err := json.Unmarshal(res.Body, &b64); err != nil {
+	if res.BodyBase64 != "" {
+		b, err := base64.StdEncoding.DecodeString(res.BodyBase64)
+		if err != nil {
 			return nil, fmt.Errorf("decode transparent base64 body: %w", err)
 		}
-		return base64.StdEncoding.DecodeString(b64)
+		return b, nil
+	}
+	if len(bytes.TrimSpace(res.Body)) == 0 {
+		return nil, nil
 	}
 	return res.Body, nil
 }
@@ -355,137 +320,4 @@ func mergeHeaders(base, extra map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
-}
-
-// WrapTransparentDialer returns a wireclient.Config.Dialer that wraps the underlying transport
-// so transparent http.invoke responses (HTML/CSS/JS/ICS) are encoded into L2-03 native
-// body_text / body_base64 fields on the wire without modifying extsdk v0.9.0.
-func WrapTransparentDialer(
-	transport, endpoint, socketPath, token string,
-	customDialer func(ctx context.Context) (wireclient.Transport, error),
-) func(ctx context.Context) (wireclient.Transport, error) {
-	return func(ctx context.Context) (wireclient.Transport, error) {
-		var (
-			inner wireclient.Transport
-			err   error
-		)
-		if customDialer != nil {
-			inner, err = customDialer(ctx)
-		} else {
-			tr := strings.TrimSpace(transport)
-			if tr == "" {
-				if strings.TrimSpace(socketPath) != "" {
-					tr = string(extsdk.TransportUnixSocket)
-				} else {
-					tr = string(extsdk.TransportReverseWS)
-				}
-			}
-			switch tr {
-			case string(extsdk.TransportUnixSocket):
-				inner, err = wireclient.DialUDS(ctx, socketPath, wireclient.DefaultMaxFrameBytes, wireclient.DefaultReadTimeout)
-			case string(extsdk.TransportStreamableHTTP):
-				inner, err = wireclient.DialHTTPStream(ctx, endpoint, token, wireclient.DefaultMaxFrameBytes)
-			case string(extsdk.TransportReverseWS):
-				inner, err = wireclient.DialWS(ctx, endpoint, token, wireclient.DefaultMaxFrameBytes)
-			default:
-				return nil, fmt.Errorf("suitekit: unsupported wire transport %q", tr)
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-		if inner == nil {
-			return nil, errors.New("suitekit: dialer returned nil transport")
-		}
-		return &transparentHTTPTransport{inner: inner}, nil
-	}
-}
-
-type transparentHTTPTransport struct {
-	inner wireclient.Transport
-}
-
-func (t *transparentHTTPTransport) Kind() extsdk.TransportType {
-	return t.inner.Kind()
-}
-
-func (t *transparentHTTPTransport) ReadFrame(ctx context.Context) ([]byte, error) {
-	return t.inner.ReadFrame(ctx)
-}
-
-func (t *transparentHTTPTransport) WriteFrame(ctx context.Context, payload []byte) error {
-	if !bytes.Contains(payload, transparentHeaderMarker) {
-		return t.inner.WriteFrame(ctx, payload)
-	}
-	rewritten, ok := RewriteTransparentHTTPFrame(payload)
-	if !ok {
-		return t.inner.WriteFrame(ctx, payload)
-	}
-	return t.inner.WriteFrame(ctx, rewritten)
-}
-
-func (t *transparentHTTPTransport) Close() error {
-	return t.inner.Close()
-}
-
-// RewriteTransparentHTTPFrame converts a wireclient JSON-RPC response carrying
-// X-Suite-Body-Encoding into fdbase L2-03 wire.HTTPInvokeResult (body_text / body_base64).
-func RewriteTransparentHTTPFrame(payload []byte) ([]byte, bool) {
-	var frame wireclient.Frame
-	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.Result) == 0 || frame.Error != nil {
-		return nil, false
-	}
-	var res struct {
-		StatusCode int               `json:"status_code"`
-		Headers    map[string]string `json:"headers,omitempty"`
-		Body       json.RawMessage   `json:"body,omitempty"`
-	}
-	if err := json.Unmarshal(frame.Result, &res); err != nil || len(res.Headers) == 0 {
-		return nil, false
-	}
-	var encKey, encVal string
-	for k, v := range res.Headers {
-		if strings.EqualFold(strings.TrimSpace(k), HeaderTransparentBodyEncoding) {
-			encKey = k
-			encVal = strings.ToLower(strings.TrimSpace(v))
-			break
-		}
-	}
-	if encKey == "" || (encVal != transparentEncodingText && encVal != transparentEncodingBase64) {
-		return nil, false
-	}
-	delete(res.Headers, encKey)
-
-	var decodedStr string
-	if len(bytes.TrimSpace(res.Body)) > 0 {
-		if err := json.Unmarshal(res.Body, &decodedStr); err != nil {
-			return nil, false
-		}
-	}
-
-	wireRes := struct {
-		StatusCode int               `json:"status_code"`
-		Headers    map[string]string `json:"headers,omitempty"`
-		BodyText   string            `json:"body_text,omitempty"`
-		BodyBase64 string            `json:"body_base64,omitempty"`
-	}{
-		StatusCode: res.StatusCode,
-		Headers:    res.Headers,
-	}
-	if encVal == transparentEncodingText {
-		wireRes.BodyText = decodedStr
-	} else {
-		wireRes.BodyBase64 = decodedStr
-	}
-
-	rawRes, err := json.Marshal(wireRes)
-	if err != nil {
-		return nil, false
-	}
-	frame.Result = rawRes
-	out, err := json.Marshal(frame)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
 }

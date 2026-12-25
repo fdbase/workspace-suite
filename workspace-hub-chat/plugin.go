@@ -148,7 +148,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		SearchProvider:    DefaultSlug,
 		ResourceProviders: []string{DefaultSlug},
 		Reconnect:         true,
-		Dialer:            suitekit.WrapTransparentDialer(cfg.Transport, cfg.Endpoint, cfg.SocketPath, cfg.Token, cfg.Dialer),
+		Dialer:            cfg.Dialer,
 	})
 
 	p.client.HandleHealth(p.Health).
