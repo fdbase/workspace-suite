@@ -955,6 +955,14 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 		return mapHubErr(err), nil
 	}
 
+	// GET /mobile/summary (L1 Tone IR mobile fallback summary)
+	if suitekit.IsMobileRoute(p.cfg.Slug, req.Path, "summary") {
+		if method != http.MethodGet {
+			return suitekit.HTTPError(http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed"), nil
+		}
+		return p.handleHTTPMobileSummary(ctx, req), nil
+	}
+
 	// --- Search ---
 	if len(segs) == 1 && segs[0] == "search" && method == http.MethodGet {
 		q := suitekit.ParseQueryParam(req.Query, "q")

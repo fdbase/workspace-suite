@@ -95,7 +95,13 @@
       ],
       "props": {
         "nav_key": "workspace-calendar",
-        "render_tier": "l2_iframe"
+        "render_tier": "l2_iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "tone_ir_endpoint": "/api/v1/ext/routes/workspace-calendar/mobile/summary"
       }
     },
     {
@@ -114,7 +120,13 @@
       ],
       "props": {
         "nav_key": "workspace-calendar",
-        "render_tier": "l2_iframe"
+        "render_tier": "l2_iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "tone_ir_endpoint": "/api/v1/ext/routes/workspace-calendar/mobile/summary"
       }
     },
     {
@@ -132,7 +144,13 @@
         "space:read"
       ],
       "props": {
-        "render_tier": "l2_iframe"
+        "render_tier": "l2_iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "tone_ir_endpoint": "/api/v1/ext/routes/workspace-calendar/mobile/summary"
       }
     }
   ]

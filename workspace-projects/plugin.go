@@ -1406,6 +1406,14 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 	segs := suitekit.PathSegments(req.Path)
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 
+	// GET /mobile/summary (L1 Tone IR mobile fallback summary)
+	if suitekit.IsMobileRoute(p.cfg.Slug, req.Path, "summary") {
+		if method != http.MethodGet {
+			return suitekit.HTTPError(http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed"), nil
+		}
+		return p.handleHTTPMobileSummary(ctx, req), nil
+	}
+
 	if len(segs) == 1 && segs[0] == "projects" {
 		switch method {
 		case http.MethodGet:
