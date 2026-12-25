@@ -11,20 +11,62 @@ import (
 	"time"
 
 	"github.com/fdbase/workspace-suite/pkg/suitekit"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
 	// SchemaName is the dedicated isolated PostgreSQL schema for workspace-hub-chat.
 	SchemaName = "app_workspace_hub_chat"
+
+	// DSARRedactedMessageText replaces message content on GDPR Right to Erasure.
+	DSARRedactedMessageText = "[redacted per DSAR request]"
 )
 
 var (
-	ErrNotFound     = errors.New("workspace-hub-chat: resource not found")
-	ErrInvalidInput = errors.New("workspace-hub-chat: invalid input")
-	ErrForbidden    = errors.New("workspace-hub-chat: access denied")
+	ErrNotFound           = errors.New("workspace-hub-chat: resource not found")
+	ErrInvalidInput       = errors.New("workspace-hub-chat: invalid input")
+	ErrForbidden          = errors.New("workspace-hub-chat: access denied")
+	ErrConflict           = errors.New("workspace-hub-chat: conflict")
+	ErrArchived           = fmt.Errorf("%w: conversation is archived", ErrConflict)
+	ErrRoomStopped        = fmt.Errorf("%w: room execution stopped", ErrConflict)
+	ErrLoopCircuitTripped = errors.New("workspace-hub-chat: agent loop circuit breaker tripped")
+	ErrPayloadTooLarge    = errors.New("workspace-hub-chat: payload too large")
 )
+
+// RoomPolicy configures orchestration caps for multi-agent rooms.
+type RoomPolicy struct {
+	MaxAgentsPerTurn         int  `json:"max_agents_per_turn,omitempty"`
+	MaxRounds                int  `json:"max_rounds,omitempty"`
+	ContextBudgetTokens      int  `json:"context_budget_tokens,omitempty"`
+	AutoSummary              bool `json:"auto_summary,omitempty"`
+	MaxConsecutiveAgentTurns int  `json:"max_consecutive_agent_turns,omitempty"`
+}
+
+// Normalize returns a copy of RoomPolicy with safe defaults and hard upper bounds.
+func (p RoomPolicy) Normalize() RoomPolicy {
+	out := p
+	if out.MaxAgentsPerTurn <= 0 {
+		out.MaxAgentsPerTurn = 4
+	}
+	if out.MaxAgentsPerTurn > 12 {
+		out.MaxAgentsPerTurn = 12
+	}
+	if out.MaxRounds <= 0 {
+		out.MaxRounds = 3
+	}
+	if out.MaxRounds > 6 {
+		out.MaxRounds = 6
+	}
+	if out.ContextBudgetTokens <= 0 {
+		out.ContextBudgetTokens = 24000
+	}
+	if out.MaxConsecutiveAgentTurns <= 0 {
+		out.MaxConsecutiveAgentTurns = 6
+	}
+	if out.MaxConsecutiveAgentTurns > 20 {
+		out.MaxConsecutiveAgentTurns = 20
+	}
+	return out
+}
 
 // ConversationGroup organizes sidebar channels in a space.
 type ConversationGroup struct {
@@ -37,29 +79,62 @@ type ConversationGroup struct {
 	SortOrder        int       `json:"sort_order"`
 	CollapsedDefault bool      `json:"collapsed_default"`
 	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
+// UpdateGroupInput updates mutable fields on a ConversationGroup.
+type UpdateGroupInput struct {
+	Name             *string `json:"name,omitempty"`
+	SortOrder        *int    `json:"sort_order,omitempty"`
+	CollapsedDefault *bool   `json:"collapsed_default,omitempty"`
 }
 
 // Conversation represents a DM, group, channel, or multi-agent room.
 type Conversation struct {
-	ID            string     `json:"id"`
-	OrgID         string     `json:"org_id"`
-	SpaceID       string     `json:"space_id"`
-	SpaceSlug     string     `json:"space_slug"`
-	GroupID       string     `json:"group_id,omitempty"`
-	Slug          string     `json:"slug"`
-	Title         string     `json:"title"`
-	Topic         string     `json:"topic,omitempty"`
-	Kind          string     `json:"kind"`       // "dm" | "group" | "panel" | "war_room" | "channel"
-	Mode          string     `json:"mode"`       // "direct" | "mention" | "round_robin" | "moderator" | ...
-	Visibility    string     `json:"visibility"` // "private" | "space"
-	PostingPolicy string     `json:"posting_policy"`
-	Status        string     `json:"status"`
-	OwnerID       string     `json:"owner_id,omitempty"`
-	Pinned        bool       `json:"pinned"`
-	LastSeq       int64      `json:"last_seq"`
-	LastMessageAt *time.Time `json:"last_message_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	ID               string     `json:"id"`
+	OrgID            string     `json:"org_id"`
+	SpaceID          string     `json:"space_id"`
+	SpaceSlug        string     `json:"space_slug"`
+	GroupID          string     `json:"group_id,omitempty"`
+	Origin           string     `json:"origin,omitempty"`
+	SourceDriver     string     `json:"source_driver,omitempty"`
+	Slug             string     `json:"slug"`
+	Title            string     `json:"title"`
+	Topic            string     `json:"topic,omitempty"`
+	DescriptionMD    string     `json:"description_md,omitempty"`
+	Icon             string     `json:"icon,omitempty"`
+	Kind             string     `json:"kind"`       // "dm" | "group" | "panel" | "war_room" | "channel"
+	Mode             string     `json:"mode"`       // "direct" | "mention" | "round_robin" | "moderator" | "parallel_synthesis" | "debate" | "relay"
+	Visibility       string     `json:"visibility"` // "private" | "space"
+	PostingPolicy    string     `json:"posting_policy"`
+	Status           string     `json:"status"`
+	OwnerID          string     `json:"owner_id,omitempty"`
+	Pinned           bool       `json:"pinned"`
+	Policy           RoomPolicy `json:"policy"`
+	MemoryMD         string     `json:"memory_md,omitempty"`
+	MemoryVersion    int        `json:"memory_version,omitempty"`
+	SummaryText      string     `json:"summary_text,omitempty"`
+	PinnedMessageIDs []int64    `json:"pinned_message_ids,omitempty"`
+	LastSeq          int64      `json:"last_seq"`
+	LastMessageAt    *time.Time `json:"last_message_at,omitempty"`
+	ArchivedAt       *time.Time `json:"archived_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
+// UpdateConversationInput updates mutable fields on a Conversation.
+type UpdateConversationInput struct {
+	Title         *string     `json:"title,omitempty"`
+	Topic         *string     `json:"topic,omitempty"`
+	DescriptionMD *string     `json:"description_md,omitempty"`
+	Icon          *string     `json:"icon,omitempty"`
+	GroupID       *string     `json:"group_id,omitempty"`
+	Mode          *string     `json:"mode,omitempty"`
+	Visibility    *string     `json:"visibility,omitempty"`
+	PostingPolicy *string     `json:"posting_policy,omitempty"`
+	Status        *string     `json:"status,omitempty"`
+	Pinned        *bool       `json:"pinned,omitempty"`
+	Policy        *RoomPolicy `json:"policy,omitempty"`
 }
 
 // Participant represents a user, agent, or contact in a conversation.
@@ -76,22 +151,65 @@ type Participant struct {
 	JoinedAt          time.Time `json:"joined_at"`
 }
 
+// UpdateParticipantInput updates role/status/notification settings for a participant.
+type UpdateParticipantInput struct {
+	Role              *string `json:"role,omitempty"`
+	Status            *string `json:"status,omitempty"`
+	NotificationLevel *string `json:"notification_level,omitempty"`
+	DisplayName       *string `json:"display_name,omitempty"`
+}
+
 // Message represents an append-only message row; RunID is a soft reference to core Headless Agent Run API.
 type Message struct {
-	ID              int64      `json:"id"`
-	ConversationID  string     `json:"conversation_id"`
-	Seq             int64      `json:"seq"`
-	SenderType      string     `json:"sender_type"` // "user" | "agent" | "contact" | "system"
-	SenderID        string     `json:"sender_id,omitempty"`
-	MessageKind     string     `json:"message_kind"`
-	ContentMD       string     `json:"content_md"`
-	RunID           string     `json:"run_id,omitempty"` // Soft UUID only, zero FK to host agent_runs
-	Status          string     `json:"status"`           // "streaming" | "complete" | "failed" | "redacted"
-	Error           string     `json:"error,omitempty"`
-	ParentMessageID int64      `json:"parent_message_id,omitempty"`
-	ReplyCount      int        `json:"reply_count,omitempty"`
-	SentAt          time.Time  `json:"sent_at"`
-	CompletedAt     *time.Time `json:"completed_at,omitempty"`
+	ID                 int64               `json:"id"`
+	ConversationID     string              `json:"conversation_id"`
+	Seq                int64               `json:"seq"`
+	ExternalMessageID  string              `json:"external_message_id,omitempty"`
+	Direction          string              `json:"direction,omitempty"`
+	SenderType         string              `json:"sender_type"` // "user" | "agent" | "contact" | "system"
+	SenderID           string              `json:"sender_id,omitempty"`
+	MessageKind        string              `json:"message_kind"`
+	ContentMD          string              `json:"content_md"`
+	Mentions           []string            `json:"mentions,omitempty"`
+	Refs               []any               `json:"refs,omitempty"`
+	Citations          []any               `json:"citations,omitempty"`
+	Reactions          map[string][]string `json:"reactions,omitempty"`
+	ToolMeta           map[string]any      `json:"tool_meta,omitempty"`
+	TokenUsage         map[string]any      `json:"token_usage,omitempty"`
+	RunID              string              `json:"run_id,omitempty"` // Soft UUID only, zero FK to host agent_runs
+	Status             string              `json:"status"`           // "streaming" | "complete" | "failed" | "redacted"
+	Error              string              `json:"error,omitempty"`
+	Pinned             bool                `json:"pinned,omitempty"`
+	ParentMessageID    int64               `json:"parent_message_id,omitempty"`
+	BroadcastToChannel bool                `json:"broadcast_to_channel,omitempty"`
+	ReplyCount         int                 `json:"reply_count,omitempty"`
+	LastReplyAt        *time.Time          `json:"last_reply_at,omitempty"`
+	LastReplySeq       int64               `json:"last_reply_seq,omitempty"`
+	ThreadStatus       string              `json:"thread_status,omitempty"`
+	ThreadTitle        string              `json:"thread_title,omitempty"`
+	ThreadSummary      string              `json:"thread_summary,omitempty"`
+	SentAt             time.Time           `json:"sent_at"`
+	EditedAt           *time.Time          `json:"edited_at,omitempty"`
+	DeletedAt          *time.Time          `json:"deleted_at,omitempty"`
+	CompletedAt        *time.Time          `json:"completed_at,omitempty"`
+	RedactedAt         *time.Time          `json:"redacted_at,omitempty"`
+}
+
+// MessageListFilter supports cursor-based and thread-scoped message pagination.
+type MessageListFilter struct {
+	AfterSeq        int64
+	BeforeSeq       int64
+	ParentMessageID int64
+	TopLevelOnly    bool
+	PinnedOnly      bool
+	Limit           int
+}
+
+// ThreadMetaUpdate updates thread metadata on a root message.
+type ThreadMetaUpdate struct {
+	ThreadStatus  *string `json:"thread_status,omitempty"`
+	ThreadTitle   *string `json:"thread_title,omitempty"`
+	ThreadSummary *string `json:"thread_summary,omitempty"`
 }
 
 // ThreadReadCursor tracks per-user thread read state.
@@ -105,44 +223,140 @@ type ThreadReadCursor struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// UnreadSummaryItem reports unread counts for a single conversation.
+type UnreadSummaryItem struct {
+	ConversationID string `json:"conversation_id"`
+	SpaceSlug      string `json:"space_slug"`
+	Title          string `json:"title"`
+	LastSeq        int64  `json:"last_seq"`
+	LastReadSeq    int64  `json:"last_read_seq"`
+	UnreadCount    int64  `json:"unread_count"`
+}
+
+// UnreadSummary aggregates unread counts across visible conversations for a user.
+type UnreadSummary struct {
+	TotalUnread   int64               `json:"total_unread"`
+	Conversations []UnreadSummaryItem `json:"conversations"`
+}
+
 // AgentProfile represents an agent persona & engine profile in app_workspace_hub_chat.agent_profiles.
 type AgentProfile struct {
-	ID          string         `json:"id"`
-	OrgID       string         `json:"org_id"`
-	SpaceID     string         `json:"space_id,omitempty"`
-	SpaceSlug   string         `json:"space_slug,omitempty"`
-	Slug        string         `json:"slug"`
-	Name        string         `json:"name"`
-	Kind        string         `json:"kind"`
-	Engine      string         `json:"engine"`
-	ModelAlias  string         `json:"model_alias,omitempty"`
-	BillingMode string         `json:"billing_mode"`
-	PersonaMD   string         `json:"persona_md,omitempty"`
-	ToolScope   map[string]any `json:"tool_scope,omitempty"`
-	Status      string         `json:"status"`
-	CreatedBy   string         `json:"created_by,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
-	UpdatedAt   time.Time      `json:"updated_at"`
+	ID            string         `json:"id"`
+	OrgID         string         `json:"org_id"`
+	SpaceID       string         `json:"space_id,omitempty"`
+	SpaceSlug     string         `json:"space_slug,omitempty"`
+	Slug          string         `json:"slug"`
+	Name          string         `json:"name"`
+	Kind          string         `json:"kind"`
+	Engine        string         `json:"engine"`
+	ModelAlias    string         `json:"model_alias,omitempty"`
+	BillingMode   string         `json:"billing_mode"`
+	PersonaMD     string         `json:"persona_md,omitempty"`
+	AvatarRef     string         `json:"avatar_ref,omitempty"`
+	Capabilities  map[string]any `json:"capabilities,omitempty"`
+	ToolScope     map[string]any `json:"tool_scope,omitempty"`
+	DefaultPolicy map[string]any `json:"default_policy,omitempty"`
+	NodeSelector  map[string]any `json:"node_selector,omitempty"`
+	Status        string         `json:"status"`
+	CreatedBy     string         `json:"created_by,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
+}
+
+// ConversationSearchFilter scopes conversation search with SQL-level authorization pushdown.
+type ConversationSearchFilter struct {
+	Query            string
+	OrgID            string
+	UserID           string
+	SpaceSlugs       []string
+	AllowedSpaceKeys []string
+	RestrictSpaces   bool
+	IsOrgAdmin       bool
+	Limit            int
+}
+
+// CompactionResult summarizes a conversation compaction run.
+type CompactionResult struct {
+	ConversationID    string `json:"conversation_id"`
+	CompactedMessages int    `json:"compacted_messages"`
+	KeptMessages      int    `json:"kept_messages"`
+	SummaryText       string `json:"summary_text"`
+}
+
+// DSARExportData holds all hub-chat data belonging to a user for GDPR portability.
+type DSARExportData struct {
+	OrgID         string         `json:"org_id"`
+	UserID        string         `json:"user_id"`
+	ExportedAt    time.Time      `json:"exported_at"`
+	Conversations []Conversation `json:"conversations"`
+	Messages      []Message      `json:"messages"`
+}
+
+// DSAREraseResult reports the counts affected by GDPR Right to Erasure.
+type DSAREraseResult struct {
+	OrgID                  string    `json:"org_id"`
+	UserID                 string    `json:"user_id"`
+	MessagesRedacted       int64     `json:"messages_redacted"`
+	ParticipantsAnonymized int64     `json:"participants_anonymized"`
+	ErasedAt               time.Time `json:"erased_at"`
 }
 
 // Store defines the persistence contract for workspace-hub-chat.
 type Store interface {
+	// Groups
 	CreateGroup(ctx context.Context, g ConversationGroup) (*ConversationGroup, error)
+	GetGroup(ctx context.Context, id string) (*ConversationGroup, error)
 	ListGroups(ctx context.Context, spaceSlug string) ([]ConversationGroup, error)
+	UpdateGroup(ctx context.Context, id string, in UpdateGroupInput) (*ConversationGroup, error)
+	DeleteGroup(ctx context.Context, id string) error
+
+	// Conversations
 	CreateConversation(ctx context.Context, c Conversation, initialParticipants []Participant) (*Conversation, error)
 	GetConversation(ctx context.Context, id string) (*Conversation, error)
 	ListConversations(ctx context.Context, spaceSlug string) ([]Conversation, error)
+	UpdateConversation(ctx context.Context, id string, in UpdateConversationInput) (*Conversation, error)
+	UpdateConversationMemory(ctx context.Context, id, memoryMD string) (*Conversation, error)
+	UpdateConversationSummary(ctx context.Context, id, summaryText string) (*Conversation, error)
+	DeleteConversation(ctx context.Context, id string) error
+
+	// Participants
+	ListParticipants(ctx context.Context, conversationID string) ([]Participant, error)
+	GetParticipant(ctx context.Context, conversationID, subjectType, subjectID string) (*Participant, error)
 	UpsertParticipant(ctx context.Context, p Participant) (*Participant, error)
+	UpdateParticipant(ctx context.Context, conversationID, participantID string, in UpdateParticipantInput) (*Participant, error)
+	RemoveParticipant(ctx context.Context, conversationID, participantID string) error
 	IsParticipant(ctx context.Context, conversationID, userID string) (bool, error)
+
+	// Messages & Threads
 	AppendMessage(ctx context.Context, msg Message) (*Message, error)
+	GetMessage(ctx context.Context, conversationID string, msgID int64) (*Message, error)
 	ListMessages(ctx context.Context, conversationID string, limit int) ([]Message, error)
+	ListMessagesPage(ctx context.Context, conversationID string, filter MessageListFilter) ([]Message, error)
+	EditMessage(ctx context.Context, conversationID string, msgID int64, contentMD string) (*Message, error)
+	RetractMessage(ctx context.Context, conversationID string, msgID int64) (*Message, error)
+	ToggleReaction(ctx context.Context, conversationID string, msgID int64, emoji, userID string) (*Message, error)
+	SetMessagePinned(ctx context.Context, conversationID string, msgID int64, pinned bool) (*Message, error)
+	UpdateThreadMeta(ctx context.Context, conversationID string, rootMsgID int64, in ThreadMetaUpdate) (*Message, error)
 	CompleteRunMessage(ctx context.Context, runID, contentMD, status, errMsg string) (*Message, error)
+	HasExternalMessage(ctx context.Context, conversationID, externalMessageID string) (bool, error)
+
+	// Read cursors & unread summary
 	MarkRead(ctx context.Context, conversationID, userID string, lastReadSeq int64, rootMessageID int64) (unreadCount int64, err error)
 	GetUnreadCount(ctx context.Context, conversationID, userID string) (int64, error)
+	UnreadSummary(ctx context.Context, orgID, userID, spaceSlug string) (*UnreadSummary, error)
+
+	// Agent Profiles (strictly org-scoped)
 	UpsertAgentProfile(ctx context.Context, prof AgentProfile) (*AgentProfile, error)
-	GetAgentProfileBySlug(ctx context.Context, slug string) (*AgentProfile, error)
-	ListAgentProfiles(ctx context.Context, spaceSlug string) ([]AgentProfile, error)
+	GetAgentProfileByID(ctx context.Context, orgID, id string) (*AgentProfile, error)
+	GetAgentProfileBySlug(ctx context.Context, orgID, slug string) (*AgentProfile, error)
+	ListAgentProfiles(ctx context.Context, orgID, spaceSlug string) ([]AgentProfile, error)
+	DeleteAgentProfile(ctx context.Context, orgID, id string) error
+
+	// Search, DSAR, Lifecycle
 	SearchConversations(ctx context.Context, query string, spaceSlugs []string, limit int) ([]Conversation, error)
+	SearchConversationsAuthorized(ctx context.Context, filter ConversationSearchFilter) ([]Conversation, error)
+	ExportUserDSAR(ctx context.Context, orgID, userID string) (*DSARExportData, error)
+	EraseUserDSAR(ctx context.Context, orgID, userID string) (*DSAREraseResult, error)
 	DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error)
 	Ping(ctx context.Context) error
 	Close()
@@ -157,7 +371,7 @@ type MemoryStore struct {
 	participants  map[string]map[string]Participant // convID -> subjectType:subjectID
 	messages      map[string][]Message              // convID -> ordered messages
 	threadReads   map[string]ThreadReadCursor       // convID:rootID:userID
-	agents        map[string]AgentProfile           // slug -> profile
+	agents        map[string]AgentProfile           // id -> profile
 }
 
 // NewMemoryStore initializes a new MemoryStore.
@@ -183,10 +397,23 @@ func (m *MemoryStore) CreateGroup(_ context.Context, g ConversationGroup) (*Conv
 	if g.Slug == "" {
 		g.Slug = slugify(g.Name) + "-" + g.ID[:6]
 	}
-	g.CreatedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	g.CreatedAt = now
+	g.UpdatedAt = now
 	m.mu.Lock()
 	m.groups[g.ID] = g
 	m.mu.Unlock()
+	cp := g
+	return &cp, nil
+}
+
+func (m *MemoryStore) GetGroup(_ context.Context, id string) (*ConversationGroup, error) {
+	m.mu.RLock()
+	g, ok := m.groups[id]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, ErrNotFound
+	}
 	cp := g
 	return &cp, nil
 }
@@ -201,8 +428,55 @@ func (m *MemoryStore) ListGroups(_ context.Context, spaceSlug string) ([]Convers
 		}
 		out = append(out, g)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].SortOrder < out[j].SortOrder })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
 	return out, nil
+}
+
+func (m *MemoryStore) UpdateGroup(_ context.Context, id string, in UpdateGroupInput) (*ConversationGroup, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.groups[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if in.Name != nil {
+		name := strings.TrimSpace(*in.Name)
+		if name == "" {
+			return nil, fmt.Errorf("%w: group name cannot be empty", ErrInvalidInput)
+		}
+		g.Name = name
+	}
+	if in.SortOrder != nil {
+		g.SortOrder = *in.SortOrder
+	}
+	if in.CollapsedDefault != nil {
+		g.CollapsedDefault = *in.CollapsedDefault
+	}
+	g.UpdatedAt = time.Now().UTC()
+	m.groups[id] = g
+	cp := g
+	return &cp, nil
+}
+
+func (m *MemoryStore) DeleteGroup(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.groups[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.groups, id)
+	for cid, c := range m.conversations {
+		if c.GroupID == id {
+			c.GroupID = ""
+			m.conversations[cid] = c
+		}
+	}
+	return nil
 }
 
 func (m *MemoryStore) CreateConversation(_ context.Context, c Conversation, initialParticipants []Participant) (*Conversation, error) {
@@ -216,6 +490,12 @@ func (m *MemoryStore) CreateConversation(_ context.Context, c Conversation, init
 	}
 	if c.Slug == "" {
 		c.Slug = slugify(c.Title) + "-" + c.ID[:6]
+	}
+	if c.Origin == "" {
+		c.Origin = "native"
+	}
+	if c.SourceDriver == "" {
+		c.SourceDriver = "fdbase"
 	}
 	if c.Kind == "" {
 		c.Kind = "dm"
@@ -236,6 +516,7 @@ func (m *MemoryStore) CreateConversation(_ context.Context, c Conversation, init
 	if c.Status == "" {
 		c.Status = "active"
 	}
+	c.Policy = c.Policy.Normalize()
 	c.CreatedAt = now
 	c.UpdatedAt = now
 
@@ -278,7 +559,7 @@ func (m *MemoryStore) CreateConversation(_ context.Context, c Conversation, init
 		p.JoinedAt = now
 		m.participants[c.ID][p.SubjectType+":"+p.SubjectID] = p
 	}
-	cp := c
+	cp := cloneConversation(c)
 	return &cp, nil
 }
 
@@ -289,7 +570,7 @@ func (m *MemoryStore) GetConversation(_ context.Context, id string) (*Conversati
 	if !ok {
 		return nil, ErrNotFound
 	}
-	cp := c
+	cp := cloneConversation(c)
 	return &cp, nil
 }
 
@@ -301,10 +582,162 @@ func (m *MemoryStore) ListConversations(_ context.Context, spaceSlug string) ([]
 		if spaceSlug != "" && c.SpaceSlug != spaceSlug {
 			continue
 		}
-		out = append(out, c)
+		out = append(out, cloneConversation(c))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Pinned != out[j].Pinned {
+			return out[i].Pinned
+		}
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
 	return out, nil
+}
+
+func (m *MemoryStore) UpdateConversation(_ context.Context, id string, in UpdateConversationInput) (*Conversation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.conversations[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if in.Title != nil {
+		t := strings.TrimSpace(*in.Title)
+		if t == "" {
+			return nil, fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
+		}
+		c.Title = t
+	}
+	if in.Topic != nil {
+		c.Topic = strings.TrimSpace(*in.Topic)
+	}
+	if in.DescriptionMD != nil {
+		c.DescriptionMD = *in.DescriptionMD
+	}
+	if in.Icon != nil {
+		c.Icon = strings.TrimSpace(*in.Icon)
+	}
+	if in.GroupID != nil {
+		c.GroupID = strings.TrimSpace(*in.GroupID)
+	}
+	if in.Mode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*in.Mode))
+		if !isValidConversationMode(mode) {
+			return nil, fmt.Errorf("%w: invalid mode %q", ErrInvalidInput, *in.Mode)
+		}
+		c.Mode = mode
+	}
+	if in.Visibility != nil {
+		vis := strings.ToLower(strings.TrimSpace(*in.Visibility))
+		if vis != "private" && vis != "space" {
+			return nil, fmt.Errorf("%w: invalid visibility %q", ErrInvalidInput, *in.Visibility)
+		}
+		c.Visibility = vis
+	}
+	if in.PostingPolicy != nil {
+		pp := strings.ToLower(strings.TrimSpace(*in.PostingPolicy))
+		if pp != "everyone" && pp != "moderators_only" {
+			return nil, fmt.Errorf("%w: invalid posting_policy %q", ErrInvalidInput, *in.PostingPolicy)
+		}
+		c.PostingPolicy = pp
+	}
+	if in.Status != nil {
+		st := strings.ToLower(strings.TrimSpace(*in.Status))
+		if st != "active" && st != "paused" && st != "archived" {
+			return nil, fmt.Errorf("%w: invalid status %q", ErrInvalidInput, *in.Status)
+		}
+		c.Status = st
+		if st == "archived" {
+			now := time.Now().UTC()
+			c.ArchivedAt = &now
+		} else {
+			c.ArchivedAt = nil
+		}
+	}
+	if in.Pinned != nil {
+		c.Pinned = *in.Pinned
+	}
+	if in.Policy != nil {
+		c.Policy = in.Policy.Normalize()
+	}
+	c.UpdatedAt = time.Now().UTC()
+	m.conversations[id] = c
+	cp := cloneConversation(c)
+	return &cp, nil
+}
+
+func (m *MemoryStore) UpdateConversationMemory(_ context.Context, id, memoryMD string) (*Conversation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.conversations[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	c.MemoryMD = memoryMD
+	c.MemoryVersion++
+	c.UpdatedAt = time.Now().UTC()
+	m.conversations[id] = c
+	cp := cloneConversation(c)
+	return &cp, nil
+}
+
+func (m *MemoryStore) UpdateConversationSummary(_ context.Context, id, summaryText string) (*Conversation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.conversations[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	c.SummaryText = summaryText
+	c.UpdatedAt = time.Now().UTC()
+	m.conversations[id] = c
+	cp := cloneConversation(c)
+	return &cp, nil
+}
+
+func (m *MemoryStore) DeleteConversation(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.conversations[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.conversations, id)
+	delete(m.participants, id)
+	delete(m.messages, id)
+	for k := range m.threadReads {
+		if strings.HasPrefix(k, id+":") {
+			delete(m.threadReads, k)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListParticipants(_ context.Context, conversationID string) ([]Participant, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.conversations[conversationID]; !ok {
+		return nil, ErrNotFound
+	}
+	pmap := m.participants[conversationID]
+	out := make([]Participant, 0, len(pmap))
+	for _, p := range pmap {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].JoinedAt.Before(out[j].JoinedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) GetParticipant(_ context.Context, conversationID, subjectType, subjectID string) (*Participant, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.conversations[conversationID]; !ok {
+		return nil, ErrNotFound
+	}
+	p, ok := m.participants[conversationID][subjectType+":"+subjectID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := p
+	return &cp, nil
 }
 
 func (m *MemoryStore) UpsertParticipant(_ context.Context, p Participant) (*Participant, error) {
@@ -338,6 +771,9 @@ func (m *MemoryStore) UpsertParticipant(_ context.Context, p Participant) (*Part
 		if p.LastReadSeq == 0 {
 			p.LastReadSeq = existing.LastReadSeq
 		}
+		if p.DisplayName == "" {
+			p.DisplayName = existing.DisplayName
+		}
 	} else {
 		p.ID = suitekit.NewUUID()
 		p.JoinedAt = time.Now().UTC()
@@ -345,6 +781,64 @@ func (m *MemoryStore) UpsertParticipant(_ context.Context, p Participant) (*Part
 	m.participants[p.ConversationID][key] = p
 	cp := p
 	return &cp, nil
+}
+
+func (m *MemoryStore) UpdateParticipant(_ context.Context, conversationID, participantID string, in UpdateParticipantInput) (*Participant, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pmap, ok := m.participants[conversationID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	for k, p := range pmap {
+		if p.ID == participantID || p.SubjectID == participantID {
+			if in.Role != nil {
+				r := strings.ToLower(strings.TrimSpace(*in.Role))
+				if r != "owner" && r != "moderator" && r != "member" && r != "observer" {
+					return nil, fmt.Errorf("%w: invalid participant role %q", ErrInvalidInput, *in.Role)
+				}
+				p.Role = r
+			}
+			if in.Status != nil {
+				st := strings.ToLower(strings.TrimSpace(*in.Status))
+				if st != "active" && st != "muted" && st != "left" {
+					return nil, fmt.Errorf("%w: invalid participant status %q", ErrInvalidInput, *in.Status)
+				}
+				p.Status = st
+			}
+			if in.NotificationLevel != nil {
+				nl := strings.ToLower(strings.TrimSpace(*in.NotificationLevel))
+				if nl != "all" && nl != "mentions" && nl != "muted" {
+					return nil, fmt.Errorf("%w: invalid notification_level %q", ErrInvalidInput, *in.NotificationLevel)
+				}
+				p.NotificationLevel = nl
+			}
+			if in.DisplayName != nil {
+				p.DisplayName = strings.TrimSpace(*in.DisplayName)
+			}
+			pmap[k] = p
+			cp := p
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) RemoveParticipant(_ context.Context, conversationID, participantID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pmap, ok := m.participants[conversationID]
+	if !ok {
+		return ErrNotFound
+	}
+	for k, p := range pmap {
+		if p.ID == participantID || p.SubjectID == participantID {
+			p.Status = "left"
+			pmap[k] = p
+			return nil
+		}
+	}
+	return ErrNotFound
 }
 
 func (m *MemoryStore) IsParticipant(_ context.Context, conversationID, userID string) (bool, error) {
@@ -371,10 +865,19 @@ func (m *MemoryStore) AppendMessage(_ context.Context, msg Message) (*Message, e
 	if msg.MessageKind == "" {
 		msg.MessageKind = "text"
 	}
+	if msg.Direction == "" {
+		msg.Direction = "internal"
+	}
 	if msg.Status == "" {
 		msg.Status = "complete"
 	}
+	if msg.ThreadStatus == "" {
+		msg.ThreadStatus = "open"
+	}
 	now := time.Now().UTC()
+	if msg.SentAt.IsZero() {
+		msg.SentAt = now
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -382,6 +885,20 @@ func (m *MemoryStore) AppendMessage(_ context.Context, msg Message) (*Message, e
 	if !ok {
 		return nil, ErrNotFound
 	}
+	if msg.ParentMessageID > 0 {
+		foundParent := false
+		msgs := m.messages[c.ID]
+		for i := range msgs {
+			if msgs[i].ID == msg.ParentMessageID && msgs[i].DeletedAt == nil {
+				foundParent = true
+				break
+			}
+		}
+		if !foundParent {
+			return nil, fmt.Errorf("%w: parent_message_id %d not found in conversation", ErrInvalidInput, msg.ParentMessageID)
+		}
+	}
+
 	m.nextMsgID++
 	c.LastSeq++
 	c.LastMessageAt = &now
@@ -390,7 +907,6 @@ func (m *MemoryStore) AppendMessage(_ context.Context, msg Message) (*Message, e
 
 	msg.ID = m.nextMsgID
 	msg.Seq = c.LastSeq
-	msg.SentAt = now
 	if msg.Status == "complete" {
 		msg.CompletedAt = &now
 	}
@@ -399,27 +915,210 @@ func (m *MemoryStore) AppendMessage(_ context.Context, msg Message) (*Message, e
 		for i := range msgs {
 			if msgs[i].ID == msg.ParentMessageID {
 				msgs[i].ReplyCount++
+				msgs[i].LastReplyAt = &now
+				msgs[i].LastReplySeq = msg.Seq
 				break
 			}
 		}
 		m.messages[c.ID] = msgs
 	}
-	m.messages[c.ID] = append(m.messages[c.ID], msg)
-	cp := msg
+	m.messages[c.ID] = append(m.messages[c.ID], cloneMessage(msg))
+	cp := cloneMessage(msg)
 	return &cp, nil
 }
 
-func (m *MemoryStore) ListMessages(_ context.Context, conversationID string, limit int) ([]Message, error) {
+func (m *MemoryStore) GetMessage(_ context.Context, conversationID string, msgID int64) (*Message, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if _, ok := m.conversations[conversationID]; !ok {
 		return nil, ErrNotFound
 	}
-	msgs := m.messages[conversationID]
-	if limit > 0 && len(msgs) > limit {
-		msgs = msgs[len(msgs)-limit:]
+	for _, msg := range m.messages[conversationID] {
+		if msg.ID == msgID && msg.DeletedAt == nil {
+			cp := cloneMessage(msg)
+			return &cp, nil
+		}
 	}
-	return append([]Message(nil), msgs...), nil
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) ListMessages(ctx context.Context, conversationID string, limit int) ([]Message, error) {
+	return m.ListMessagesPage(ctx, conversationID, MessageListFilter{Limit: limit})
+}
+
+func (m *MemoryStore) ListMessagesPage(_ context.Context, conversationID string, filter MessageListFilter) ([]Message, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.conversations[conversationID]; !ok {
+		return nil, ErrNotFound
+	}
+	limit := normalizeMessageLimit(filter.Limit)
+	raw := m.messages[conversationID]
+	filtered := make([]Message, 0, len(raw))
+	for _, msg := range raw {
+		if msg.DeletedAt != nil {
+			continue
+		}
+		if filter.AfterSeq > 0 && msg.Seq <= filter.AfterSeq {
+			continue
+		}
+		if filter.BeforeSeq > 0 && msg.Seq >= filter.BeforeSeq {
+			continue
+		}
+		if filter.ParentMessageID > 0 && msg.ParentMessageID != filter.ParentMessageID {
+			continue
+		}
+		if filter.TopLevelOnly && msg.ParentMessageID > 0 && !msg.BroadcastToChannel {
+			continue
+		}
+		if filter.PinnedOnly && !msg.Pinned {
+			continue
+		}
+		filtered = append(filtered, cloneMessage(msg))
+	}
+	if filter.AfterSeq > 0 {
+		if len(filtered) > limit {
+			filtered = filtered[:limit]
+		}
+		return filtered, nil
+	}
+	if len(filtered) > limit {
+		filtered = filtered[len(filtered)-limit:]
+	}
+	return filtered, nil
+}
+
+func (m *MemoryStore) EditMessage(_ context.Context, conversationID string, msgID int64, contentMD string) (*Message, error) {
+	contentMD = strings.TrimSpace(contentMD)
+	if contentMD == "" {
+		return nil, fmt.Errorf("%w: content_md is required", ErrInvalidInput)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msgs, ok := m.messages[conversationID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	now := time.Now().UTC()
+	for i := range msgs {
+		if msgs[i].ID == msgID && msgs[i].DeletedAt == nil {
+			if msgs[i].Status == "redacted" {
+				return nil, fmt.Errorf("%w: cannot edit redacted message", ErrConflict)
+			}
+			msgs[i].ContentMD = contentMD
+			msgs[i].EditedAt = &now
+			m.messages[conversationID] = msgs
+			cp := cloneMessage(msgs[i])
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) RetractMessage(_ context.Context, conversationID string, msgID int64) (*Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msgs, ok := m.messages[conversationID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	now := time.Now().UTC()
+	for i := range msgs {
+		if msgs[i].ID == msgID && msgs[i].DeletedAt == nil {
+			msgs[i].ContentMD = "[message retracted]"
+			msgs[i].Status = "redacted"
+			msgs[i].RedactedAt = &now
+			msgs[i].Pinned = false
+			m.messages[conversationID] = msgs
+			if c, exists := m.conversations[conversationID]; exists {
+				c.PinnedMessageIDs = removeInt64(c.PinnedMessageIDs, msgID)
+				m.conversations[conversationID] = c
+			}
+			cp := cloneMessage(msgs[i])
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) ToggleReaction(_ context.Context, conversationID string, msgID int64, emoji, userID string) (*Message, error) {
+	emoji = strings.TrimSpace(emoji)
+	userID = strings.TrimSpace(userID)
+	if emoji == "" || userID == "" {
+		return nil, fmt.Errorf("%w: emoji and user_id are required", ErrInvalidInput)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msgs, ok := m.messages[conversationID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	for i := range msgs {
+		if msgs[i].ID == msgID && msgs[i].DeletedAt == nil {
+			msgs[i].Reactions = toggleReactionMap(msgs[i].Reactions, emoji, userID)
+			m.messages[conversationID] = msgs
+			cp := cloneMessage(msgs[i])
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) SetMessagePinned(_ context.Context, conversationID string, msgID int64, pinned bool) (*Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msgs, ok := m.messages[conversationID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	for i := range msgs {
+		if msgs[i].ID == msgID && msgs[i].DeletedAt == nil {
+			msgs[i].Pinned = pinned
+			m.messages[conversationID] = msgs
+			if c, exists := m.conversations[conversationID]; exists {
+				if pinned {
+					c.PinnedMessageIDs = addUniqueInt64(c.PinnedMessageIDs, msgID)
+				} else {
+					c.PinnedMessageIDs = removeInt64(c.PinnedMessageIDs, msgID)
+				}
+				c.UpdatedAt = time.Now().UTC()
+				m.conversations[conversationID] = c
+			}
+			cp := cloneMessage(msgs[i])
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) UpdateThreadMeta(_ context.Context, conversationID string, rootMsgID int64, in ThreadMetaUpdate) (*Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msgs, ok := m.messages[conversationID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	for i := range msgs {
+		if msgs[i].ID == rootMsgID && msgs[i].DeletedAt == nil {
+			if in.ThreadStatus != nil {
+				st := strings.ToLower(strings.TrimSpace(*in.ThreadStatus))
+				if st != "open" && st != "resolved" && st != "archived" {
+					return nil, fmt.Errorf("%w: invalid thread_status %q", ErrInvalidInput, *in.ThreadStatus)
+				}
+				msgs[i].ThreadStatus = st
+			}
+			if in.ThreadTitle != nil {
+				msgs[i].ThreadTitle = strings.TrimSpace(*in.ThreadTitle)
+			}
+			if in.ThreadSummary != nil {
+				msgs[i].ThreadSummary = strings.TrimSpace(*in.ThreadSummary)
+			}
+			m.messages[conversationID] = msgs
+			cp := cloneMessage(msgs[i])
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
 }
 
 func (m *MemoryStore) CompleteRunMessage(_ context.Context, runID, contentMD, status, errMsg string) (*Message, error) {
@@ -443,12 +1142,27 @@ func (m *MemoryStore) CompleteRunMessage(_ context.Context, runID, contentMD, st
 				list[i].Error = errMsg
 				list[i].CompletedAt = &now
 				m.messages[cid] = list
-				cp := list[i]
+				cp := cloneMessage(list[i])
 				return &cp, nil
 			}
 		}
 	}
 	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) HasExternalMessage(_ context.Context, conversationID, externalMessageID string) (bool, error) {
+	externalMessageID = strings.TrimSpace(externalMessageID)
+	if externalMessageID == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, msg := range m.messages[conversationID] {
+		if msg.ExternalMessageID == externalMessageID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *MemoryStore) MarkRead(_ context.Context, conversationID, userID string, lastReadSeq int64, rootMessageID int64) (int64, error) {
@@ -466,14 +1180,16 @@ func (m *MemoryStore) MarkRead(_ context.Context, conversationID, userID string,
 	}
 	if rootMessageID > 0 {
 		key := fmt.Sprintf("%s:%d:%s", conversationID, rootMessageID, userID)
-		m.threadReads[key] = ThreadReadCursor{
-			ConversationID: conversationID,
-			RootMessageID:  rootMessageID,
-			UserID:         userID,
-			LastReadSeq:    lastReadSeq,
-			Following:      true,
-			UpdatedAt:      time.Now().UTC(),
+		prev := m.threadReads[key]
+		if lastReadSeq > prev.LastReadSeq {
+			prev.LastReadSeq = lastReadSeq
 		}
+		prev.ConversationID = conversationID
+		prev.RootMessageID = rootMessageID
+		prev.UserID = userID
+		prev.Following = true
+		prev.UpdatedAt = time.Now().UTC()
+		m.threadReads[key] = prev
 	}
 	if m.participants[conversationID] == nil {
 		m.participants[conversationID] = make(map[string]Participant)
@@ -518,6 +1234,41 @@ func (m *MemoryStore) GetUnreadCount(_ context.Context, conversationID, userID s
 	return unread, nil
 }
 
+func (m *MemoryStore) UnreadSummary(_ context.Context, orgID, userID, spaceSlug string) (*UnreadSummary, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := &UnreadSummary{Conversations: make([]UnreadSummaryItem, 0)}
+	for _, c := range m.conversations {
+		if orgID != "" && c.OrgID != "" && c.OrgID != orgID {
+			continue
+		}
+		if spaceSlug != "" && c.SpaceSlug != spaceSlug {
+			continue
+		}
+		p, hasPart := m.participants[c.ID]["user:"+userID]
+		if c.Visibility != "space" && c.OwnerID != userID && (!hasPart || p.Status == "left") {
+			continue
+		}
+		unread := c.LastSeq - p.LastReadSeq
+		if unread < 0 {
+			unread = 0
+		}
+		out.TotalUnread += unread
+		out.Conversations = append(out.Conversations, UnreadSummaryItem{
+			ConversationID: c.ID,
+			SpaceSlug:      c.SpaceSlug,
+			Title:          c.Title,
+			LastSeq:        c.LastSeq,
+			LastReadSeq:    p.LastReadSeq,
+			UnreadCount:    unread,
+		})
+	}
+	sort.Slice(out.Conversations, func(i, j int) bool {
+		return out.Conversations[i].UnreadCount > out.Conversations[j].UnreadCount
+	})
+	return out, nil
+}
+
 func (m *MemoryStore) UpsertAgentProfile(_ context.Context, prof AgentProfile) (*AgentProfile, error) {
 	prof.Slug = strings.TrimSpace(prof.Slug)
 	prof.Name = strings.TrimSpace(prof.Name)
@@ -539,35 +1290,66 @@ func (m *MemoryStore) UpsertAgentProfile(_ context.Context, prof AgentProfile) (
 	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if existing, ok := m.agents[prof.Slug]; ok {
-		prof.ID = existing.ID
-		prof.CreatedAt = existing.CreatedAt
-	} else {
-		prof.ID = suitekit.NewUUID()
+	var existingID string
+	for id, existing := range m.agents {
+		if existing.OrgID == prof.OrgID && existing.Slug == prof.Slug {
+			existingID = id
+			prof.ID = existing.ID
+			prof.CreatedAt = existing.CreatedAt
+			break
+		}
+	}
+	if existingID == "" {
+		if prof.ID == "" {
+			prof.ID = suitekit.NewUUID()
+		}
 		prof.CreatedAt = now
 	}
 	prof.UpdatedAt = now
-	m.agents[prof.Slug] = prof
+	m.agents[prof.ID] = prof
 	cp := prof
 	return &cp, nil
 }
 
-func (m *MemoryStore) GetAgentProfileBySlug(_ context.Context, slug string) (*AgentProfile, error) {
+func (m *MemoryStore) GetAgentProfileByID(_ context.Context, orgID, id string) (*AgentProfile, error) {
 	m.mu.RLock()
-	prof, ok := m.agents[slug]
-	m.mu.RUnlock()
+	defer m.mu.RUnlock()
+	prof, ok := m.agents[id]
 	if !ok {
+		return nil, ErrNotFound
+	}
+	if orgID != "" && prof.OrgID != "" && prof.OrgID != orgID {
 		return nil, ErrNotFound
 	}
 	cp := prof
 	return &cp, nil
 }
 
-func (m *MemoryStore) ListAgentProfiles(_ context.Context, spaceSlug string) ([]AgentProfile, error) {
+func (m *MemoryStore) GetAgentProfileBySlug(_ context.Context, orgID, slug string) (*AgentProfile, error) {
+	orgID = strings.TrimSpace(orgID)
+	slug = strings.TrimSpace(slug)
+	if orgID == "" || slug == "" {
+		return nil, ErrNotFound
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, prof := range m.agents {
+		if prof.OrgID == orgID && prof.Slug == slug {
+			cp := prof
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) ListAgentProfiles(_ context.Context, orgID, spaceSlug string) ([]AgentProfile, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]AgentProfile, 0, len(m.agents))
 	for _, a := range m.agents {
+		if orgID != "" && a.OrgID != "" && a.OrgID != orgID {
+			continue
+		}
 		if spaceSlug != "" && a.SpaceSlug != "" && a.SpaceSlug != spaceSlug {
 			continue
 		}
@@ -577,26 +1359,71 @@ func (m *MemoryStore) ListAgentProfiles(_ context.Context, spaceSlug string) ([]
 	return out, nil
 }
 
-func (m *MemoryStore) SearchConversations(_ context.Context, query string, spaceSlugs []string, limit int) ([]Conversation, error) {
+func (m *MemoryStore) DeleteAgentProfile(_ context.Context, orgID, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prof, ok := m.agents[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if orgID != "" && prof.OrgID != "" && prof.OrgID != orgID {
+		return ErrNotFound
+	}
+	delete(m.agents, id)
+	return nil
+}
+
+func (m *MemoryStore) SearchConversations(ctx context.Context, query string, spaceSlugs []string, limit int) ([]Conversation, error) {
+	return m.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
+		Query:      query,
+		SpaceSlugs: spaceSlugs,
+		IsOrgAdmin: true,
+		Limit:      limit,
+	})
+}
+
+func (m *MemoryStore) SearchConversationsAuthorized(_ context.Context, filter ConversationSearchFilter) ([]Conversation, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	q := strings.ToLower(strings.TrimSpace(query))
-	allowed := make(map[string]struct{}, len(spaceSlugs))
-	for _, s := range spaceSlugs {
-		if s = strings.TrimSpace(s); s != "" {
-			allowed[s] = struct{}{}
-		}
-	}
+	q := strings.ToLower(strings.TrimSpace(filter.Query))
+	requestedSpaces := toStringSet(filter.SpaceSlugs)
+	allowedKeys := toStringSet(filter.AllowedSpaceKeys)
 	out := make([]Conversation, 0)
 	for _, c := range m.conversations {
-		if len(allowed) > 0 {
-			if _, ok := allowed[c.SpaceSlug]; !ok {
+		if filter.OrgID != "" && c.OrgID != "" && c.OrgID != filter.OrgID {
+			continue
+		}
+		if len(requestedSpaces) > 0 {
+			if _, ok := requestedSpaces[c.SpaceSlug]; !ok {
 				continue
+			}
+		}
+		if filter.RestrictSpaces && !filter.IsOrgAdmin {
+			_, okSlug := allowedKeys[c.SpaceSlug]
+			_, okID := allowedKeys[c.SpaceID]
+			if !okSlug && !okID {
+				continue
+			}
+		}
+		// Visibility / participant authorization BEFORE limit
+		if c.Visibility != "space" {
+			if filter.UserID == "" {
+				if !filter.IsOrgAdmin {
+					continue
+				}
+			} else if c.OwnerID != filter.UserID {
+				p, has := m.participants[c.ID]["user:"+filter.UserID]
+				if !has || p.Status == "left" {
+					continue
+				}
 			}
 		}
 		matched := q == "" || strings.Contains(strings.ToLower(c.Title), q) || strings.Contains(strings.ToLower(c.Topic), q)
 		if !matched {
 			for _, msg := range m.messages[c.ID] {
+				if msg.DeletedAt != nil || msg.Status == "redacted" {
+					continue
+				}
 				if strings.Contains(strings.ToLower(msg.ContentMD), q) {
 					matched = true
 					break
@@ -604,14 +1431,80 @@ func (m *MemoryStore) SearchConversations(_ context.Context, query string, space
 			}
 		}
 		if matched {
-			out = append(out, c)
+			out = append(out, cloneConversation(c))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
-	if limit > 0 && len(out) > limit {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func (m *MemoryStore) ExportUserDSAR(_ context.Context, orgID, userID string) (*DSARExportData, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	res := &DSARExportData{
+		OrgID:         orgID,
+		UserID:        userID,
+		ExportedAt:    time.Now().UTC(),
+		Conversations: make([]Conversation, 0),
+		Messages:      make([]Message, 0),
+	}
+	for _, c := range m.conversations {
+		if orgID != "" && c.OrgID != "" && c.OrgID != orgID {
+			continue
+		}
+		_, isPart := m.participants[c.ID]["user:"+userID]
+		if c.OwnerID == userID || isPart {
+			res.Conversations = append(res.Conversations, cloneConversation(c))
+		}
+		for _, msg := range m.messages[c.ID] {
+			if msg.SenderType == "user" && msg.SenderID == userID {
+				res.Messages = append(res.Messages, cloneMessage(msg))
+			}
+		}
+	}
+	return res, nil
+}
+
+func (m *MemoryStore) EraseUserDSAR(_ context.Context, orgID, userID string) (*DSAREraseResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	res := &DSAREraseResult{
+		OrgID:    orgID,
+		UserID:   userID,
+		ErasedAt: now,
+	}
+	for cid, c := range m.conversations {
+		if orgID != "" && c.OrgID != "" && c.OrgID != orgID {
+			continue
+		}
+		msgs := m.messages[cid]
+		for i := range msgs {
+			if msgs[i].SenderType == "user" && msgs[i].SenderID == userID && msgs[i].Status != "redacted" {
+				msgs[i].ContentMD = DSARRedactedMessageText
+				msgs[i].Status = "redacted"
+				msgs[i].RedactedAt = &now
+				res.MessagesRedacted++
+			}
+		}
+		m.messages[cid] = msgs
+		if pmap := m.participants[cid]; pmap != nil {
+			if p, ok := pmap["user:"+userID]; ok {
+				p.DisplayName = "Deleted User"
+				p.Status = "left"
+				pmap["user:"+userID] = p
+				res.ParticipantsAnonymized++
+			}
+		}
+	}
+	return res, nil
 }
 
 func (m *MemoryStore) DeleteBySpace(_ context.Context, spaceID, spaceSlug string) (int, error) {
@@ -632,9 +1525,9 @@ func (m *MemoryStore) DeleteBySpace(_ context.Context, spaceID, spaceSlug string
 			removed++
 		}
 	}
-	for slug, a := range m.agents {
+	for id, a := range m.agents {
 		if (spaceID != "" && a.SpaceID == spaceID) || (spaceSlug != "" && a.SpaceSlug == spaceSlug) {
-			delete(m.agents, slug)
+			delete(m.agents, id)
 			removed++
 		}
 	}
@@ -643,6 +1536,27 @@ func (m *MemoryStore) DeleteBySpace(_ context.Context, spaceID, spaceSlug string
 
 func (m *MemoryStore) Ping(_ context.Context) error { return nil }
 func (m *MemoryStore) Close()                       {}
+
+// Shared helpers
+
+func normalizeMessageLimit(limit int) int {
+	if limit <= 0 {
+		return 100
+	}
+	if limit > 200 {
+		return 200
+	}
+	return limit
+}
+
+func isValidConversationMode(mode string) bool {
+	switch mode {
+	case "direct", "mention", "round_robin", "moderator", "parallel_synthesis", "debate", "relay":
+		return true
+	default:
+		return false
+	}
+}
 
 func slugify(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
@@ -663,759 +1577,105 @@ func slugify(s string) string {
 	return out
 }
 
-// PGStore persists workspace-hub-chat strictly inside app_workspace_hub_chat.*.
-type PGStore struct {
-	pool                        *pgxpool.Pool
-	groupsHasSpaceSlug          bool
-	conversationsHasSpaceSlug   bool
-	agentProfilesHasSpaceSlug   bool
-	agentProfilesHasBillingMode bool
-}
-
-// NewPGStore connects to PostgreSQL, applies the isolated app_workspace_hub_chat migration
-// (safely tolerating non-owner DDL on tables adopted via migrate-adopt-external), and inspects
-// actual column metadata to support both fresh and legacy adopted schemas.
-func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
-	pool, err := suitekit.OpenPGPool(ctx, dsn, SchemaName, embeddedMigrationSQL)
-	if err != nil {
-		return nil, err
+func toStringSet(items []string) map[string]struct{} {
+	if len(items) == 0 {
+		return nil
 	}
-	cols, err := suitekit.InspectSchemaColumns(ctx, pool, SchemaName)
-	if err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return newPGStoreWithColumns(pool, cols), nil
-}
-
-func newPGStoreWithColumns(pool *pgxpool.Pool, cols suitekit.SchemaColumns) *PGStore {
-	return &PGStore{
-		pool:                        pool,
-		groupsHasSpaceSlug:          cols.Has("conversation_groups", "space_slug"),
-		conversationsHasSpaceSlug:   cols.Has("conversations", "space_slug"),
-		agentProfilesHasSpaceSlug:   cols.Has("agent_profiles", "space_slug"),
-		agentProfilesHasBillingMode: cols.Has("agent_profiles", "billing_mode"),
-	}
-}
-
-func (s *PGStore) conversationSpaceSlugExpr() string {
-	if s.conversationsHasSpaceSlug {
-		return "space_slug"
-	}
-	return "''::text"
-}
-
-func (s *PGStore) agentProfileSpaceSlugExpr() string {
-	if s.agentProfilesHasSpaceSlug {
-		return "space_slug"
-	}
-	return "''::text"
-}
-
-func (s *PGStore) agentProfileBillingModeExpr() string {
-	if s.agentProfilesHasBillingMode {
-		return "billing_mode"
-	}
-	return "'byok_api'::text"
-}
-
-func (s *PGStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
-func (s *PGStore) Close()                         { s.pool.Close() }
-
-func (s *PGStore) CreateGroup(ctx context.Context, g ConversationGroup) (*ConversationGroup, error) {
-	g.Name = strings.TrimSpace(g.Name)
-	if g.Name == "" {
-		return nil, fmt.Errorf("%w: group name is required", ErrInvalidInput)
-	}
-	if g.ID == "" {
-		g.ID = suitekit.NewUUID()
-	}
-	if g.OrgID == "" {
-		g.OrgID = suitekit.NewUUID()
-	}
-	if g.SpaceID == "" {
-		g.SpaceID = suitekit.NewUUID()
-	}
-	if g.Slug == "" {
-		g.Slug = slugify(g.Name) + "-" + g.ID[:6]
-	}
-	var err error
-	if s.groupsHasSpaceSlug {
-		const q = `
-INSERT INTO app_workspace_hub_chat.conversation_groups
-  (id, org_id, space_id, space_slug, slug, name, sort_order, collapsed_default)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-RETURNING created_at`
-		err = s.pool.QueryRow(ctx, q, g.ID, g.OrgID, g.SpaceID, g.SpaceSlug, g.Slug, g.Name, g.SortOrder, g.CollapsedDefault).Scan(&g.CreatedAt)
-	} else {
-		const q = `
-INSERT INTO app_workspace_hub_chat.conversation_groups
-  (id, org_id, space_id, slug, name, sort_order, collapsed_default)
-VALUES ($1,$2,$3,$4,$5,$6,$7)
-RETURNING created_at`
-		err = s.pool.QueryRow(ctx, q, g.ID, g.OrgID, g.SpaceID, g.Slug, g.Name, g.SortOrder, g.CollapsedDefault).Scan(&g.CreatedAt)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &g, nil
-}
-
-func (s *PGStore) ListGroups(ctx context.Context, spaceSlug string) ([]ConversationGroup, error) {
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if s.groupsHasSpaceSlug {
-		const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, slug, name, sort_order, collapsed_default, created_at
-FROM app_workspace_hub_chat.conversation_groups
-WHERE ($1 = '' OR space_slug = $1)
-ORDER BY sort_order ASC, created_at ASC`
-		rows, err = s.pool.Query(ctx, q, spaceSlug)
-	} else {
-		const q = `
-SELECT id::text, org_id::text, space_id::text, ''::text, slug, name, sort_order, collapsed_default, created_at
-FROM app_workspace_hub_chat.conversation_groups
-ORDER BY sort_order ASC, created_at ASC`
-		rows, err = s.pool.Query(ctx, q)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ConversationGroup
-	for rows.Next() {
-		var g ConversationGroup
-		if err := rows.Scan(&g.ID, &g.OrgID, &g.SpaceID, &g.SpaceSlug, &g.Slug, &g.Name, &g.SortOrder, &g.CollapsedDefault, &g.CreatedAt); err != nil {
-			return nil, err
+	set := make(map[string]struct{}, len(items))
+	for _, s := range items {
+		if s = strings.TrimSpace(s); s != "" {
+			set[s] = struct{}{}
 		}
-		out = append(out, g)
 	}
-	return out, rows.Err()
+	return set
 }
 
-func (s *PGStore) CreateConversation(ctx context.Context, c Conversation, initialParticipants []Participant) (*Conversation, error) {
-	if strings.TrimSpace(c.Title) == "" {
-		c.Title = "New Conversation"
+func addUniqueInt64(list []int64, val int64) []int64 {
+	for _, existing := range list {
+		if existing == val {
+			return list
+		}
 	}
-	if c.ID == "" {
-		c.ID = suitekit.NewUUID()
+	return append(list, val)
+}
+
+func removeInt64(list []int64, val int64) []int64 {
+	out := list[:0]
+	for _, existing := range list {
+		if existing != val {
+			out = append(out, existing)
+		}
 	}
-	if c.OrgID == "" {
-		c.OrgID = suitekit.NewUUID()
+	return out
+}
+
+func toggleReactionMap(existing map[string][]string, emoji, userID string) map[string][]string {
+	out := make(map[string][]string, len(existing)+1)
+	for k, v := range existing {
+		out[k] = append([]string(nil), v...)
 	}
-	if c.SpaceID == "" {
-		c.SpaceID = suitekit.NewUUID()
+	users := out[emoji]
+	idx := -1
+	for i, u := range users {
+		if u == userID {
+			idx = i
+			break
+		}
 	}
-	if c.Slug == "" {
-		c.Slug = slugify(c.Title) + "-" + c.ID[:6]
-	}
-	if c.Kind == "" {
-		c.Kind = "dm"
-	}
-	if c.Mode == "" {
-		c.Mode = "direct"
-	}
-	if c.Visibility == "" {
-		if c.Kind == "channel" {
-			c.Visibility = "space"
+	if idx >= 0 {
+		users = append(users[:idx], users[idx+1:]...)
+		if len(users) == 0 {
+			delete(out, emoji)
 		} else {
-			c.Visibility = "private"
+			out[emoji] = users
 		}
-	}
-	if c.PostingPolicy == "" {
-		c.PostingPolicy = "everyone"
-	}
-	if c.Status == "" {
-		c.Status = "active"
-	}
-
-	var err error
-	if s.conversationsHasSpaceSlug {
-		const q = `
-INSERT INTO app_workspace_hub_chat.conversations
-  (id, org_id, space_id, space_slug, group_id, slug, title, topic, kind, mode, visibility, posting_policy, status, owner_id, pinned)
-VALUES ($1,$2,$3,$4,NULLIF($5,'')::uuid,$6,$7,$8,$9,$10,$11,$12,$13,NULLIF($14,'')::uuid,$15)
-RETURNING created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			c.ID, c.OrgID, c.SpaceID, c.SpaceSlug, c.GroupID, c.Slug, c.Title, c.Topic,
-			c.Kind, c.Mode, c.Visibility, c.PostingPolicy, c.Status, c.OwnerID, c.Pinned,
-		).Scan(&c.CreatedAt, &c.UpdatedAt)
 	} else {
-		const q = `
-INSERT INTO app_workspace_hub_chat.conversations
-  (id, org_id, space_id, group_id, slug, title, topic, kind, mode, visibility, posting_policy, status, owner_id, pinned)
-VALUES ($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,'')::uuid,$14)
-RETURNING created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			c.ID, c.OrgID, c.SpaceID, c.GroupID, c.Slug, c.Title, c.Topic,
-			c.Kind, c.Mode, c.Visibility, c.PostingPolicy, c.Status, c.OwnerID, c.Pinned,
-		).Scan(&c.CreatedAt, &c.UpdatedAt)
+		out[emoji] = append(users, userID)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if c.OwnerID != "" {
-		_, _ = s.UpsertParticipant(ctx, Participant{ConversationID: c.ID, SubjectType: "user", SubjectID: c.OwnerID, Role: "owner"})
-	}
-	for _, p := range initialParticipants {
-		p.ConversationID = c.ID
-		_, _ = s.UpsertParticipant(ctx, p)
-	}
-	return &c, nil
+	return out
 }
 
-func (s *PGStore) GetConversation(ctx context.Context, id string) (*Conversation, error) {
-	if !suitekit.IsUUID(id) {
-		return nil, ErrNotFound
+func cloneConversation(c Conversation) Conversation {
+	cp := c
+	if len(c.PinnedMessageIDs) > 0 {
+		cp.PinnedMessageIDs = append([]int64(nil), c.PinnedMessageIDs...)
 	}
-	q := fmt.Sprintf(`
-SELECT id::text, org_id::text, space_id::text, %s, COALESCE(group_id::text, ''), slug, title, topic,
-       kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
-FROM app_workspace_hub_chat.conversations
-WHERE id = $1::uuid`, s.conversationSpaceSlugExpr())
-	var c Conversation
-	err := s.pool.QueryRow(ctx, q, id).Scan(
-		&c.ID, &c.OrgID, &c.SpaceID, &c.SpaceSlug, &c.GroupID, &c.Slug, &c.Title, &c.Topic,
-		&c.Kind, &c.Mode, &c.Visibility, &c.PostingPolicy, &c.Status, &c.OwnerID, &c.Pinned,
-		&c.LastSeq, &c.LastMessageAt, &c.CreatedAt, &c.UpdatedAt,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &c, nil
+	return cp
 }
 
-func (s *PGStore) ListConversations(ctx context.Context, spaceSlug string) ([]Conversation, error) {
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if s.conversationsHasSpaceSlug {
-		const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, COALESCE(group_id::text, ''), slug, title, topic,
-       kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
-FROM app_workspace_hub_chat.conversations
-WHERE ($1 = '' OR space_slug = $1)
-ORDER BY pinned DESC, updated_at DESC`
-		rows, err = s.pool.Query(ctx, q, spaceSlug)
-	} else {
-		const q = `
-SELECT id::text, org_id::text, space_id::text, ''::text, COALESCE(group_id::text, ''), slug, title, topic,
-       kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
-FROM app_workspace_hub_chat.conversations
-ORDER BY pinned DESC, updated_at DESC`
-		rows, err = s.pool.Query(ctx, q)
+func cloneMessage(m Message) Message {
+	cp := m
+	if len(m.Mentions) > 0 {
+		cp.Mentions = append([]string(nil), m.Mentions...)
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanConversations(rows)
-}
-
-func (s *PGStore) UpsertParticipant(ctx context.Context, p Participant) (*Participant, error) {
-	if p.ConversationID == "" || p.SubjectID == "" {
-		return nil, fmt.Errorf("%w: conversation_id and subject_id are required", ErrInvalidInput)
-	}
-	if p.SubjectType == "" {
-		p.SubjectType = "user"
-	}
-	if p.Role == "" {
-		p.Role = "member"
-	}
-	if p.Status == "" {
-		p.Status = "active"
-	}
-	if p.NotificationLevel == "" {
-		p.NotificationLevel = "all"
-	}
-	const q = `
-INSERT INTO app_workspace_hub_chat.conversation_participants
-  (conversation_id, subject_type, subject_id, role, status, notification_level, display_name)
-VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7)
-ON CONFLICT (conversation_id, subject_type, subject_id) DO UPDATE
-SET role = EXCLUDED.role,
-    status = EXCLUDED.status,
-    notification_level = EXCLUDED.notification_level,
-    display_name = CASE WHEN COALESCE(EXCLUDED.display_name, '') <> '' THEN EXCLUDED.display_name ELSE app_workspace_hub_chat.conversation_participants.display_name END
-RETURNING id::text, last_read_seq, joined_at`
-	if err := s.pool.QueryRow(ctx, q, p.ConversationID, p.SubjectType, p.SubjectID, p.Role, p.Status, p.NotificationLevel, p.DisplayName).Scan(&p.ID, &p.LastReadSeq, &p.JoinedAt); err != nil {
-		return nil, err
-	}
-	return &p, nil
-}
-
-func (s *PGStore) IsParticipant(ctx context.Context, conversationID, userID string) (bool, error) {
-	if !suitekit.IsUUID(conversationID) {
-		return false, ErrNotFound
-	}
-	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
-		return false, nil
-	}
-	const q = `
-SELECT EXISTS (
-  SELECT 1 FROM app_workspace_hub_chat.conversations WHERE id = $1::uuid AND owner_id = NULLIF($2, '')::uuid
-  UNION ALL
-  SELECT 1 FROM app_workspace_hub_chat.conversation_participants WHERE conversation_id = $1::uuid AND subject_type = 'user' AND subject_id = NULLIF($2, '')::uuid AND status <> 'left'
-)`
-	var ok bool
-	if err := s.pool.QueryRow(ctx, q, conversationID, userID).Scan(&ok); err != nil {
-		return false, err
-	}
-	return ok, nil
-}
-
-func (s *PGStore) AppendMessage(ctx context.Context, msg Message) (*Message, error) {
-	if msg.ConversationID == "" {
-		return nil, fmt.Errorf("%w: conversation_id is required", ErrInvalidInput)
-	}
-	if msg.SenderType == "" {
-		msg.SenderType = "user"
-	}
-	if msg.MessageKind == "" {
-		msg.MessageKind = "text"
-	}
-	if msg.Status == "" {
-		msg.Status = "complete"
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var nextSeq int64
-	if err := tx.QueryRow(ctx, `
-UPDATE app_workspace_hub_chat.conversations
-SET last_seq = last_seq + 1, last_message_at = now(), updated_at = now()
-WHERE id = $1::uuid
-RETURNING last_seq`, msg.ConversationID).Scan(&nextSeq); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	msg.Seq = nextSeq
-
-	const ins = `
-INSERT INTO app_workspace_hub_chat.conversation_messages
-  (conversation_id, seq, sender_type, message_kind, content_md, run_id, status, parent_message_id, search_tokens, completed_at)
-VALUES ($1::uuid, $2, $3, $4, $5, NULLIF($6,'')::uuid, $7, NULLIF($8, 0), to_tsvector('simple', $5), CASE WHEN $7 = 'complete' THEN now() ELSE NULL END)
-RETURNING id, sent_at, completed_at`
-	if err := tx.QueryRow(ctx, ins, msg.ConversationID, msg.Seq, msg.SenderType, msg.MessageKind, msg.ContentMD, msg.RunID, msg.Status, msg.ParentMessageID).Scan(&msg.ID, &msg.SentAt, &msg.CompletedAt); err != nil {
-		return nil, err
-	}
-	if msg.ParentMessageID > 0 {
-		_, _ = tx.Exec(ctx, `UPDATE app_workspace_hub_chat.conversation_messages SET reply_count = reply_count + 1, last_reply_at = now(), last_reply_seq = $2 WHERE id = $1`, msg.ParentMessageID, msg.Seq)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return &msg, nil
-}
-
-func (s *PGStore) ListMessages(ctx context.Context, conversationID string, limit int) ([]Message, error) {
-	if _, err := s.GetConversation(ctx, conversationID); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 100
-	}
-	const q = `
-SELECT id, conversation_id, seq, sender_type, message_kind, content_md,
-       run_id, status, error, parent_message_id, reply_count, sent_at, completed_at
-FROM (
-  SELECT id, conversation_id::text AS conversation_id, seq, sender_type, message_kind, content_md,
-         COALESCE(run_id::text, '') AS run_id, status, COALESCE(error, '') AS error,
-         COALESCE(parent_message_id, 0) AS parent_message_id, reply_count, sent_at, completed_at
-  FROM app_workspace_hub_chat.conversation_messages
-  WHERE conversation_id = $1::uuid AND deleted_at IS NULL
-  ORDER BY seq DESC
-  LIMIT $2
-) sub
-ORDER BY seq ASC`
-	rows, err := s.pool.Query(ctx, q, conversationID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Message
-	for rows.Next() {
-		var m Message
-		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Seq, &m.SenderType, &m.MessageKind, &m.ContentMD, &m.RunID, &m.Status, &m.Error, &m.ParentMessageID, &m.ReplyCount, &m.SentAt, &m.CompletedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-func (s *PGStore) CompleteRunMessage(ctx context.Context, runID, contentMD, status, errMsg string) (*Message, error) {
-	if !suitekit.IsUUID(strings.TrimSpace(runID)) {
-		return nil, ErrNotFound
-	}
-	if status == "" {
-		status = "complete"
-	}
-	const q = `
-UPDATE app_workspace_hub_chat.conversation_messages
-SET content_md = CASE WHEN $2 <> '' THEN $2 ELSE content_md END,
-    status = $3,
-    error = NULLIF($4, ''),
-    completed_at = now()
-WHERE run_id = $1::uuid
-RETURNING id, conversation_id::text, seq, sender_type, message_kind, content_md, COALESCE(run_id::text, ''), status, COALESCE(error, ''), sent_at, completed_at`
-	var m Message
-	err := s.pool.QueryRow(ctx, q, runID, contentMD, status, errMsg).Scan(
-		&m.ID, &m.ConversationID, &m.Seq, &m.SenderType, &m.MessageKind, &m.ContentMD, &m.RunID, &m.Status, &m.Error, &m.SentAt, &m.CompletedAt,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &m, nil
-}
-
-func (s *PGStore) MarkRead(ctx context.Context, conversationID, userID string, lastReadSeq int64, rootMessageID int64) (int64, error) {
-	if strings.TrimSpace(userID) == "" {
-		return 0, fmt.Errorf("%w: user_id is required", ErrInvalidInput)
-	}
-	c, err := s.GetConversation(ctx, conversationID)
-	if err != nil {
-		return 0, err
-	}
-	if lastReadSeq <= 0 || lastReadSeq > c.LastSeq {
-		lastReadSeq = c.LastSeq
-	}
-	if rootMessageID > 0 {
-		_, err = s.pool.Exec(ctx, `
-INSERT INTO app_workspace_hub_chat.conversation_thread_reads (conversation_id, root_message_id, user_id, last_read_seq, updated_at)
-VALUES ($1::uuid, $2, $3::uuid, $4, now())
-ON CONFLICT (conversation_id, root_message_id, user_id) DO UPDATE
-SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_thread_reads.last_read_seq, EXCLUDED.last_read_seq), updated_at = now()`,
-			conversationID, rootMessageID, userID, lastReadSeq)
-		if err != nil {
-			return 0, err
+	if len(m.Reactions) > 0 {
+		cp.Reactions = make(map[string][]string, len(m.Reactions))
+		for k, v := range m.Reactions {
+			cp.Reactions[k] = append([]string(nil), v...)
 		}
 	}
-	var effectiveReadSeq int64
-	err = s.pool.QueryRow(ctx, `
-INSERT INTO app_workspace_hub_chat.conversation_participants (conversation_id, subject_type, subject_id, last_read_seq, last_read_at)
-VALUES ($1::uuid, 'user', $2::uuid, $3, now())
-ON CONFLICT (conversation_id, subject_type, subject_id) DO UPDATE
-SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_participants.last_read_seq, EXCLUDED.last_read_seq), last_read_at = now()
-RETURNING last_read_seq`,
-		conversationID, userID, lastReadSeq).Scan(&effectiveReadSeq)
-	if err != nil {
-		return 0, err
+	if len(m.ToolMeta) > 0 {
+		cp.ToolMeta = make(map[string]any, len(m.ToolMeta))
+		for k, v := range m.ToolMeta {
+			cp.ToolMeta[k] = v
+		}
 	}
-	unread := c.LastSeq - effectiveReadSeq
-	if unread < 0 {
-		unread = 0
+	if len(m.TokenUsage) > 0 {
+		cp.TokenUsage = make(map[string]any, len(m.TokenUsage))
+		for k, v := range m.TokenUsage {
+			cp.TokenUsage[k] = v
+		}
 	}
-	return unread, nil
+	return cp
 }
 
-func (s *PGStore) GetUnreadCount(ctx context.Context, conversationID, userID string) (int64, error) {
-	if !suitekit.IsUUID(conversationID) {
-		return 0, ErrNotFound
+func marshalJSONDefault(v any, fallback string) []byte {
+	if v == nil {
+		return []byte(fallback)
 	}
-	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
-		userID = ""
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return []byte(fallback)
 	}
-	const q = `
-SELECT GREATEST(c.last_seq - COALESCE(p.last_read_seq, 0), 0)
-FROM app_workspace_hub_chat.conversations c
-LEFT JOIN app_workspace_hub_chat.conversation_participants p
-  ON p.conversation_id = c.id AND p.subject_type = 'user' AND p.subject_id = NULLIF($2, '')::uuid
-WHERE c.id = $1::uuid`
-	var unread int64
-	err := s.pool.QueryRow(ctx, q, conversationID, userID).Scan(&unread)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrNotFound
-	}
-	return unread, err
-}
-
-func (s *PGStore) UpsertAgentProfile(ctx context.Context, prof AgentProfile) (*AgentProfile, error) {
-	prof.Slug = strings.TrimSpace(prof.Slug)
-	prof.Name = strings.TrimSpace(prof.Name)
-	if prof.Slug == "" || prof.Name == "" {
-		return nil, fmt.Errorf("%w: agent slug and name are required", ErrInvalidInput)
-	}
-	if prof.OrgID == "" {
-		prof.OrgID = suitekit.NewUUID()
-	}
-	if prof.Kind == "" {
-		prof.Kind = "internal"
-	}
-	if prof.Engine == "" {
-		prof.Engine = "pi"
-	}
-	if prof.BillingMode == "" {
-		prof.BillingMode = "byok_api"
-	}
-	if prof.Status == "" {
-		prof.Status = "active"
-	}
-	if prof.ToolScope == nil {
-		prof.ToolScope = map[string]any{}
-	}
-	toolScopeRaw, _ := json.Marshal(prof.ToolScope)
-	var err error
-	switch {
-	case s.agentProfilesHasSpaceSlug && s.agentProfilesHasBillingMode:
-		const q = `
-INSERT INTO app_workspace_hub_chat.agent_profiles
-  (org_id, space_id, space_slug, slug, name, kind, engine, model_alias, billing_mode, persona_md, tool_scope, status, created_by)
-VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, $7, NULLIF($8,''), $9, $10, $11, $12, NULLIF($13,'')::uuid)
-ON CONFLICT (org_id, slug) DO UPDATE
-SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
-RETURNING id::text, created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			prof.OrgID, prof.SpaceID, prof.SpaceSlug, prof.Slug, prof.Name, prof.Kind, prof.Engine,
-			prof.ModelAlias, prof.BillingMode, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
-		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
-	case !s.agentProfilesHasSpaceSlug && s.agentProfilesHasBillingMode:
-		const q = `
-INSERT INTO app_workspace_hub_chat.agent_profiles
-  (org_id, space_id, slug, name, kind, engine, model_alias, billing_mode, persona_md, tool_scope, status, created_by)
-VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, NULLIF($7,''), $8, $9, $10, $11, NULLIF($12,'')::uuid)
-ON CONFLICT (org_id, slug) DO UPDATE
-SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
-RETURNING id::text, created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			prof.OrgID, prof.SpaceID, prof.Slug, prof.Name, prof.Kind, prof.Engine,
-			prof.ModelAlias, prof.BillingMode, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
-		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
-	case s.agentProfilesHasSpaceSlug && !s.agentProfilesHasBillingMode:
-		const q = `
-INSERT INTO app_workspace_hub_chat.agent_profiles
-  (org_id, space_id, space_slug, slug, name, kind, engine, model_alias, persona_md, tool_scope, status, created_by)
-VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, $7, NULLIF($8,''), $9, $10, $11, NULLIF($12,'')::uuid)
-ON CONFLICT (org_id, slug) DO UPDATE
-SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
-RETURNING id::text, created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			prof.OrgID, prof.SpaceID, prof.SpaceSlug, prof.Slug, prof.Name, prof.Kind, prof.Engine,
-			prof.ModelAlias, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
-		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
-	default:
-		const q = `
-INSERT INTO app_workspace_hub_chat.agent_profiles
-  (org_id, space_id, slug, name, kind, engine, model_alias, persona_md, tool_scope, status, created_by)
-VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, NULLIF($7,''), $8, $9, $10, NULLIF($11,'')::uuid)
-ON CONFLICT (org_id, slug) DO UPDATE
-SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
-RETURNING id::text, created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			prof.OrgID, prof.SpaceID, prof.Slug, prof.Name, prof.Kind, prof.Engine,
-			prof.ModelAlias, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
-		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &prof, nil
-}
-
-func (s *PGStore) GetAgentProfileBySlug(ctx context.Context, slug string) (*AgentProfile, error) {
-	q := fmt.Sprintf(`
-SELECT id::text, org_id::text, COALESCE(space_id::text, ''), %s, slug, name, kind, engine,
-       COALESCE(model_alias, ''), %s, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
-FROM app_workspace_hub_chat.agent_profiles
-WHERE slug = $1
-LIMIT 1`, s.agentProfileSpaceSlugExpr(), s.agentProfileBillingModeExpr())
-	var a AgentProfile
-	var toolScopeRaw []byte
-	err := s.pool.QueryRow(ctx, q, slug).Scan(
-		&a.ID, &a.OrgID, &a.SpaceID, &a.SpaceSlug, &a.Slug, &a.Name, &a.Kind, &a.Engine,
-		&a.ModelAlias, &a.BillingMode, &a.PersonaMD, &toolScopeRaw, &a.Status, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	_ = json.Unmarshal(toolScopeRaw, &a.ToolScope)
-	return &a, nil
-}
-
-func (s *PGStore) ListAgentProfiles(ctx context.Context, spaceSlug string) ([]AgentProfile, error) {
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if s.agentProfilesHasSpaceSlug {
-		q := fmt.Sprintf(`
-SELECT id::text, org_id::text, COALESCE(space_id::text, ''), space_slug, slug, name, kind, engine,
-       COALESCE(model_alias, ''), %s, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
-FROM app_workspace_hub_chat.agent_profiles
-WHERE ($1 = '' OR space_slug = '' OR space_slug = $1)
-ORDER BY slug ASC`, s.agentProfileBillingModeExpr())
-		rows, err = s.pool.Query(ctx, q, spaceSlug)
-	} else {
-		q := fmt.Sprintf(`
-SELECT id::text, org_id::text, COALESCE(space_id::text, ''), ''::text, slug, name, kind, engine,
-       COALESCE(model_alias, ''), %s, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
-FROM app_workspace_hub_chat.agent_profiles
-ORDER BY slug ASC`, s.agentProfileBillingModeExpr())
-		rows, err = s.pool.Query(ctx, q)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []AgentProfile
-	for rows.Next() {
-		var a AgentProfile
-		var toolScopeRaw []byte
-		if err := rows.Scan(
-			&a.ID, &a.OrgID, &a.SpaceID, &a.SpaceSlug, &a.Slug, &a.Name, &a.Kind, &a.Engine,
-			&a.ModelAlias, &a.BillingMode, &a.PersonaMD, &toolScopeRaw, &a.Status, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal(toolScopeRaw, &a.ToolScope)
-		out = append(out, a)
-	}
-	return out, rows.Err()
-}
-
-func (s *PGStore) SearchConversations(ctx context.Context, query string, spaceSlugs []string, limit int) ([]Conversation, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	if spaceSlugs == nil {
-		spaceSlugs = []string{}
-	}
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if s.conversationsHasSpaceSlug {
-		const q = `
-SELECT c.id::text, c.org_id::text, c.space_id::text, c.space_slug, COALESCE(c.group_id::text, ''), c.slug, c.title, c.topic,
-       c.kind, c.mode, c.visibility, c.posting_policy, c.status, COALESCE(c.owner_id::text, ''), c.pinned, c.last_seq, c.last_message_at, c.created_at, c.updated_at
-FROM app_workspace_hub_chat.conversations c
-WHERE (COALESCE(cardinality($1::text[]), 0) = 0 OR c.space_slug = ANY($1::text[]))
-  AND (
-    $2 = ''
-    OR c.title ILIKE '%' || $2 || '%'
-    OR c.topic ILIKE '%' || $2 || '%'
-    OR EXISTS (
-      SELECT 1
-      FROM app_workspace_hub_chat.conversation_messages m
-      WHERE m.conversation_id = c.id
-        AND m.deleted_at IS NULL
-        AND m.content_md ILIKE '%' || $2 || '%'
-    )
-  )
-ORDER BY c.updated_at DESC
-LIMIT $3`
-		rows, err = s.pool.Query(ctx, q, spaceSlugs, query, limit)
-	} else {
-		const q = `
-SELECT c.id::text, c.org_id::text, c.space_id::text, ''::text, COALESCE(c.group_id::text, ''), c.slug, c.title, c.topic,
-       c.kind, c.mode, c.visibility, c.posting_policy, c.status, COALESCE(c.owner_id::text, ''), c.pinned, c.last_seq, c.last_message_at, c.created_at, c.updated_at
-FROM app_workspace_hub_chat.conversations c
-WHERE (
-    $1 = ''
-    OR c.title ILIKE '%' || $1 || '%'
-    OR c.topic ILIKE '%' || $1 || '%'
-    OR EXISTS (
-      SELECT 1
-      FROM app_workspace_hub_chat.conversation_messages m
-      WHERE m.conversation_id = c.id
-        AND m.deleted_at IS NULL
-        AND m.content_md ILIKE '%' || $1 || '%'
-    )
-  )
-ORDER BY c.updated_at DESC
-LIMIT $2`
-		rows, err = s.pool.Query(ctx, q, query, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanConversations(rows)
-}
-
-func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
-	if !suitekit.IsUUID(spaceID) {
-		spaceID = ""
-	}
-	spaceSlug = strings.TrimSpace(spaceSlug)
-	if spaceID == "" && spaceSlug == "" {
-		return 0, nil
-	}
-	var total int64
-	if s.conversationsHasSpaceSlug {
-		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-		if err != nil {
-			return 0, err
-		}
-		total += ct1.RowsAffected()
-	} else if spaceID != "" {
-		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE space_id = $1::uuid`, spaceID)
-		if err != nil {
-			return 0, err
-		}
-		total += ct1.RowsAffected()
-	}
-
-	if s.groupsHasSpaceSlug {
-		ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-		if err != nil {
-			return 0, err
-		}
-		total += ct2.RowsAffected()
-	} else if spaceID != "" {
-		ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE space_id = $1::uuid`, spaceID)
-		if err != nil {
-			return 0, err
-		}
-		total += ct2.RowsAffected()
-	}
-
-	if s.agentProfilesHasSpaceSlug {
-		ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-		if err != nil {
-			return 0, err
-		}
-		total += ct3.RowsAffected()
-	} else if spaceID != "" {
-		ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE space_id = $1::uuid`, spaceID)
-		if err != nil {
-			return 0, err
-		}
-		total += ct3.RowsAffected()
-	}
-	return int(total), nil
-}
-
-func scanConversations(rows pgx.Rows) ([]Conversation, error) {
-	var out []Conversation
-	for rows.Next() {
-		var c Conversation
-		if err := rows.Scan(
-			&c.ID, &c.OrgID, &c.SpaceID, &c.SpaceSlug, &c.GroupID, &c.Slug, &c.Title, &c.Topic,
-			&c.Kind, &c.Mode, &c.Visibility, &c.PostingPolicy, &c.Status, &c.OwnerID, &c.Pinned,
-			&c.LastSeq, &c.LastMessageAt, &c.CreatedAt, &c.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return b
 }
