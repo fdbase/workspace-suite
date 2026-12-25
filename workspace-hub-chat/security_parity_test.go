@@ -300,7 +300,7 @@ func TestHubChatHostAgentRunsContractAndSSEStreaming(t *testing.T) {
 
 	var (
 		mu             sync.Mutex
-		capturedStarts []HeadlessRunRequest
+		capturedStarts []createAgentRunWireBody
 		canceledRunIDs []string
 	)
 	runSeq := atomic.Int64{}
@@ -308,8 +308,14 @@ func TestHubChatHostAgentRunsContractAndSSEStreaming(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agent/runs":
-			var req HeadlessRunRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			var req createAgentRunWireBody
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				http.Error(w, "strict openapi violation: "+err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+			agentSlug := r.Header.Get(HeaderAgentSlug)
 			mu.Lock()
 			capturedStarts = append(capturedStarts, req)
 			mu.Unlock()
@@ -320,12 +326,12 @@ func TestHubChatHostAgentRunsContractAndSSEStreaming(t *testing.T) {
 					"id":     id,
 					"status": "completed",
 				},
-				"output": fmt.Sprintf("Reply from %s: %s", req.AgentSlug, req.Prompt[:minInt(len(req.Prompt), 40)]),
+				"output": fmt.Sprintf("Reply from %s: %s", agentSlug, req.Prompt[:minInt(len(req.Prompt), 40)]),
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/agent/runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []map[string]any{
-					{"id": "11111111-1111-4111-8111-000000000001", "status": "completed", "engine": "pi"},
+					{"id": "11111111-1111-4111-8111-000000000001", "status": "completed", "engine": "pi", "started_at": "2026-12-25T10:00:00Z"},
 				},
 			})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cancel"):
@@ -443,23 +449,31 @@ func TestHubChatAllSixAgentRoomsModesAndKillSwitch(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		mu       sync.Mutex
-		runCalls []HeadlessRunRequest
-		canceled []string
+		mu               sync.Mutex
+		runCalls         []createAgentRunWireBody
+		runPrincipalHdrs []string
+		canceled         []string
 	)
 	runCounter := atomic.Int64{}
 	hostAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/agent/runs" {
-			var req HeadlessRunRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			var req createAgentRunWireBody
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				http.Error(w, "strict openapi violation: "+err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+			agentSlug := r.Header.Get(HeaderAgentSlug)
 			mu.Lock()
 			runCalls = append(runCalls, req)
+			runPrincipalHdrs = append(runPrincipalHdrs, r.Header.Get(HeaderEffectivePrincipals))
 			mu.Unlock()
 			id := fmt.Sprintf("22222222-2222-4222-8222-%012d", runCounter.Add(1))
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"run":    map[string]any{"id": id, "status": "completed"},
-				"output": "output:" + req.AgentSlug,
+				"output": "output:" + agentSlug,
 			})
 			return
 		}
@@ -535,11 +549,14 @@ func TestHubChatAllSixAgentRoomsModesAndKillSwitch(t *testing.T) {
 		}
 	}
 
-	// Verify EVERY headless run call carried DECISIONS #20 narrowed principals
+	// Verify EVERY headless run call carried DECISIONS #20 narrowed principals in non-body header
 	mu.Lock()
-	for i, rc := range runCalls {
-		if len(rc.EffectivePrincipals) != 1 || rc.EffectivePrincipals[0] != "space:sp-eng" {
-			t.Fatalf("run #%d violated DECISIONS #20: %+v", i, rc)
+	if len(runCalls) == 0 || len(runPrincipalHdrs) != len(runCalls) {
+		t.Fatalf("expected recorded run calls, got calls=%d hdrs=%d", len(runCalls), len(runPrincipalHdrs))
+	}
+	for i, pHdr := range runPrincipalHdrs {
+		if pHdr != "space:sp-eng" {
+			t.Fatalf("run #%d violated DECISIONS #20 header: %q", i, pHdr)
 		}
 	}
 	mu.Unlock()
@@ -1058,5 +1075,270 @@ func TestHubChatVerifyWSBlockerRegressions(t *testing.T) {
 	})
 	if rRetractArch.StatusCode != http.StatusConflict {
 		t.Fatalf("BLOCKER 4: expected 409 retracting message in archived channel, got %d", rRetractArch.StatusCode)
+	}
+}
+
+// TestHubChatOpenAPIContractStrictCreateAgentRunAndListRunsStartedAt verifies Blocker 1 from PR #10 review:
+// POST /api/v1/agent/runs MUST strictly match fdbase OpenAPI CreateAgentRunInputBody (additionalProperties: false -> HTTP 422),
+// and GET /api/v1/agent/runs MUST populate CreatedAt from host AgentRun.started_at.
+func TestHubChatOpenAPIContractStrictCreateAgentRunAndListRunsStartedAt(t *testing.T) {
+	ctx := context.Background()
+
+	// Strict DTO mirroring /docs/openapi.json CreateAgentRunInputBody (additionalProperties: false).
+	type strictCreateAgentRunInputBody struct {
+		SpaceID             string   `json:"space_id,omitempty"`
+		SpaceSlug           string   `json:"space_slug,omitempty"`
+		ConversationID      string   `json:"conversation_id,omitempty"`
+		Prompt              string   `json:"prompt,omitempty"`
+		Engine              string   `json:"engine,omitempty"`
+		ModelAlias          string   `json:"model_alias,omitempty"`
+		Mode                string   `json:"mode,omitempty"`
+		ExecutionLocality   string   `json:"execution_locality,omitempty"`
+		BillingMode         string   `json:"billing_mode,omitempty"`
+		ComputeNodeID       string   `json:"compute_node_id,omitempty"`
+		ComputeNodeSlug     string   `json:"compute_node_slug,omitempty"`
+		WorkDir             string   `json:"work_dir,omitempty"`
+		ParentRunID         string   `json:"parent_run_id,omitempty"`
+		ThreadRootMessageID *int64   `json:"thread_root_message_id,omitempty"`
+		AgentProfileID      string   `json:"agent_profile_id,omitempty"`
+		ApprovalMode        string   `json:"approval_mode,omitempty"`
+		Locale              string   `json:"locale,omitempty"`
+		Temperature         *float64 `json:"temperature,omitempty"`
+		ReasoningEffort     string   `json:"reasoning_effort,omitempty"`
+		Wait                bool     `json:"wait,omitempty"`
+		TimeoutSeconds      int      `json:"timeout_seconds,omitempty"`
+	}
+
+	const wantStartedAt = "2026-12-25T11:45:00Z"
+	var (
+		mu              sync.Mutex
+		gotStartBodies  []strictCreateAgentRunInputBody
+		gotRawKeyMaps   []map[string]any
+		gotGuardHeaders []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agent/runs":
+			var rawBytes json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&rawBytes); err != nil {
+				http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			var strict strictCreateAgentRunInputBody
+			dec := json.NewDecoder(strings.NewReader(string(rawBytes)))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&strict); err != nil {
+				http.Error(w, "additionalProperties=false violation: "+err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+			var rawMap map[string]any
+			_ = json.Unmarshal(rawBytes, &rawMap)
+			mu.Lock()
+			gotStartBodies = append(gotStartBodies, strict)
+			gotRawKeyMaps = append(gotRawKeyMaps, rawMap)
+			gotGuardHeaders = append(gotGuardHeaders, r.Header.Get(HeaderGuardPolicy))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"run": map[string]any{
+					"id":         "33333333-3333-4333-8333-000000000001",
+					"status":     "completed",
+					"started_at": wantStartedAt,
+				},
+				"output": "strict contract accepted",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/agent/runs":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"id":                 "33333333-3333-4333-8333-000000000001",
+						"org_id":             "org-1",
+						"space_id":           "sp-eng",
+						"conversation_id":    "conv-strict-1",
+						"owner_node":         "node-1",
+						"engine":             "pi",
+						"model_alias":        "balanced",
+						"mode":               "execute",
+						"status":             "completed",
+						"session_dir":        "/tmp/sess",
+						"execution_locality": "server_process",
+						"billing_mode":       "byok_api",
+						"started_at":         wantStartedAt,
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := &HTTPHeadlessRunClient{
+		BaseURL: srv.URL,
+		Token:   "tok-strict",
+	}
+	rootMsgID := int64(42)
+	startResp, err := client.StartRun(ctx, HeadlessRunRequest{
+		SpaceID:                "sp-eng",
+		SpaceSlug:              "eng",
+		ConversationID:         "conv-strict-1",
+		Prompt:                 "Verify strict OpenAPI contract",
+		Engine:                 "pi",
+		ModelAlias:             "balanced",
+		Mode:                   "execute",
+		BillingMode:            "byok_api",
+		AgentProfileID:         "prof-1",
+		AgentSlug:              "architect",
+		ParentRunID:            "parent-run-1",
+		ThreadRootMessageID:    &rootMsgID,
+		ApprovalMode:           "auto",
+		Wait:                   true,
+		TimeoutSeconds:         30,
+		TriggeredByUserID:      "u-owner",
+		ConversationVisibility: "space",
+		EffectivePrincipals:    []string{"space:sp-eng"},
+		GuardPolicy:            GuardPolicyDEC20Public,
+	})
+	if err != nil {
+		t.Fatalf("StartRun against strict CreateAgentRunInputBody server failed: %v", err)
+	}
+	if startResp.RunID != "33333333-3333-4333-8333-000000000001" || startResp.Status != "completed" || startResp.Output != "strict contract accepted" {
+		t.Fatalf("unexpected StartRun response: %+v", startResp)
+	}
+
+	mu.Lock()
+	if len(gotStartBodies) != 1 || len(gotRawKeyMaps) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 recorded POST /api/v1/agent/runs, got %d", len(gotStartBodies))
+	}
+	rawKeys := gotRawKeyMaps[0]
+	body := gotStartBodies[0]
+	guardHdr := gotGuardHeaders[0]
+	mu.Unlock()
+
+	for _, forbidden := range []string{"conversation_visibility", "effective_principals", "guard_policy", "agent_slug", "triggered_by_user_id"} {
+		if _, exists := rawKeys[forbidden]; exists {
+			t.Fatalf("OpenAPI CONTRACT VIOLATION: forbidden property %q sent in POST /api/v1/agent/runs body", forbidden)
+		}
+	}
+	if body.SpaceID != "sp-eng" || body.AgentProfileID != "prof-1" || body.ParentRunID != "parent-run-1" || body.ThreadRootMessageID == nil || *body.ThreadRootMessageID != 42 || !body.Wait || body.TimeoutSeconds != 30 {
+		t.Fatalf("allowed wire fields not preserved: %+v", body)
+	}
+	if guardHdr != GuardPolicyDEC20Public {
+		t.Fatalf("expected DECISIONS #20 guard policy in non-body header, got %q", guardHdr)
+	}
+
+	runs, err := client.ListRuns(ctx, "sp-eng", "eng", "conv-strict-1")
+	if err != nil {
+		t.Fatalf("ListRuns failed: %v", err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("expected 1 run, got %d", len(runs))
+	}
+	if runs[0].CreatedAt != wantStartedAt {
+		t.Fatalf("expected ListRuns to populate CreatedAt from host started_at=%q, got %q", wantStartedAt, runs[0].CreatedAt)
+	}
+}
+
+// TestHubChatMutedUserCannotSelfUnmuteAndKillSwitchRequiresOrgID verifies Blocker 2 from PR #10 review:
+// - Muted user in visibility="space" channel CANNOT clear mute via POST /leave or DELETE /participants/{self}, then POST /join.
+// - POST /conversations/kill-switch MUST fail closed with 403 when Principal.OrgID is empty.
+func TestHubChatMutedUserCannotSelfUnmuteAndKillSwitchRequiresOrgID(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	owner := extsdk.Principal{UserID: "u-owner", OrgID: "org-1", Role: extsdk.RoleOwner}
+	muted := extsdk.Principal{UserID: "u-muted", OrgID: "org-1", Role: extsdk.RoleMember}
+	activeMember := extsdk.Principal{UserID: "u-active", OrgID: "org-1", Role: extsdk.RoleMember}
+	emptyOrgOwner := extsdk.Principal{UserID: "u-blank-admin", OrgID: "", Role: extsdk.RoleOwner}
+	whitespaceOrgAdmin := extsdk.Principal{UserID: "u-ws-admin", OrgID: "   ", Role: extsdk.RoleAdmin}
+
+	ch, err := p.Store().CreateConversation(ctx, Conversation{
+		OrgID:      "org-1",
+		SpaceID:    "sp-eng",
+		SpaceSlug:  "eng",
+		Title:      "#public-room",
+		Kind:       "channel",
+		Visibility: "space",
+		OwnerID:    owner.UserID,
+	}, []Participant{
+		{SubjectType: "user", SubjectID: muted.UserID, Role: "member", Status: "muted"},
+		{SubjectType: "user", SubjectID: activeMember.UserID, Role: "member", Status: "active"},
+	})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	mutedPart, err := p.Store().GetParticipant(ctx, ch.ID, "user", muted.UserID)
+	if err != nil || mutedPart == nil {
+		t.Fatalf("GetParticipant muted: err=%v part=%+v", err, mutedPart)
+	}
+
+	// 1. Muted user attempts POST /leave -> MUST return 403, POST /join remains 403, POST /messages remains 403
+	rLeave, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: muted, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/leave",
+	})
+	if rLeave.StatusCode != http.StatusForbidden {
+		t.Fatalf("SECURITY BYPASS: muted user left channel via POST /leave: status=%d body=%s", rLeave.StatusCode, string(rLeave.Body))
+	}
+	rJoinAfterLeave, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: muted, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	if rJoinAfterLeave.StatusCode != http.StatusForbidden {
+		t.Fatalf("SECURITY BYPASS: muted user rejoined after /leave: status=%d", rJoinAfterLeave.StatusCode)
+	}
+
+	// 2. Muted user attempts DELETE /participants/{self_user_id} and DELETE /participants/{self_row_id} -> both MUST return 403
+	for label, pid := range map[string]string{"user_id": muted.UserID, "row_id": mutedPart.ID} {
+		rDel, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+			Principal: muted, Method: http.MethodDelete, Path: "/conversations/" + ch.ID + "/participants/" + pid,
+		})
+		if rDel.StatusCode != http.StatusForbidden {
+			t.Fatalf("SECURITY BYPASS: muted user self-deleted via DELETE /participants/{%s}: status=%d body=%s", label, rDel.StatusCode, string(rDel.Body))
+		}
+	}
+	rJoinAfterDel, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: muted, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	if rJoinAfterDel.StatusCode != http.StatusForbidden {
+		t.Fatalf("SECURITY BYPASS: muted user rejoined after self-delete attempt: status=%d", rJoinAfterDel.StatusCode)
+	}
+	rPostMuted, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: muted, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/messages",
+		Body: []byte(`{"content_md":"bypassed mute"}`),
+	})
+	if rPostMuted.StatusCode != http.StatusForbidden {
+		t.Fatalf("SECURITY BYPASS: muted user posted message: status=%d", rPostMuted.StatusCode)
+	}
+
+	// Non-muted active member can still leave and rejoin normally
+	rActiveLeave, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: activeMember, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/leave",
+	})
+	if rActiveLeave.StatusCode != http.StatusOK {
+		t.Fatalf("expected active member POST /leave to succeed, got %d (%s)", rActiveLeave.StatusCode, string(rActiveLeave.Body))
+	}
+	rActiveRejoin, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: activeMember, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	if rActiveRejoin.StatusCode != http.StatusOK {
+		t.Fatalf("expected active member POST /join after leave to succeed, got %d (%s)", rActiveRejoin.StatusCode, string(rActiveRejoin.Body))
+	}
+
+	// 3. POST /conversations/kill-switch MUST fail closed with 403 when OrgID is empty or whitespace
+	for name, pr := range map[string]extsdk.Principal{"empty_org": emptyOrgOwner, "whitespace_org": whitespaceOrgAdmin} {
+		rKill, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+			Principal: pr, Method: http.MethodPost, Path: "/conversations/kill-switch",
+			Body: []byte(`{"reason":"cross-org attempt"}`),
+		})
+		if rKill.StatusCode != http.StatusForbidden {
+			t.Fatalf("SECURITY BYPASS: kill-switch with %s returned %d (expected 403)", name, rKill.StatusCode)
+		}
 	}
 }

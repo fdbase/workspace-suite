@@ -1134,14 +1134,15 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 			return wireclient.JSONResponse(http.StatusOK, summary), nil
 
 		case segs[1] == "kill-switch" && method == http.MethodPost:
-			if !isOrgAdmin(req.Principal) {
+			orgID := strings.TrimSpace(req.Principal.OrgID)
+			if !isOrgAdmin(req.Principal) || orgID == "" {
 				return mapHubErr(ErrForbidden), nil
 			}
 			var in struct {
 				Reason string `json:"reason"`
 			}
 			_ = json.Unmarshal(req.Body, &in)
-			res := p.KillSwitchAll(ctx, req.Principal.OrgID, in.Reason)
+			res := p.KillSwitchAll(ctx, orgID, in.Reason)
 			return wireclient.JSONResponse(http.StatusOK, res), nil
 
 		case segs[1] == "import" && method == http.MethodPost:
@@ -1666,6 +1667,13 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 
 		case "leave":
 			if method == http.MethodPost {
+				existing, gErr := p.store.GetParticipant(ctx, cid, "user", req.Principal.UserID)
+				if gErr != nil && !errors.Is(gErr, ErrNotFound) {
+					return mapHubErr(gErr)
+				}
+				if existing != nil && strings.EqualFold(existing.Status, "muted") && !isOwnerOrOrgAdmin(req.Principal, conv) {
+					return mapHubErr(ErrForbidden)
+				}
 				if err := p.store.RemoveParticipant(ctx, cid, req.Principal.UserID); err != nil && !errors.Is(err, ErrNotFound) {
 					return mapHubErr(err)
 				}
@@ -1780,7 +1788,17 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 			return wireclient.JSONResponse(http.StatusOK, updated)
 
 		case http.MethodDelete:
-			if pid != req.Principal.UserID {
+			isSelf := pid == req.Principal.UserID ||
+				(targetErr == nil && targetPart != nil && targetPart.SubjectType == "user" && targetPart.SubjectID == req.Principal.UserID)
+			if isSelf {
+				existing, gErr := p.store.GetParticipant(ctx, cid, "user", req.Principal.UserID)
+				if gErr != nil && !errors.Is(gErr, ErrNotFound) {
+					return mapHubErr(gErr)
+				}
+				if existing != nil && strings.EqualFold(existing.Status, "muted") && !isOwnerOrOrgAdmin(req.Principal, conv) {
+					return mapHubErr(ErrForbidden)
+				}
+			} else {
 				if err := p.authorizeConversationManage(ctx, req.Principal, conv); err != nil {
 					return mapHubErr(err)
 				}

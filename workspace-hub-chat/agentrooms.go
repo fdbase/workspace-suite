@@ -236,11 +236,15 @@ func (rt *roomTracker) stopConversation(convID string) []*activeRoomRun {
 }
 
 func (rt *roomTracker) stopOrg(orgID string) []*activeRoomRun {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return nil
+	}
 	rt.mu.Lock()
 	list := make([]*activeRoomRun, 0)
 	for _, m := range rt.rooms {
 		for _, rec := range m {
-			if orgID != "" && rec.orgID != "" && rec.orgID != orgID {
+			if rec.orgID != orgID {
 				continue
 			}
 			rec.stopped.Store(true)
