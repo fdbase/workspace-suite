@@ -567,6 +567,7 @@ func TestMeetingsStaticUICSPAndAPIProxyContract(t *testing.T) {
 	for _, want := range []string{
 		`href="./tone.css"`, `src="./suite-bridge.js"`, `src="./app.js"`,
 		`audio-player`, `action-list`, `btn-enhance`, `btn-export-srt`, `rename-speaker-form`, `attachment-file`, `btn-transcribe`,
+		`tab-voiceprints`, `tab-capture`, `tab-honest`, `voiceprint-form`, `glossary-form`, `capture-session-form`, `promote-form`, `honest-search-form`, `proposal-form`, `tencent_meeting`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("meetings HTML missing %q", want)
@@ -590,6 +591,8 @@ func TestMeetingsStaticUICSPAndAPIProxyContract(t *testing.T) {
 	for _, want := range []string{
 		`createClient("workspace-meetings")`, `/action-items`, `/audio/ticket`, `/attachments`,
 		`/enhance`, `/speakers/rename`, `/segments/`, `/export`, `/transcribe`, `/recipes/run`,
+		`/voiceprints/policy`, `/voiceprints`, `/glossary`, `/glossary/evolve/apply`, `/evolve-diff`,
+		`/speakers/claim`, `/capture-sessions`, `/promote`, `/search/honest`, `/action-proposals`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("meetings app.js missing %q", want)

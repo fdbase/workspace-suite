@@ -13,7 +13,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 EXPECTED_PLUGINS = {
     "workspace-calendar": ("app_workspace_calendar", 5),
-    "workspace-meetings": ("app_workspace_meetings", 3),
+    "workspace-meetings": ("app_workspace_meetings", 11),
     "workspace-projects": ("app_workspace_projects", 4),
     "workspace-hub-chat": ("app_workspace_hub_chat", 6),
 }

@@ -26,6 +26,8 @@ const (
 	SourceUpload           = "upload"
 	SourceIMImport         = "im_import"
 	SourceAudioIngest      = "audio_ingest"
+	SourceTencentMeeting   = "tencent_meeting"
+	SourceExternalSync     = "external_sync"
 
 	// Supported meeting processing statuses.
 	StatusUploaded     = "uploaded"
@@ -90,9 +92,11 @@ var (
 	ErrConsentRequired           = errors.New("workspace-meetings: recording consent acknowledgement is required")
 	ErrPersonalIsolationRequired = errors.New("workspace-meetings: personal device audio ingest must target a personal-* space unless explicitly authorized")
 	ErrVoiceprintForbidden       = errors.New("workspace-meetings: cross-meeting biometric voiceprint database is disabled by compliance policy")
+	ErrVoiceprintAccessDenied    = errors.New("workspace-meetings: insufficient permission for voiceprint operation")
 	ErrRawPurged                 = errors.New("workspace-meetings: raw audio has been purged under retention policy")
 	ErrHostTicketUnavailable     = errors.New("workspace-meetings: host scoped-ticket service unavailable")
 	ErrHostPushUnavailable       = errors.New("workspace-meetings: host push target service unavailable")
+	ErrHostApprovalUnavailable   = errors.New("workspace-meetings: host approval service unavailable")
 )
 
 // BuiltinTemplate describes a built-in meeting analysis scene template.
@@ -176,7 +180,7 @@ func IsValidTemplateKey(key string) bool {
 
 func isValidSource(s string) bool {
 	switch s {
-	case SourceDesktopDualTrack, SourceUpload, SourceIMImport, SourceAudioIngest:
+	case SourceDesktopDualTrack, SourceUpload, SourceIMImport, SourceAudioIngest, SourceTencentMeeting, SourceExternalSync:
 		return true
 	default:
 		return false
@@ -327,24 +331,31 @@ type Meeting struct {
 	UserNotesMD      string              `json:"user_notes_md"`
 	EnhancedMD       string              `json:"enhanced_md"`
 	SummaryJSON      SummaryData         `json:"summary_json"`
-	ActionItems      []ActionItem        `json:"action_items"`
-	Segments         []TranscriptSegment `json:"segments"`
-	Speakers         []SpeakerStat       `json:"speakers"`
-	Chapters         []Chapter           `json:"chapters"`
-	Keywords         []Keyword           `json:"keywords"`
-	Attachments      []MeetingAttachment `json:"attachments,omitempty"`
-	TemplateKey      string              `json:"template_key"`
-	ProjectID        string              `json:"project_id,omitempty"`
-	ConsentMode      string              `json:"consent_mode"`
-	ConsentAckAt     *time.Time          `json:"consent_ack_at,omitempty"`
-	RetentionPolicy  string              `json:"retention_policy"`
-	PurgeRawAt       *time.Time          `json:"purge_raw_at,omitempty"`
-	RawPurgedAt      *time.Time          `json:"raw_purged_at,omitempty"`
-	DurationSec      int                 `json:"duration_sec"`
-	CreatedBy        string              `json:"created_by,omitempty"`
-	SourceURI        string              `json:"source_uri,omitempty"`
-	CreatedAt        time.Time           `json:"created_at"`
-	UpdatedAt        time.Time           `json:"updated_at"`
+	ActionItems           []ActionItem                     `json:"action_items"`
+	Segments              []TranscriptSegment              `json:"segments"`
+	RawSegments           []ASRPluginSegment               `json:"-"`
+	SpeakerCentroids      map[string][]float32             `json:"-"`
+	SpeakerMatches        map[string]ASRPluginSpeakerMatch `json:"speaker_matches,omitempty"`
+	Speakers              []SpeakerStat                    `json:"speakers"`
+	Chapters              []Chapter                        `json:"chapters"`
+	Keywords              []Keyword                        `json:"keywords"`
+	Attachments           []MeetingAttachment              `json:"attachments,omitempty"`
+	TemplateKey           string                           `json:"template_key"`
+	ProjectID             string                           `json:"project_id,omitempty"`
+	ConsentMode           string                           `json:"consent_mode"`
+	ConsentAckAt          *time.Time                       `json:"consent_ack_at,omitempty"`
+	RetentionPolicy       string                           `json:"retention_policy"`
+	PurgeRawAt            *time.Time                       `json:"purge_raw_at,omitempty"`
+	RawPurgedAt           *time.Time                       `json:"raw_purged_at,omitempty"`
+	DurationSec           int                              `json:"duration_sec"`
+	CreatedBy             string                           `json:"created_by,omitempty"`
+	PromotedFromMeetingID string                           `json:"promoted_from_meeting_id,omitempty"`
+	PromotedBy            string                           `json:"promoted_by,omitempty"`
+	PromotedAt            *time.Time                       `json:"promoted_at,omitempty"`
+	CaptureSessionID      string                           `json:"capture_session_id,omitempty"`
+	SourceURI             string                           `json:"source_uri,omitempty"`
+	CreatedAt             time.Time                        `json:"created_at"`
+	UpdatedAt             time.Time                        `json:"updated_at"`
 }
 
 // MeetingRule represents a scene template or extraction recipe in app_workspace_meetings.meeting_rules.

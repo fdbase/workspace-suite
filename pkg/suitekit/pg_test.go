@@ -103,6 +103,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_calendars_space_active
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ws_calendar_events_uid
     ON app_workspace_calendar.calendar_events (id);
+
+ALTER TABLE app_workspace_calendar.calendars
+    ADD COLUMN IF NOT EXISTS space_slug TEXT NOT NULL DEFAULT '';
 `
 	exec := &fakeAdoptedPGExec{
 		schemaExists: true,
@@ -111,7 +114,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_ws_calendar_events_uid
 			"calendar_events": true,
 		},
 		execErrFn: func(stmt string) error {
-			if strings.Contains(stmt, "CREATE INDEX") || strings.Contains(stmt, "CREATE UNIQUE INDEX") {
+			if strings.Contains(stmt, "CREATE INDEX") || strings.Contains(stmt, "CREATE UNIQUE INDEX") || strings.Contains(stmt, "ALTER TABLE") {
 				return &pgconn.PgError{
 					Code:    PGSQLStateInsufficientPrivilege,
 					Message: "must be owner of table calendars",
@@ -122,15 +125,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_ws_calendar_events_uid
 	}
 
 	if err := ApplyMigrationSQL(context.Background(), exec, "app_workspace_calendar", migrationSQL); err != nil {
-		t.Fatalf("expected ApplyMigrationSQL to tolerate non-owner 42501 index DDL on adopted tables, got: %v", err)
+		t.Fatalf("expected ApplyMigrationSQL to tolerate non-owner 42501 DDL on adopted tables, got: %v", err)
 	}
 	for _, stmt := range exec.executed {
 		if strings.Contains(stmt, "CREATE SCHEMA") {
 			t.Fatalf("CREATE SCHEMA must be skipped when schema already exists")
 		}
 	}
-	if len(exec.executed) != 3 {
-		t.Fatalf("expected 3 statements executed (CREATE TABLE + 2 CREATE INDEX), got %d", len(exec.executed))
+	if len(exec.executed) != 4 {
+		t.Fatalf("expected 4 statements executed (CREATE TABLE + 2 CREATE INDEX + ALTER TABLE), got %d", len(exec.executed))
 	}
 }
 
