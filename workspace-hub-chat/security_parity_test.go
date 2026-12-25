@@ -825,3 +825,238 @@ func minInt(a, b int) int {
 	}
 	return b
 }
+
+func TestHubChatVerifyWSBlockerRegressions(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	owner := extsdk.Principal{UserID: "u-owner", OrgID: "org-1", Role: extsdk.RoleOwner}
+	mod := extsdk.Principal{UserID: "u-mod", OrgID: "org-1", Role: extsdk.RoleMember}
+	muted := extsdk.Principal{UserID: "u-muted", OrgID: "org-1", Role: extsdk.RoleMember}
+	observer := extsdk.Principal{UserID: "u-obs", OrgID: "org-1", Role: extsdk.RoleMember}
+	viewer := extsdk.Principal{UserID: "u-viewer", OrgID: "org-1", Role: extsdk.RoleViewer}
+	blankOrg := extsdk.Principal{UserID: "u-blank", OrgID: "", Role: extsdk.RoleMember}
+	spaceAWriter := extsdk.Principal{
+		UserID:     "u-space-a",
+		OrgID:      "org-1",
+		Role:       extsdk.RoleMember,
+		SpaceRoles: map[string]string{"space-a": "write"},
+	}
+
+	ch, err := p.Store().CreateConversation(ctx, Conversation{
+		OrgID: "org-1", SpaceID: "sp-eng", SpaceSlug: "eng",
+		Title: "#eng", Kind: "channel", Visibility: "space", OwnerID: owner.UserID,
+	}, []Participant{
+		{SubjectType: "user", SubjectID: mod.UserID, Role: "moderator", Status: "active"},
+		{SubjectType: "user", SubjectID: muted.UserID, Role: "member", Status: "muted"},
+		{SubjectType: "user", SubjectID: observer.UserID, Role: "observer", Status: "active"},
+	})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	chOtherSpace, err := p.Store().CreateConversation(ctx, Conversation{
+		OrgID: "org-1", SpaceID: "sp-fin", SpaceSlug: "fin",
+		Title: "#fin", Kind: "channel", Visibility: "space", OwnerID: owner.UserID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("CreateConversation other space: %v", err)
+	}
+
+	// --- Blocker 1: POST /join cannot unmute, cannot escalate observer, cannot be called by viewer/channel_public, cannot demote owner ---
+	rJoinMuted, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: muted, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	if rJoinMuted.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 1: muted user self-unmuted via /join: status=%d", rJoinMuted.StatusCode)
+	}
+	rJoinViewer, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: viewer, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	if rJoinViewer.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 1: viewer mutated participants via /join: status=%d", rJoinViewer.StatusCode)
+	}
+	pubPrincipal := extsdk.DerivePublicChannelPrincipal(owner, "sp-eng", nil)
+	rJoinPub, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: pubPrincipal, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	if rJoinPub.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 1: channel_public principal mutated participants via /join: status=%d", rJoinPub.StatusCode)
+	}
+	// Observer calling /join stays observer (no escalation to member)
+	rJoinObs, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: observer, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	if rJoinObs.StatusCode != http.StatusOK {
+		t.Fatalf("observer /join returned %d", rJoinObs.StatusCode)
+	}
+	obsPart, _ := p.Store().GetParticipant(ctx, ch.ID, "user", observer.UserID)
+	if obsPart.Role != "observer" {
+		t.Fatalf("BLOCKER 1: observer escalated to %q via /join", obsPart.Role)
+	}
+	// Owner calling /join keeps owner role
+	_, _ = p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: owner, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/join",
+	})
+	ownerPart, _ := p.Store().GetParticipant(ctx, ch.ID, "user", owner.UserID)
+	if ownerPart.Role != "owner" {
+		t.Fatalf("BLOCKER 1: owner demoted to %q via /join", ownerPart.Role)
+	}
+
+	// --- Blocker 2: Case-insensitive "OWNER" check & moderator cannot demote/mute/remove owner ---
+	rEscPatch, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: mod, Method: http.MethodPatch, Path: "/conversations/" + ch.ID + "/participants/" + mod.UserID,
+		Body: []byte(`{"role":"OWNER"}`),
+	})
+	if rEscPatch.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 2: moderator escalated to OWNER via mixed-case PATCH: status=%d", rEscPatch.StatusCode)
+	}
+	rEscPost, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: mod, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/participants",
+		Body: []byte(`{"subject_type":"user","subject_id":"u-mod","role":"Owner"}`),
+	})
+	if rEscPost.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 2: moderator escalated to Owner via mixed-case POST: status=%d", rEscPost.StatusCode)
+	}
+	rDemoteOwner, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: mod, Method: http.MethodPatch, Path: "/conversations/" + ch.ID + "/participants/" + owner.UserID,
+		Body: []byte(`{"role":"member"}`),
+	})
+	if rDemoteOwner.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 2: moderator demoted owner via PATCH: status=%d", rDemoteOwner.StatusCode)
+	}
+	rRemoveOwner, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: mod, Method: http.MethodDelete, Path: "/conversations/" + ch.ID + "/participants/" + owner.UserID,
+	})
+	if rRemoveOwner.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 2: moderator removed owner via DELETE: status=%d", rRemoveOwner.StatusCode)
+	}
+	rPostDemoteOwner, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: mod, Method: http.MethodPost, Path: "/conversations/" + ch.ID + "/participants",
+		Body: []byte(`{"subject_type":"user","subject_id":"u-owner","role":"member","status":"muted"}`),
+	})
+	if rPostDemoteOwner.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 2: moderator muted/demoted owner via POST /participants: status=%d", rPostDemoteOwner.StatusCode)
+	}
+
+	// --- Blocker 3: Caller-supplied id/blank OrgID cannot overwrite existing conv/group; cross-space agent slug hijack blocked ---
+	privateDM, _ := p.Store().CreateConversation(ctx, Conversation{
+		OrgID: "org-1", SpaceID: "sp-eng", SpaceSlug: "eng",
+		Title: "Private Executive DM", Kind: "dm", Visibility: "private", OwnerID: owner.UserID,
+	}, nil)
+	overwriteBody, _ := json.Marshal(map[string]any{
+		"id":         privateDM.ID,
+		"org_id":     "org-1",
+		"space_slug": "eng",
+		"title":      "Hijacked DM",
+		"visibility": "space",
+	})
+	rBlankCreate, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: blankOrg, Method: http.MethodPost, Path: "/conversations", Body: overwriteBody,
+	})
+	if rBlankCreate.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 3: blank-OrgID principal created conversation with forged org_id: status=%d", rBlankCreate.StatusCode)
+	}
+	// Even an authenticated org-1 member supplying privateDM.ID gets a brand new ID, never overwriting privateDM!
+	rOverwriteAttempt, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: mod, Method: http.MethodPost, Path: "/conversations", Body: overwriteBody,
+	})
+	if rOverwriteAttempt.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 with fresh ID, got %d", rOverwriteAttempt.StatusCode)
+	}
+	var createdConv Conversation
+	_ = json.Unmarshal(rOverwriteAttempt.Body, &createdConv)
+	if createdConv.ID == privateDM.ID {
+		t.Fatalf("BLOCKER 3: caller-supplied id reused/overwrote existing private DM %s", privateDM.ID)
+	}
+	stillPriv, _ := p.Store().GetConversation(ctx, privateDM.ID)
+	if stillPriv.OwnerID != owner.UserID || stillPriv.Visibility != "private" {
+		t.Fatalf("BLOCKER 3: private DM was corrupted: %+v", stillPriv)
+	}
+	// MemoryStore directly rejects duplicate ID with ErrConflict
+	if _, err := p.Store().CreateConversation(ctx, Conversation{ID: privateDM.ID, OrgID: "org-1", Title: "dup"}, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("BLOCKER 3: expected ErrConflict on duplicate MemoryStore conv ID, got %v", err)
+	}
+
+	// Cross-space agent slug hijack blocked
+	_, _ = p.Store().UpsertAgentProfile(ctx, AgentProfile{
+		OrgID: "org-1", SpaceID: "sp-b", SpaceSlug: "space-b", Slug: "shared-bot", Name: "Space B Bot",
+	})
+	hijackAgentBody, _ := json.Marshal(map[string]any{
+		"slug":       "shared-bot",
+		"name":       "Hijacked By Space A",
+		"space_slug": "space-a",
+	})
+	rHijackAgent, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: spaceAWriter, Method: http.MethodPost, Path: "/agents", Body: hijackAgentBody,
+	})
+	if rHijackAgent.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 3: space-a writer hijacked space-b agent profile: status=%d body=%s", rHijackAgent.StatusCode, string(rHijackAgent.Body))
+	}
+	// ToolUpsertAgentProfile also blocks cross-space hijack
+	toolHijackRes, _ := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName: ToolUpsertAgentProfile, Arguments: hijackAgentBody, Principal: spaceAWriter, SpaceSlug: "space-a",
+	})
+	if !toolHijackRes.IsError {
+		t.Fatalf("BLOCKER 3: ToolUpsertAgentProfile allowed cross-space agent hijack")
+	}
+
+	// --- Blocker 4: public_space_id isolation for channel_public principal + archived message edit/retract + oversized PATCH ---
+	// DerivePublicChannelPrincipal with empty SpaceSlug and empty SpaceRoles, only public_space_id="sp-eng"
+	pubOnlyAttr := extsdk.Principal{
+		UserID: "space:sp-eng",
+		OrgID:  "org-1",
+		Role:   extsdk.RoleChannelPublic,
+		Attrs:  map[string]any{"public_space_id": "sp-eng"},
+	}
+	rPubOwnSpace, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: pubOnlyAttr, Method: http.MethodGet, Path: "/conversations/" + ch.ID,
+	})
+	if rPubOwnSpace.StatusCode != http.StatusOK {
+		t.Fatalf("expected channel_public principal to read own public_space_id channel, got %d", rPubOwnSpace.StatusCode)
+	}
+	rPubOtherSpace, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: pubOnlyAttr, Method: http.MethodGet, Path: "/conversations/" + chOtherSpace.ID,
+	})
+	if rPubOtherSpace.StatusCode != http.StatusForbidden {
+		t.Fatalf("BLOCKER 4: channel_public principal read another space's channel! status=%d", rPubOtherSpace.StatusCode)
+	}
+	// Search with channel_public principal must ONLY return sp-eng, never sp-fin
+	pubSearch, err := p.Search(ctx, pubOnlyAttr, extsdk.SearchQuery{Query: "", Limit: 20})
+	if err != nil {
+		t.Fatalf("Search(pubOnlyAttr): %v", err)
+	}
+	for _, h := range pubSearch.Hits {
+		if h.SpaceSlug == "fin" {
+			t.Fatalf("BLOCKER 4: channel_public search leaked another space's channel: %+v", h)
+		}
+	}
+
+	// Archived conversation blocks PATCH edit & DELETE/POST retract, and oversized PATCH returns 413
+	m, _ := p.Store().AppendMessage(ctx, Message{ConversationID: ch.ID, SenderType: "user", SenderID: owner.UserID, ContentMD: "initial"})
+	oversizeBody, _ := json.Marshal(map[string]string{"content_md": strings.Repeat("a", MaxMessageContentBytes+1)})
+	rOversize, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: owner, Method: http.MethodPatch, Path: fmt.Sprintf("/conversations/%s/messages/%d", ch.ID, m.ID), Body: oversizeBody,
+	})
+	if rOversize.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("BLOCKER 4: expected 413 for oversized PATCH message, got %d", rOversize.StatusCode)
+	}
+	archStatus := "archived"
+	_, _ = p.Store().UpdateConversation(ctx, ch.ID, UpdateConversationInput{Status: &archStatus})
+	rEditArch, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: owner, Method: http.MethodPatch, Path: fmt.Sprintf("/conversations/%s/messages/%d", ch.ID, m.ID),
+		Body: []byte(`{"content_md":"edit while archived"}`),
+	})
+	if rEditArch.StatusCode != http.StatusConflict {
+		t.Fatalf("BLOCKER 4: expected 409 editing message in archived channel, got %d", rEditArch.StatusCode)
+	}
+	rRetractArch, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: owner, Method: http.MethodPost, Path: fmt.Sprintf("/conversations/%s/messages/%d/retract", ch.ID, m.ID),
+	})
+	if rRetractArch.StatusCode != http.StatusConflict {
+		t.Fatalf("BLOCKER 4: expected 409 retracting message in archived channel, got %d", rRetractArch.StatusCode)
+	}
+}

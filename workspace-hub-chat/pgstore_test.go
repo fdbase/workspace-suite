@@ -429,4 +429,26 @@ func TestHubChatPGStoreSecurityPaginationSearchAndListenNotify(t *testing.T) {
 	if err != nil || len(afterEraseHits) != 0 {
 		t.Fatalf("expected 0 hits after DSAR erase cleared search_tokens, got err=%v hits=%+v", err, afterEraseHits)
 	}
+
+	// 5. Blocker 4 PGStore regressions: empty/invalid OrgID fails closed & ILIKE wildcards are escaped!
+	if emptyAgents, err := store1.ListAgentProfiles(ctx, "", ""); err != nil || len(emptyAgents) != 0 {
+		t.Fatalf("BLOCKER 4: PGStore.ListAgentProfiles with empty orgID leaked rows: err=%v len=%d", err, len(emptyAgents))
+	}
+	if emptyUnread, err := store1.UnreadSummary(ctx, "", member1, ""); err != nil || len(emptyUnread.Conversations) != 0 {
+		t.Fatalf("BLOCKER 4: PGStore.UnreadSummary with empty orgID leaked rows: err=%v res=%+v", err, emptyUnread)
+	}
+	if emptySearch, err := store1.SearchConversationsAuthorized(ctx, ConversationSearchFilter{Query: "", OrgID: "", UserID: member1, Limit: 10}); err != nil || len(emptySearch) != 0 {
+		t.Fatalf("BLOCKER 4: PGStore.SearchConversationsAuthorized with empty orgID leaked rows: err=%v len=%d", err, len(emptySearch))
+	}
+	// Wildcard '%' in query MUST NOT act as wildcard matching unrelated conversations!
+	wildcardHits, err := store1.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
+		Query:      "%%%",
+		OrgID:      org1,
+		UserID:     member1,
+		SpaceSlugs: []string{slug1},
+		Limit:      10,
+	})
+	if err != nil || len(wildcardHits) != 0 {
+		t.Fatalf("BLOCKER 4: unescaped ILIKE wildcard matched %d conversations (err=%v)", len(wildcardHits), err)
+	}
 }

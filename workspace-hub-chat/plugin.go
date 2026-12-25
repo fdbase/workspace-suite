@@ -556,17 +556,31 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid conversation payload: " + err.Error()), nil
 		}
+		if strings.TrimSpace(inv.Principal.OrgID) == "" {
+			return suitekit.ToolErr(ErrForbidden.Error()), nil
+		}
 		if in.SpaceSlug == "" {
 			in.SpaceSlug = inv.SpaceSlug
 		}
 		if err := authorizeSpace(inv.Principal, in.SpaceID, in.SpaceSlug, true); err != nil {
 			return suitekit.ToolErr(err.Error()), nil
 		}
-		// Never trust client-supplied org_id or owner_id
-		if inv.Principal.OrgID != "" {
-			in.OrgID = inv.Principal.OrgID
-		}
+		// Never trust client-supplied id, org_id, owner_id, or server-managed state
+		in.ID = ""
+		in.OrgID = strings.TrimSpace(inv.Principal.OrgID)
 		in.OwnerID = inv.Principal.UserID
+		in.LastSeq = 0
+		in.MemoryVersion = 0
+		in.PinnedMessageIDs = nil
+		if strings.TrimSpace(in.GroupID) != "" {
+			grp, gErr := p.store.GetGroup(ctx, in.GroupID)
+			if gErr != nil {
+				return suitekit.ToolErr(gErr.Error()), nil
+			}
+			if err := authorizeGroup(inv.Principal, grp, false); err != nil {
+				return suitekit.ToolErr(err.Error()), nil
+			}
+		}
 		created, err := p.store.CreateConversation(ctx, in, nil)
 		if err != nil {
 			return suitekit.ToolErr(err.Error()), nil
@@ -660,16 +674,23 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid agent profile payload: " + err.Error()), nil
 		}
+		if strings.TrimSpace(inv.Principal.OrgID) == "" {
+			return suitekit.ToolErr(ErrForbidden.Error()), nil
+		}
 		if in.SpaceSlug == "" {
 			in.SpaceSlug = inv.SpaceSlug
 		}
 		if err := authorizeSpace(inv.Principal, in.SpaceID, in.SpaceSlug, true); err != nil {
 			return suitekit.ToolErr(err.Error()), nil
 		}
-		if inv.Principal.OrgID != "" {
-			in.OrgID = inv.Principal.OrgID
-		}
+		in.ID = ""
+		in.OrgID = strings.TrimSpace(inv.Principal.OrgID)
 		in.CreatedBy = inv.Principal.UserID
+		if existing, err := p.store.GetAgentProfileBySlug(ctx, in.OrgID, in.Slug); err == nil && existing != nil {
+			if err := authorizeAgentProfile(inv.Principal, existing, true); err != nil {
+				return suitekit.ToolErr(err.Error()), nil
+			}
+		}
 		saved, err := p.store.UpsertAgentProfile(ctx, in)
 		if err != nil {
 			return suitekit.ToolErr(err.Error()), nil
@@ -1053,17 +1074,22 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 			if err := json.Unmarshal(req.Body, &c); err != nil {
 				return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
 			}
+			if strings.TrimSpace(req.Principal.OrgID) == "" {
+				return mapHubErr(ErrForbidden), nil
+			}
 			if c.SpaceSlug == "" {
 				c.SpaceSlug = req.Principal.SpaceSlug
 			}
 			if err := authorizeSpace(req.Principal, c.SpaceID, c.SpaceSlug, true); err != nil {
 				return mapHubErr(err), nil
 			}
-			// Enforce tenant & creator identity strictly from authenticated Principal
-			if req.Principal.OrgID != "" {
-				c.OrgID = req.Principal.OrgID
-			}
+			// Enforce tenant, creator, and server-owned fields strictly from authenticated Principal
+			c.ID = ""
+			c.OrgID = strings.TrimSpace(req.Principal.OrgID)
 			c.OwnerID = req.Principal.UserID
+			c.LastSeq = 0
+			c.MemoryVersion = 0
+			c.PinnedMessageIDs = nil
 			if strings.TrimSpace(c.GroupID) != "" {
 				grp, gErr := p.store.GetGroup(ctx, c.GroupID)
 				if gErr != nil {
@@ -1164,15 +1190,17 @@ func (p *Plugin) handleGroupsCollection(ctx context.Context, req wireclient.HTTP
 		if err := json.Unmarshal(req.Body, &g); err != nil {
 			return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error())
 		}
+		if strings.TrimSpace(req.Principal.OrgID) == "" {
+			return mapHubErr(ErrForbidden)
+		}
 		if g.SpaceSlug == "" {
 			g.SpaceSlug = defaultNonEmpty(spaceSlug, req.Principal.SpaceSlug)
 		}
 		if err := authorizeSpace(req.Principal, g.SpaceID, g.SpaceSlug, true); err != nil {
 			return mapHubErr(err)
 		}
-		if req.Principal.OrgID != "" {
-			g.OrgID = req.Principal.OrgID
-		}
+		g.ID = ""
+		g.OrgID = strings.TrimSpace(req.Principal.OrgID)
 		created, err := p.store.CreateGroup(ctx, g)
 		if err != nil {
 			return mapHubErr(err)
@@ -1244,17 +1272,24 @@ func (p *Plugin) handleAgentsCollection(ctx context.Context, req wireclient.HTTP
 		if err := json.Unmarshal(req.Body, &prof); err != nil {
 			return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error())
 		}
+		if strings.TrimSpace(req.Principal.OrgID) == "" {
+			return mapHubErr(ErrForbidden)
+		}
 		if prof.SpaceSlug == "" {
 			prof.SpaceSlug = req.Principal.SpaceSlug
 		}
 		if err := authorizeSpace(req.Principal, prof.SpaceID, prof.SpaceSlug, true); err != nil {
 			return mapHubErr(err)
 		}
-		// Strictly bind OrgID and CreatedBy from authenticated Principal
-		if req.Principal.OrgID != "" {
-			prof.OrgID = req.Principal.OrgID
-		}
+		// Strictly bind OrgID and CreatedBy from authenticated Principal and clear caller ID
+		prof.ID = ""
+		prof.OrgID = strings.TrimSpace(req.Principal.OrgID)
 		prof.CreatedBy = req.Principal.UserID
+		if existing, err := p.store.GetAgentProfileBySlug(ctx, prof.OrgID, prof.Slug); err == nil && existing != nil {
+			if err := authorizeAgentProfile(req.Principal, existing, true); err != nil {
+				return mapHubErr(err)
+			}
+		}
 		saved, err := p.store.UpsertAgentProfile(ctx, prof)
 		if err != nil {
 			return mapHubErr(err)
@@ -1347,7 +1382,8 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 		return mapHubErr(err)
 	}
 
-	// Self-join on public space channel must verify OrgID + SpaceACL, NEVER allow joining private conversations!
+	// Self-join on public space channel must verify OrgID + write SpaceACL, NEVER allow joining private conversations,
+	// NEVER allow muted users to self-unmute, and NEVER overwrite an existing active participant's role!
 	if len(segs) == 3 && segs[2] == "join" && method == http.MethodPost {
 		if !strings.EqualFold(conv.Visibility, "space") {
 			return mapHubErr(ErrForbidden)
@@ -1355,14 +1391,30 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 		if err := authorizeOrg(req.Principal, conv.OrgID); err != nil {
 			return mapHubErr(err)
 		}
-		if err := authorizeSpace(req.Principal, conv.SpaceID, conv.SpaceSlug, false); err != nil {
+		if err := authorizeSpace(req.Principal, conv.SpaceID, conv.SpaceSlug, true); err != nil {
 			return mapHubErr(err)
+		}
+		existing, gErr := p.store.GetParticipant(ctx, conv.ID, "user", req.Principal.UserID)
+		if gErr != nil && !errors.Is(gErr, ErrNotFound) {
+			return mapHubErr(gErr)
+		}
+		role := "member"
+		if existing != nil {
+			if strings.EqualFold(existing.Status, "muted") {
+				return mapHubErr(ErrForbidden)
+			}
+			if strings.EqualFold(existing.Status, "active") {
+				return wireclient.JSONResponse(http.StatusOK, existing)
+			}
+			if strings.TrimSpace(existing.Role) != "" {
+				role = existing.Role
+			}
 		}
 		part, err := p.store.UpsertParticipant(ctx, Participant{
 			ConversationID: conv.ID,
 			SubjectType:    "user",
 			SubjectID:      req.Principal.UserID,
-			Role:           "member",
+			Role:           role,
 			Status:         "active",
 		})
 		if err != nil {
@@ -1589,8 +1641,20 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 					return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error())
 				}
 				part.ConversationID = cid
-				if part.Role == "owner" && !isOrgAdmin(req.Principal) && conv.OwnerID != req.Principal.UserID {
+				if err := normalizeParticipantFields(&part); err != nil {
+					return mapHubErr(err)
+				}
+				if strings.EqualFold(part.Role, "owner") && !isOwnerOrOrgAdmin(req.Principal, conv) {
 					return mapHubErr(ErrForbidden)
+				}
+				// Prevent non-owner moderators from mutating/demoting an existing owner or conv.OwnerID
+				if !isOwnerOrOrgAdmin(req.Principal, conv) {
+					if part.SubjectType == "user" && part.SubjectID == conv.OwnerID {
+						return mapHubErr(ErrForbidden)
+					}
+					if existing, eErr := p.store.GetParticipant(ctx, cid, part.SubjectType, part.SubjectID); eErr == nil && existing != nil && strings.EqualFold(existing.Role, "owner") {
+						return mapHubErr(ErrForbidden)
+					}
 				}
 				saved, err := p.store.UpsertParticipant(ctx, part)
 				if err != nil {
@@ -1687,6 +1751,9 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 	// /conversations/{id}/participants/{pid}
 	if len(segs) == 4 && segs[2] == "participants" {
 		pid := segs[3]
+		targetPart, targetErr := p.findParticipantByIDOrSubject(ctx, cid, pid)
+		isTargetOwner := (conv.OwnerID != "" && pid == conv.OwnerID) ||
+			(targetErr == nil && targetPart != nil && (strings.EqualFold(targetPart.Role, "owner") || (targetPart.SubjectType == "user" && targetPart.SubjectID == conv.OwnerID)))
 		switch method {
 		case http.MethodPatch:
 			var in UpdateParticipantInput
@@ -1699,7 +1766,10 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 					return mapHubErr(err)
 				}
 			}
-			if in.Role != nil && *in.Role == "owner" && !isOrgAdmin(req.Principal) && conv.OwnerID != req.Principal.UserID {
+			if in.Role != nil && strings.EqualFold(strings.TrimSpace(*in.Role), "owner") && !isOwnerOrOrgAdmin(req.Principal, conv) {
+				return mapHubErr(ErrForbidden)
+			}
+			if isTargetOwner && (in.Role != nil || in.Status != nil) && !isOwnerOrOrgAdmin(req.Principal, conv) {
 				return mapHubErr(ErrForbidden)
 			}
 			updated, err := p.store.UpdateParticipant(ctx, cid, pid, in)
@@ -1713,6 +1783,9 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 			if pid != req.Principal.UserID {
 				if err := p.authorizeConversationManage(ctx, req.Principal, conv); err != nil {
 					return mapHubErr(err)
+				}
+				if isTargetOwner && !isOwnerOrOrgAdmin(req.Principal, conv) {
+					return mapHubErr(ErrForbidden)
 				}
 			}
 			if err := p.store.RemoveParticipant(ctx, cid, pid); err != nil {
@@ -1750,7 +1823,14 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 				if err := json.Unmarshal(req.Body, &in); err != nil {
 					return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error())
 				}
-				updated, err := p.store.EditMessage(ctx, cid, msgID, in.ContentMD)
+				content := strings.TrimSpace(in.ContentMD)
+				if content == "" {
+					return suitekit.HTTPError(http.StatusBadRequest, "invalid_input", "content_md is required")
+				}
+				if len(content) > MaxMessageContentBytes {
+					return suitekit.HTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "content_md exceeds 64KiB")
+				}
+				updated, err := p.store.EditMessage(ctx, cid, msgID, content)
 				if err != nil {
 					return mapHubErr(err)
 				}
@@ -1871,6 +1951,20 @@ func (p *Plugin) handleConversationRoutes(ctx context.Context, req wireclient.HT
 	}
 
 	return suitekit.HTTPError(http.StatusNotFound, "not_found", fmt.Sprintf("route %s %s not found", method, req.Path))
+}
+
+func (p *Plugin) findParticipantByIDOrSubject(ctx context.Context, convID, pid string) (*Participant, error) {
+	parts, err := p.store.ListParticipants(ctx, convID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range parts {
+		if parts[i].ID == pid || parts[i].SubjectID == pid {
+			cp := parts[i]
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
 }
 
 func mapHubErr(err error) wireclient.HTTPInvokeResult {

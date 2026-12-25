@@ -401,6 +401,10 @@ func (m *MemoryStore) CreateGroup(_ context.Context, g ConversationGroup) (*Conv
 	g.CreatedAt = now
 	g.UpdatedAt = now
 	m.mu.Lock()
+	if _, exists := m.groups[g.ID]; exists {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: group id %s already exists", ErrConflict, g.ID)
+	}
 	m.groups[g.ID] = g
 	m.mu.Unlock()
 	cp := g
@@ -522,6 +526,9 @@ func (m *MemoryStore) CreateConversation(_ context.Context, c Conversation, init
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, exists := m.conversations[c.ID]; exists {
+		return nil, fmt.Errorf("%w: conversation id %s already exists", ErrConflict, c.ID)
+	}
 	m.conversations[c.ID] = c
 	m.participants[c.ID] = make(map[string]Participant)
 	if c.OwnerID != "" {
@@ -740,21 +747,44 @@ func (m *MemoryStore) GetParticipant(_ context.Context, conversationID, subjectT
 	return &cp, nil
 }
 
+func normalizeParticipantFields(p *Participant) error {
+	p.SubjectType = strings.ToLower(strings.TrimSpace(p.SubjectType))
+	if p.SubjectType == "" {
+		p.SubjectType = "user"
+	}
+	if p.SubjectType != "user" && p.SubjectType != "agent" && p.SubjectType != "contact" {
+		return fmt.Errorf("%w: invalid subject_type %q", ErrInvalidInput, p.SubjectType)
+	}
+	p.Role = strings.ToLower(strings.TrimSpace(p.Role))
+	if p.Role == "" {
+		p.Role = "member"
+	}
+	if p.Role != "owner" && p.Role != "moderator" && p.Role != "member" && p.Role != "observer" {
+		return fmt.Errorf("%w: invalid participant role %q", ErrInvalidInput, p.Role)
+	}
+	p.Status = strings.ToLower(strings.TrimSpace(p.Status))
+	if p.Status == "" {
+		p.Status = "active"
+	}
+	if p.Status != "active" && p.Status != "muted" && p.Status != "left" {
+		return fmt.Errorf("%w: invalid participant status %q", ErrInvalidInput, p.Status)
+	}
+	p.NotificationLevel = strings.ToLower(strings.TrimSpace(p.NotificationLevel))
+	if p.NotificationLevel == "" {
+		p.NotificationLevel = "all"
+	}
+	if p.NotificationLevel != "all" && p.NotificationLevel != "mentions" && p.NotificationLevel != "muted" {
+		return fmt.Errorf("%w: invalid notification_level %q", ErrInvalidInput, p.NotificationLevel)
+	}
+	return nil
+}
+
 func (m *MemoryStore) UpsertParticipant(_ context.Context, p Participant) (*Participant, error) {
 	if p.ConversationID == "" || p.SubjectID == "" {
 		return nil, fmt.Errorf("%w: conversation_id and subject_id are required", ErrInvalidInput)
 	}
-	if p.SubjectType == "" {
-		p.SubjectType = "user"
-	}
-	if p.Role == "" {
-		p.Role = "member"
-	}
-	if p.Status == "" {
-		p.Status = "active"
-	}
-	if p.NotificationLevel == "" {
-		p.NotificationLevel = "all"
+	if err := normalizeParticipantFields(&p); err != nil {
+		return nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1235,11 +1265,16 @@ func (m *MemoryStore) GetUnreadCount(_ context.Context, conversationID, userID s
 }
 
 func (m *MemoryStore) UnreadSummary(_ context.Context, orgID, userID, spaceSlug string) (*UnreadSummary, error) {
+	orgID = strings.TrimSpace(orgID)
+	userID = strings.TrimSpace(userID)
+	if orgID == "" || userID == "" {
+		return &UnreadSummary{Conversations: []UnreadSummaryItem{}}, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := &UnreadSummary{Conversations: make([]UnreadSummaryItem, 0)}
 	for _, c := range m.conversations {
-		if orgID != "" && c.OrgID != "" && c.OrgID != orgID {
+		if c.OrgID != orgID {
 			continue
 		}
 		if spaceSlug != "" && c.SpaceSlug != spaceSlug {
@@ -1343,11 +1378,15 @@ func (m *MemoryStore) GetAgentProfileBySlug(_ context.Context, orgID, slug strin
 }
 
 func (m *MemoryStore) ListAgentProfiles(_ context.Context, orgID, spaceSlug string) ([]AgentProfile, error) {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return []AgentProfile{}, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]AgentProfile, 0, len(m.agents))
 	for _, a := range m.agents {
-		if orgID != "" && a.OrgID != "" && a.OrgID != orgID {
+		if a.OrgID != orgID {
 			continue
 		}
 		if spaceSlug != "" && a.SpaceSlug != "" && a.SpaceSlug != spaceSlug {
@@ -1374,15 +1413,22 @@ func (m *MemoryStore) DeleteAgentProfile(_ context.Context, orgID, id string) er
 }
 
 func (m *MemoryStore) SearchConversations(ctx context.Context, query string, spaceSlugs []string, limit int) ([]Conversation, error) {
-	return m.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
+	return m.searchConversationsInternal(ConversationSearchFilter{
 		Query:      query,
 		SpaceSlugs: spaceSlugs,
 		IsOrgAdmin: true,
 		Limit:      limit,
-	})
+	}, true)
 }
 
 func (m *MemoryStore) SearchConversationsAuthorized(_ context.Context, filter ConversationSearchFilter) ([]Conversation, error) {
+	if strings.TrimSpace(filter.OrgID) == "" {
+		return []Conversation{}, nil
+	}
+	return m.searchConversationsInternal(filter, false)
+}
+
+func (m *MemoryStore) searchConversationsInternal(filter ConversationSearchFilter, allowUnscopedOrg bool) ([]Conversation, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
@@ -1390,7 +1436,10 @@ func (m *MemoryStore) SearchConversationsAuthorized(_ context.Context, filter Co
 	allowedKeys := toStringSet(filter.AllowedSpaceKeys)
 	out := make([]Conversation, 0)
 	for _, c := range m.conversations {
-		if filter.OrgID != "" && c.OrgID != "" && c.OrgID != filter.OrgID {
+		if !allowUnscopedOrg && c.OrgID != strings.TrimSpace(filter.OrgID) {
+			continue
+		}
+		if allowUnscopedOrg && filter.OrgID != "" && c.OrgID != "" && c.OrgID != filter.OrgID {
 			continue
 		}
 		if len(requestedSpaces) > 0 {

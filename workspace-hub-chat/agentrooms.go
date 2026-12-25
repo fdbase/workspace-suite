@@ -1168,6 +1168,9 @@ func (p *Plugin) ImportHistory(ctx context.Context, principal extsdk.Principal, 
 			return nil, err
 		}
 	} else {
+		if strings.TrimSpace(principal.OrgID) == "" {
+			return nil, ErrForbidden
+		}
 		spaceSlug := strings.TrimSpace(req.SpaceSlug)
 		if spaceSlug == "" {
 			spaceSlug = strings.TrimSpace(principal.SpaceSlug)

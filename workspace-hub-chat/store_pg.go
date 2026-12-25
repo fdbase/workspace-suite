@@ -676,17 +676,8 @@ func (s *PGStore) UpsertParticipant(ctx context.Context, p Participant) (*Partic
 	if !suitekit.IsUUID(p.ConversationID) || !suitekit.IsUUID(p.SubjectID) {
 		return nil, fmt.Errorf("%w: valid UUID conversation_id and subject_id are required", ErrInvalidInput)
 	}
-	if p.SubjectType == "" {
-		p.SubjectType = "user"
-	}
-	if p.Role == "" {
-		p.Role = "member"
-	}
-	if p.Status == "" {
-		p.Status = "active"
-	}
-	if p.NotificationLevel == "" {
-		p.NotificationLevel = "all"
+	if err := normalizeParticipantFields(&p); err != nil {
+		return nil, err
 	}
 	const q = `
 INSERT INTO app_workspace_hub_chat.conversation_participants
@@ -1329,11 +1320,10 @@ WHERE c.id = $1::uuid`
 }
 
 func (s *PGStore) UnreadSummary(ctx context.Context, orgID, userID, spaceSlug string) (*UnreadSummary, error) {
-	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
+	orgID = strings.TrimSpace(orgID)
+	userID = strings.TrimSpace(userID)
+	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(userID) {
 		return &UnreadSummary{Conversations: []UnreadSummaryItem{}}, nil
-	}
-	if !suitekit.IsUUID(strings.TrimSpace(orgID)) {
-		orgID = ""
 	}
 	spaceSlugExpr := "''::text"
 	spaceFilter := "true"
@@ -1347,7 +1337,7 @@ SELECT c.id::text, %s, c.title, c.last_seq, COALESCE(p.last_read_seq, 0),
 FROM app_workspace_hub_chat.conversations c
 LEFT JOIN app_workspace_hub_chat.conversation_participants p
   ON p.conversation_id = c.id AND p.subject_type = 'user' AND p.subject_id = $2::uuid
-WHERE ($1 = '' OR c.org_id = NULLIF($1, '')::uuid)
+WHERE c.org_id = $1::uuid
   AND %s
   AND (
     c.visibility = 'space'
@@ -1537,8 +1527,9 @@ LIMIT 1`, s.agentProfileSpaceSlugExpr(), s.agentProfileBillingModeExpr())
 }
 
 func (s *PGStore) ListAgentProfiles(ctx context.Context, orgID, spaceSlug string) ([]AgentProfile, error) {
-	if orgID != "" && !suitekit.IsUUID(orgID) {
-		return nil, nil
+	orgID = strings.TrimSpace(orgID)
+	if !suitekit.IsUUID(orgID) {
+		return []AgentProfile{}, nil
 	}
 	var (
 		rows pgx.Rows
@@ -1551,7 +1542,7 @@ SELECT id::text, org_id::text, COALESCE(space_id::text, ''), space_slug, slug, n
        capabilities, tool_scope, default_policy, node_selector,
        status, COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_hub_chat.agent_profiles
-WHERE ($1 = '' OR org_id = NULLIF($1, '')::uuid)
+WHERE org_id = $1::uuid
   AND ($2 = '' OR space_slug = '' OR space_slug = $2)
 ORDER BY slug ASC`, s.agentProfileBillingModeExpr())
 		rows, err = s.pool.Query(ctx, q, orgID, spaceSlug)
@@ -1562,7 +1553,7 @@ SELECT id::text, org_id::text, COALESCE(space_id::text, ''), ''::text, slug, nam
        capabilities, tool_scope, default_policy, node_selector,
        status, COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_hub_chat.agent_profiles
-WHERE ($1 = '' OR org_id = NULLIF($1, '')::uuid)
+WHERE org_id = $1::uuid
 ORDER BY slug ASC`, s.agentProfileBillingModeExpr())
 		rows, err = s.pool.Query(ctx, q, orgID)
 	}
@@ -1599,16 +1590,30 @@ WHERE org_id = $1::uuid AND id = $2::uuid`, orgID, id)
 
 // --- Search (uses search_tokens TSVECTOR and pushes authorization BEFORE LIMIT) ---
 
+func escapeILIKE(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 func (s *PGStore) SearchConversations(ctx context.Context, query string, spaceSlugs []string, limit int) ([]Conversation, error) {
-	return s.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
+	return s.searchConversationsSQL(ctx, ConversationSearchFilter{
 		Query:      query,
 		SpaceSlugs: spaceSlugs,
 		IsOrgAdmin: true,
 		Limit:      limit,
-	})
+	}, true)
 }
 
 func (s *PGStore) SearchConversationsAuthorized(ctx context.Context, filter ConversationSearchFilter) ([]Conversation, error) {
+	if !suitekit.IsUUID(strings.TrimSpace(filter.OrgID)) {
+		return []Conversation{}, nil
+	}
+	return s.searchConversationsSQL(ctx, filter, false)
+}
+
+func (s *PGStore) searchConversationsSQL(ctx context.Context, filter ConversationSearchFilter, allowUnscopedOrg bool) ([]Conversation, error) {
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 20
@@ -1621,9 +1626,17 @@ func (s *PGStore) SearchConversationsAuthorized(ctx context.Context, filter Conv
 		args  = []any{}
 		argN  = 1
 	)
-	if orgID := strings.TrimSpace(filter.OrgID); orgID != "" {
+	if !allowUnscopedOrg {
+		orgID := strings.TrimSpace(filter.OrgID)
 		if !suitekit.IsUUID(orgID) {
-			return nil, nil
+			return []Conversation{}, nil
+		}
+		conds = append(conds, fmt.Sprintf("c.org_id = $%d::uuid", argN))
+		args = append(args, orgID)
+		argN++
+	} else if orgID := strings.TrimSpace(filter.OrgID); orgID != "" {
+		if !suitekit.IsUUID(orgID) {
+			return []Conversation{}, nil
 		}
 		conds = append(conds, fmt.Sprintf("c.org_id = $%d::uuid", argN))
 		args = append(args, orgID)
@@ -1636,7 +1649,7 @@ func (s *PGStore) SearchConversationsAuthorized(ctx context.Context, filter Conv
 	}
 	if filter.RestrictSpaces && !filter.IsOrgAdmin {
 		if len(filter.AllowedSpaceKeys) == 0 {
-			return nil, nil
+			return []Conversation{}, nil
 		}
 		if s.conversationsHasSpaceSlug {
 			conds = append(conds, fmt.Sprintf("(c.space_slug = ANY($%d::text[]) OR c.space_id::text = ANY($%d::text[]))", argN, argN))
@@ -1669,9 +1682,10 @@ func (s *PGStore) SearchConversationsAuthorized(ctx context.Context, filter Conv
 	}
 
 	if q := strings.TrimSpace(filter.Query); q != "" {
+		escaped := escapeILIKE(q)
 		conds = append(conds, fmt.Sprintf(`(
-			c.title ILIKE '%%' || $%d || '%%'
-			OR c.topic ILIKE '%%' || $%d || '%%'
+			c.title ILIKE '%%' || $%d || '%%' ESCAPE '\'
+			OR c.topic ILIKE '%%' || $%d || '%%' ESCAPE '\'
 			OR EXISTS (
 				SELECT 1
 				FROM app_workspace_hub_chat.conversation_messages m
@@ -1680,12 +1694,12 @@ func (s *PGStore) SearchConversationsAuthorized(ctx context.Context, filter Conv
 				  AND m.status <> 'redacted'
 				  AND (
 				    m.search_tokens @@ plainto_tsquery('simple', $%d)
-				    OR m.content_md ILIKE '%%' || $%d || '%%'
+				    OR m.content_md ILIKE '%%' || $%d || '%%' ESCAPE '\'
 				  )
 			)
-		)`, argN, argN, argN, argN))
-		args = append(args, q)
-		argN++
+		)`, argN, argN, argN+1, argN))
+		args = append(args, escaped, q)
+		argN += 2
 	}
 
 	args = append(args, limit)

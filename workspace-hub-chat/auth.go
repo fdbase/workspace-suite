@@ -96,15 +96,39 @@ func isReadSpaceRole(role string) bool {
 	}
 }
 
+func publicChannelSpaceID(p extsdk.Principal) string {
+	if raw, ok := p.Attr("public_space_id"); ok {
+		if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	if strings.HasPrefix(p.UserID, "space:") {
+		return strings.TrimSpace(strings.TrimPrefix(p.UserID, "space:"))
+	}
+	return ""
+}
+
 // authorizeSpace enforces Principal authentication, role/scope write gating, and SpaceACL checks.
 func authorizeSpace(p extsdk.Principal, spaceID, spaceSlug string, needWrite bool) error {
 	if err := requireAuthenticated(p); err != nil {
 		return err
 	}
-	if needWrite {
-		if p.IsPublicChannelPrincipal() {
+	if p.IsPublicChannelPrincipal() {
+		if needWrite {
 			return ErrForbidden
 		}
+		pubSpace := publicChannelSpaceID(p)
+		if pubSpace == "" {
+			return ErrForbidden
+		}
+		sid := strings.TrimSpace(spaceID)
+		sslug := strings.TrimSpace(spaceSlug)
+		if (sid != "" && sid == pubSpace) || (sslug != "" && sslug == pubSpace) {
+			return nil
+		}
+		return ErrForbidden
+	}
+	if needWrite {
 		if len(p.Scopes) > 0 && !p.HasScope("space:write") && !p.HasScope("write") && !p.HasScope("*") {
 			return ErrForbidden
 		}
@@ -186,6 +210,13 @@ func authorizeSpace(p extsdk.Principal, spaceID, spaceSlug string, needWrite boo
 // allowedSpaceSlugsForPrincipal extracts explicitly allowed space keys if the principal is restricted.
 // Returns (restricted=false, nil) when the principal is an org admin or carries no explicit space filter.
 func allowedSpaceKeysForPrincipal(p extsdk.Principal) (bool, []string) {
+	if p.IsPublicChannelPrincipal() {
+		pubSpace := publicChannelSpaceID(p)
+		if pubSpace == "" {
+			return true, nil
+		}
+		return true, []string{pubSpace}
+	}
 	if isOrgAdmin(p) {
 		return false, nil
 	}
@@ -306,10 +337,20 @@ func (p *Plugin) authorizeMessageMutate(ctx context.Context, principal extsdk.Pr
 	if err := authorizeSpace(principal, conv.SpaceID, conv.SpaceSlug, true); err != nil {
 		return err
 	}
+	if strings.EqualFold(conv.Status, "archived") {
+		return ErrArchived
+	}
 	if msg != nil && strings.EqualFold(msg.SenderType, "user") && strings.TrimSpace(msg.SenderID) != "" && msg.SenderID == principal.UserID {
 		return nil
 	}
 	return p.authorizeConversationManage(ctx, principal, conv)
+}
+
+func isOwnerOrOrgAdmin(principal extsdk.Principal, conv *Conversation) bool {
+	if isOrgAdmin(principal) {
+		return true
+	}
+	return conv != nil && strings.TrimSpace(conv.OwnerID) != "" && conv.OwnerID == principal.UserID
 }
 
 func authorizeAgentProfile(principal extsdk.Principal, prof *AgentProfile, needWrite bool) error {
