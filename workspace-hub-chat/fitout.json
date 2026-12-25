@@ -1,0 +1,11 @@
+{
+  "schema_version": "fdbase.fitout/v1",
+  "slug": "workspace-hub-chat",
+  "version": "0.9.0",
+  "name": {
+    "en": "Workspace Hub Chat",
+    "zh-CN": "协作频道与编排室"
+  },
+  "storage_isolation": "app_schema",
+  "schema_name": "app_workspace_hub_chat"
+}

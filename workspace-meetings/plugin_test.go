@@ -12,6 +12,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/workspace-suite/pkg/suitekit"
 )
 
 func TestMeetingsManifestAndSchemaIsolation(t *testing.T) {
@@ -33,6 +34,76 @@ func TestMeetingsManifestAndSchemaIsolation(t *testing.T) {
 		if strings.Contains(embeddedMigrationSQL, forbiddenFK) {
 			t.Fatalf("migration contains forbidden cross-public FK %q", forbiddenFK)
 		}
+	}
+	if !strings.Contains(embeddedMigrationSQL, "'audio'") {
+		t.Fatalf("0001_init.sql meeting_attachments CHECK must allow 'audio' to match UI app.js")
+	}
+}
+
+func TestMeetingsAudioAttachmentKindAlignment(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{TicketSecret: "unit-test-ticket-secret"})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	principal := extsdk.Principal{UserID: suitekit.NewUUID(), OrgID: suitekit.NewUUID(), Role: extsdk.RoleMember}
+	mt, err := p.Store().CreateMeeting(ctx, Meeting{
+		OrgID:     principal.OrgID,
+		SpaceID:   suitekit.NewUUID(),
+		SpaceSlug: "product",
+		Title:     "Audio Upload Sync",
+	})
+	if err != nil {
+		t.Fatalf("CreateMeeting: %v", err)
+	}
+
+	// Matches workspace-meetings/ui/app.js:304 payload
+	body, _ := json.Marshal(map[string]any{
+		"filename":   "standup.mp3",
+		"mime_type":  "audio/mpeg",
+		"size_bytes": 4096,
+		"kind":       "audio",
+	})
+	res, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: principal,
+		Method:    http.MethodPost,
+		Path:      "/meetings/" + mt.ID + "/attachments",
+		Body:      body,
+	})
+	if err != nil || res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST attachment kind=audio failed: err=%v res=%+v", err, res)
+	}
+	var created MeetingAttachment
+	if err := json.Unmarshal(res.Body, &created); err != nil {
+		t.Fatalf("unmarshal attachment: %v", err)
+	}
+	if created.Kind != "audio" {
+		t.Fatalf("expected kind=audio, got %q", created.Kind)
+	}
+
+	// Unsupported attachment kind must return 400 instead of leaking PG 23514.
+	badBody, _ := json.Marshal(map[string]any{
+		"filename": "payload.exe",
+		"kind":     "executable",
+	})
+	badRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: principal,
+		Method:    http.MethodPost,
+		Path:      "/meetings/" + mt.ID + "/attachments",
+		Body:      badBody,
+	})
+	if err != nil || badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid attachment kind, got err=%v res=%+v", err, badRes)
+	}
+
+	// Legacy adopted table CHECK constraint fallback: audio degrades cleanly to document.
+	if got, err := normalizeAttachmentKind("audio", false); err != nil || got != "document" {
+		t.Fatalf("expected adopted fallback audio->document, got %q err=%v", got, err)
+	}
+	if got, err := normalizeAttachmentKind("audio", true); err != nil || got != "audio" {
+		t.Fatalf("expected fresh audio->audio, got %q err=%v", got, err)
 	}
 }
 
@@ -172,5 +243,58 @@ func TestMeetingsScopedTicketAudioContractAndNotes(t *testing.T) {
 func TestMeetingsRejectsCloudMetadataVFSURL(t *testing.T) {
 	if _, err := NewPlugin(Config{VFSBaseURL: "http://169.254.169.254"}); err == nil {
 		t.Fatalf("expected metadata vfs_base_url to be rejected")
+	}
+}
+
+func TestMeetingsStaticUICSPAndAPIProxyContract(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{TicketSecret: "unit-test-secret"})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	htmlRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-meetings/index.html",
+	})
+	if err != nil || htmlRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /apps/workspace-meetings/index.html failed: err=%v res=%+v", err, htmlRes)
+	}
+	if htmlRes.Headers["Content-Security-Policy"] != suitekit.StaticAssetCSP {
+		t.Fatalf("unexpected CSP: %q", htmlRes.Headers["Content-Security-Policy"])
+	}
+	htmlBytes, err := suitekit.DecodeTransparentBody(htmlRes)
+	if err != nil {
+		t.Fatalf("decode HTML: %v", err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{`href="./tone.css"`, `src="./suite-bridge.js"`, `src="./app.js"`, `audio-player`, `action-list`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("meetings HTML missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"https://", "http://", "onclick="} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("meetings HTML violates zero-CDN / CSP rule (%q)", forbidden)
+		}
+	}
+
+	jsRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-meetings/app.js",
+	})
+	if err != nil || jsRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET app.js failed: err=%v res=%+v", err, jsRes)
+	}
+	jsBytes, _ := suitekit.DecodeTransparentBody(jsRes)
+	js := string(jsBytes)
+	for _, want := range []string{`createClient("workspace-meetings")`, `/action-items`, `/audio/ticket`, `/attachments`} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("meetings app.js missing %q", want)
+		}
+	}
+	if strings.Contains(js, "fetch(") {
+		t.Fatalf("meetings app.js must use MessageChannel api_proxy instead of direct fetch()")
 	}
 }

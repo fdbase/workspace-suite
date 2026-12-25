@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/workspace-suite/pkg/suitekit"
 	calendar "github.com/fdbase/workspace-suite/workspace-calendar"
 )
@@ -18,59 +19,58 @@ import (
 var Version = "0.9.0"
 
 func main() {
-	var (
-		healthProbeURL = flag.String("healthcheck-url", "", "optional one-shot HTTP GET probe URL for scratch container healthchecks")
-		transport      = flag.String("transport", suitekit.EnvOrDefault("FDBASE_WIRE_TRANSPORT", "reverse_ws"), "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint       = flag.String("endpoint", suitekit.EnvOrDefault("FDBASE_WIRE_ENDPOINT", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host wire v2 endpoint")
-		sockPath       = flag.String("socket", suitekit.EnvOrDefault("FDBASE_WIRE_SOCKET", ""), "host Unix Domain Socket path")
-		token          = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		heartbeat      = flag.Duration("heartbeat", suitekit.EnvDurationOrDefault("FDBASE_WIRE_HEARTBEAT", suitekit.DefaultHeartbeatInterval), "plugin.health heartbeat interval")
-		dbDSN          = flag.String("database-url", os.Getenv("DATABASE_URL"), "PostgreSQL DSN for app_workspace_calendar (uses in-memory store when blank)")
-		healthAddr     = flag.String("health-addr", suitekit.EnvOrDefault("WORKSPACE_HEALTH_ADDR", ""), "optional local HTTP address serving /healthz")
-	)
+	rtFlags := suitekit.RegisterRuntimeFlags(flag.CommandLine, string(extsdk.TransportUnixSocket), calendar.SchemaName)
 	flag.Parse()
 
-	if strings.TrimSpace(*healthProbeURL) != "" {
-		os.Exit(suitekit.RunHealthcheckProbe(strings.TrimSpace(*healthProbeURL)))
+	rtCfg, err := rtFlags.Resolve()
+	if err != nil {
+		slog.Error("invalid workspace-calendar runtime configuration", "error", err)
+		os.Exit(2)
+	}
+
+	if rtCfg.HealthProbeURL != "" {
+		os.Exit(suitekit.RunHealthcheckProbe(rtCfg.HealthProbeURL))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var store calendar.Store
-	if strings.TrimSpace(*dbDSN) != "" {
-		pgStore, err := calendar.NewPGStore(ctx, *dbDSN)
+	if rtCfg.UseMemoryStore {
+		slog.Warn("running workspace-calendar with ephemeral in-memory store (--memory)", "schema", calendar.SchemaName)
+		store = calendar.NewMemoryStore()
+	} else {
+		pgStore, err := calendar.NewPGStore(ctx, rtCfg.DatabaseURL)
 		if err != nil {
-			slog.Error("init workspace-calendar PGStore failed", "error", suitekit.ScrubSecrets(err.Error(), *token, *dbDSN))
+			slog.Error("init workspace-calendar PGStore failed", "error", suitekit.ScrubSecrets(err.Error(), rtCfg.Token, rtCfg.DatabaseURL))
 			os.Exit(1)
 		}
+		slog.Info("workspace-calendar connected to PostgreSQL", "schema", calendar.SchemaName, "dsn_source", rtCfg.DatabaseSource)
 		store = pgStore
-	} else {
-		store = calendar.NewMemoryStore()
 	}
 
 	plug, err := calendar.NewPlugin(calendar.Config{
 		Slug:              calendar.DefaultSlug,
 		Version:           Version,
-		Transport:         *transport,
-		Endpoint:          *endpoint,
-		SocketPath:        *sockPath,
-		Token:             *token,
-		HeartbeatInterval: *heartbeat,
+		Transport:         rtCfg.Transport,
+		Endpoint:          rtCfg.Endpoint,
+		SocketPath:        rtCfg.SocketPath,
+		Token:             rtCfg.Token,
+		HeartbeatInterval: rtCfg.HeartbeatInterval,
 		Store:             store,
 	})
 	if err != nil {
-		slog.Error("init workspace-calendar failed", "error", suitekit.ScrubSecrets(err.Error(), *token, *dbDSN))
+		slog.Error("init workspace-calendar failed", "error", suitekit.ScrubSecrets(err.Error(), rtCfg.Token, rtCfg.DatabaseURL))
 		os.Exit(1)
 	}
 	defer plug.Close()
 
-	if strings.TrimSpace(*healthAddr) != "" {
-		suitekit.StartHealthServer(ctx, strings.TrimSpace(*healthAddr), plug.Health)
+	if strings.TrimSpace(rtCfg.HealthAddr) != "" {
+		suitekit.StartHealthServer(ctx, strings.TrimSpace(rtCfg.HealthAddr), plug.Health)
 	}
 
 	if err := plug.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("workspace-calendar exited with error", "error", suitekit.ScrubSecrets(err.Error(), *token, *dbDSN))
+		slog.Error("workspace-calendar exited with error", "error", suitekit.ScrubSecrets(err.Error(), rtCfg.Token, rtCfg.DatabaseURL))
 		os.Exit(1)
 	}
 }

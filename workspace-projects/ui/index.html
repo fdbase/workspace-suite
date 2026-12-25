@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workspace Projects — FDBase</title>
+  <link rel="stylesheet" href="./tone.css">
+</head>
+<body>
+  <div class="tone-app" id="app" data-plugin="workspace-projects">
+    <header class="tone-topbar">
+      <div class="tone-title-group">
+        <h1 class="tone-title" id="app-title">Projects</h1>
+        <span class="tone-subtitle" id="space-badge"></span>
+      </div>
+      <div class="tone-actions">
+        <button type="button" class="tone-btn tone-btn-primary" id="btn-new-project">New Project</button>
+      </div>
+    </header>
+
+    <div class="tone-shell">
+      <aside class="tone-sidebar" aria-label="Project List">
+        <div class="tone-section-label">
+          <span id="lbl-projects">Projects</span>
+          <span class="tone-badge" id="project-count">0</span>
+        </div>
+        <div class="tone-list" id="project-list"></div>
+      </aside>
+
+      <main class="tone-main">
+        <div id="status-banner" class="tone-banner tone-hidden" role="status"></div>
+
+        <form id="project-form" class="tone-panel tone-hidden" novalidate>
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-create-proj">Create Project</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-proj">Close</button>
+          </div>
+          <div class="tone-form-grid">
+            <div class="tone-field">
+              <label class="tone-label" for="proj-name" id="lbl-proj-name">Name</label>
+              <input class="tone-input" id="proj-name" type="text" required placeholder="Q1 Platform Rollout">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="proj-vis" id="lbl-proj-vis">Visibility</label>
+              <select class="tone-select" id="proj-vis">
+                <option value="space">space</option>
+                <option value="private">private</option>
+              </select>
+            </div>
+          </div>
+          <div class="tone-field">
+            <label class="tone-label" for="proj-brief" id="lbl-proj-brief">Project Brief (Markdown)</label>
+            <textarea class="tone-textarea" id="proj-brief" placeholder="Goals, scope, and constraints..."></textarea>
+          </div>
+          <div class="tone-inline">
+            <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-proj">Create Project</button>
+          </div>
+        </form>
+
+        <div id="project-empty" class="tone-empty">Select or create a project to manage members, polymorphic fdb:// links, and governed project memory.</div>
+
+        <div id="project-detail" class="tone-stack tone-hidden">
+          <section class="tone-panel">
+            <div class="tone-panel-header">
+              <div>
+                <h2 class="tone-panel-title" id="detail-name"></h2>
+                <span class="tone-item-meta" id="detail-meta"></span>
+              </div>
+              <div class="tone-tabs" role="tablist" aria-label="Project sections">
+                <button type="button" class="tone-tab" data-proj-tab="memory" role="tab" aria-selected="true">Memory Approval</button>
+                <button type="button" class="tone-tab" data-proj-tab="links" role="tab" aria-selected="false">Links</button>
+                <button type="button" class="tone-tab" data-proj-tab="members" role="tab" aria-selected="false">Members</button>
+                <button type="button" class="tone-tab" data-proj-tab="context" role="tab" aria-selected="false">Context Pack</button>
+              </div>
+            </div>
+            <p class="tone-item-meta" id="detail-brief"></p>
+          </section>
+
+          <section id="tab-memory" class="tone-panel" aria-label="Governed Project Memory">
+            <div class="tone-panel-header">
+              <h3 class="tone-panel-title" id="lbl-memory">Governed Memory &amp; Approvals</h3>
+              <span class="tone-badge" id="memory-count">0</span>
+            </div>
+            <form id="memory-form" class="tone-stack" novalidate>
+              <div class="tone-form-grid">
+                <div class="tone-field">
+                  <label class="tone-label" for="mem-title" id="lbl-mem-title">Title</label>
+                  <input class="tone-input" id="mem-title" type="text" required placeholder="ADR-0006 Schema Isolation">
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="mem-kind" id="lbl-mem-kind">Kind</label>
+                  <select class="tone-select" id="mem-kind">
+                    <option value="decision">decision</option>
+                    <option value="fact">fact</option>
+                    <option value="constraint">constraint</option>
+                    <option value="glossary">glossary</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="mem-content" id="lbl-mem-content">Memory Content (Markdown)</label>
+                <textarea class="tone-textarea" id="mem-content" required placeholder="Proposed durable project memory..."></textarea>
+              </div>
+              <div class="tone-inline">
+                <button type="submit" class="tone-btn tone-btn-primary" id="btn-propose-mem">Propose Memory</button>
+              </div>
+            </form>
+            <hr class="tone-divider">
+            <div class="tone-stack" id="memory-list"></div>
+          </section>
+
+          <section id="tab-links" class="tone-panel tone-hidden" aria-label="Polymorphic Links">
+            <div class="tone-panel-header">
+              <h3 class="tone-panel-title" id="lbl-links">Polymorphic Resource Links</h3>
+              <span class="tone-badge" id="link-count">0</span>
+            </div>
+            <form id="link-form" class="tone-form-grid" novalidate>
+              <input class="tone-input" id="link-uri" type="text" required placeholder="fdb://space/kb/doc/spec">
+              <input class="tone-input" id="link-rel" type="text" value="reference" placeholder="relation">
+              <input class="tone-input" id="link-note" type="text" placeholder="Note (optional)">
+              <button type="submit" class="tone-btn tone-btn-primary" id="btn-add-link">Add Link</button>
+            </form>
+            <div class="tone-stack" id="link-list"></div>
+          </section>
+
+          <section id="tab-members" class="tone-panel tone-hidden" aria-label="Project Members">
+            <div class="tone-panel-header">
+              <h3 class="tone-panel-title" id="lbl-members">Members</h3>
+              <span class="tone-badge" id="member-count">0</span>
+            </div>
+            <form id="member-form" class="tone-form-grid" novalidate>
+              <input class="tone-input" id="member-uid" type="text" required placeholder="User ID">
+              <select class="tone-select" id="member-role">
+                <option value="editor">editor</option>
+                <option value="viewer">viewer</option>
+                <option value="owner">owner</option>
+              </select>
+              <button type="submit" class="tone-btn tone-btn-primary" id="btn-add-member">Add Member</button>
+            </form>
+            <div class="tone-stack" id="member-list"></div>
+          </section>
+
+          <section id="tab-context" class="tone-panel tone-hidden" aria-label="AI Context Pack">
+            <div class="tone-panel-header">
+              <h3 class="tone-panel-title" id="lbl-context">Token-Budgeted AI Context Pack</h3>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-context">Refresh</button>
+            </div>
+            <pre class="tone-code-block" id="context-output"></pre>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script defer src="./suite-bridge.js"></script>
+  <script defer src="./app.js"></script>
+</body>
+</html>

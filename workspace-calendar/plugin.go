@@ -2,7 +2,7 @@ package calendar
 
 import (
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +20,9 @@ var embeddedManifest []byte
 
 //go:embed migrations/0001_init.sql
 var embeddedMigrationSQL string
+
+//go:embed ui/*
+var embeddedUIAssets embed.FS
 
 const (
 	DefaultSlug = "workspace-calendar"
@@ -73,6 +76,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Store = NewMemoryStore()
 	}
 
+	suitekit.NormalizePluginTransport(&cfg.Transport, &cfg.Endpoint, &cfg.SocketPath, m.Runtime.Transport)
 	mCopy := suitekit.ApplyRuntimeOverrides(m, cfg.Slug, cfg.Version, cfg.Transport, cfg.Endpoint)
 	p := &Plugin{
 		cfg:      cfg,
@@ -100,12 +104,14 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			wireclient.MethodResourceResolve,
 			wireclient.MethodEventDeliver,
 			wireclient.MethodHTTPInvoke,
+			suitekit.CapabilityHTTPAssets,
+			suitekit.CapabilityUIAssets,
 			wireclient.MethodPluginHealth,
 		},
 		SearchProvider:    DefaultSlug,
 		ResourceProviders: []string{DefaultSlug},
 		Reconnect:         true,
-		Dialer:            cfg.Dialer,
+		Dialer:            suitekit.WrapTransparentDialer(cfg.Transport, cfg.Endpoint, cfg.SocketPath, cfg.Token, cfg.Dialer),
 	})
 
 	p.client.HandleHealth(p.Health).
@@ -532,8 +538,12 @@ func escapeICSText(s string) string {
 	return repl.Replace(s)
 }
 
-// HandleHTTP serves ext/wire v2 http.invoke routes for workspace-calendar.
+// HandleHTTP serves ext/wire v2 http.invoke routes for workspace-calendar,
+// including read-only embedded Tone UI v1.3 assets under /apps/<slug>/*.
 func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+	if res, ok := suitekit.ServeStaticAsset(p.cfg.Slug, embeddedUIAssets, req); ok {
+		return res, nil
+	}
 	segs := suitekit.PathSegments(req.Path)
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 
@@ -570,15 +580,9 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 		if err != nil {
 			return mapCalendarStoreErr(err), nil
 		}
-		raw, _ := json.Marshal(ics)
-		return wireclient.HTTPInvokeResult{
-			StatusCode: http.StatusOK,
-			Headers: map[string]string{
-				"Content-Type":        "text/calendar; charset=utf-8",
-				"Content-Disposition": fmt.Sprintf("attachment; filename=\"%s.ics\"", segs[1]),
-			},
-			Body: raw,
-		}, nil
+		return suitekit.TextResponse(http.StatusOK, "text/calendar; charset=utf-8", map[string]string{
+			"Content-Disposition": fmt.Sprintf("attachment; filename=\"%s.ics\"", segs[1]),
+		}, ics), nil
 	}
 
 	if len(segs) == 1 && segs[0] == "events" {

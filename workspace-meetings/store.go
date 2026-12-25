@@ -246,9 +246,11 @@ func (m *MemoryStore) AddAttachment(_ context.Context, att MeetingAttachment) (*
 	if att.SpaceID == "" {
 		att.SpaceID = mt.SpaceID
 	}
-	if att.Kind == "" {
-		att.Kind = "document"
+	kind, err := normalizeAttachmentKind(att.Kind, true)
+	if err != nil {
+		return nil, err
 	}
+	att.Kind = kind
 	if att.ParseStatus == "" {
 		att.ParseStatus = "ready"
 	}
@@ -373,18 +375,67 @@ func normalizeActionItems(items []ActionItem) []ActionItem {
 	return out
 }
 
-// PGStore persists workspace-meetings strictly inside app_workspace_meetings.*.
-type PGStore struct {
-	pool *pgxpool.Pool
+func normalizeAttachmentKind(kind string, allowAudio bool) (string, error) {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "" {
+		return "document", nil
+	}
+	switch k {
+	case "document", "transcript", "slides", "notes":
+		return k, nil
+	case "audio":
+		if allowAudio {
+			return "audio", nil
+		}
+		return "document", nil
+	default:
+		return "", fmt.Errorf("%w: unsupported attachment kind %q", ErrInvalidInput, kind)
+	}
 }
 
-// NewPGStore opens a pgxpool.Pool and applies app_workspace_meetings migration SQL.
+// PGStore persists workspace-meetings strictly inside app_workspace_meetings.*.
+type PGStore struct {
+	pool                  *pgxpool.Pool
+	meetingsHasSpaceSlug  bool
+	rulesHasSpaceSlug     bool
+	attachmentsAllowAudio bool
+}
+
+// NewPGStore opens a pgxpool.Pool, applies app_workspace_meetings migration SQL (tolerating
+// non-owner DDL on tables adopted via migrate-adopt-external), and inspects actual columns
+// and attachment CHECK constraints for full fresh + legacy adopted compatibility.
 func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 	pool, err := suitekit.OpenPGPool(ctx, dsn, SchemaName, embeddedMigrationSQL)
 	if err != nil {
 		return nil, err
 	}
-	return &PGStore{pool: pool}, nil
+	cols, err := suitekit.InspectSchemaColumns(ctx, pool, SchemaName)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	allowAudio, err := suitekit.TableCheckConstraintAllows(ctx, pool, SchemaName, "meeting_attachments", "kind", "audio")
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return newPGStoreWithMetadata(pool, cols, allowAudio), nil
+}
+
+func newPGStoreWithMetadata(pool *pgxpool.Pool, cols suitekit.SchemaColumns, allowAudio bool) *PGStore {
+	return &PGStore{
+		pool:                  pool,
+		meetingsHasSpaceSlug:  cols.Has("meetings", "space_slug"),
+		rulesHasSpaceSlug:     cols.Has("meeting_rules", "space_slug"),
+		attachmentsAllowAudio: allowAudio,
+	}
+}
+
+func (s *PGStore) meetingSpaceSlugExpr() string {
+	if s.meetingsHasSpaceSlug {
+		return "space_slug"
+	}
+	return "''::text"
 }
 
 func (s *PGStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
@@ -422,30 +473,49 @@ func (s *PGStore) CreateMeeting(ctx context.Context, mt Meeting) (*Meeting, erro
 	mt.ActionItems = normalizeActionItems(mt.ActionItems)
 	itemsJSON, _ := json.Marshal(mt.ActionItems)
 
-	const q = `
+	var err error
+	if s.meetingsHasSpaceSlug {
+		const q = `
 INSERT INTO app_workspace_meetings.meetings
   (id, org_id, space_id, space_slug, title, source, status, audio_filename, audio_mime_type, audio_size_bytes,
    transcript_md, user_notes_md, enhanced_md, action_items, template_key, consent_mode, retention_policy, duration_sec, created_by)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NULLIF($19,'')::uuid)
 RETURNING created_at, updated_at`
-	if err := s.pool.QueryRow(ctx, q,
-		mt.ID, mt.OrgID, mt.SpaceID, mt.SpaceSlug, mt.Title, mt.Source, mt.Status,
-		mt.AudioFilename, mt.AudioMimeType, mt.AudioSizeBytes, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD,
-		itemsJSON, mt.TemplateKey, mt.ConsentMode, mt.RetentionPolicy, mt.DurationSec, mt.CreatedBy,
-	).Scan(&mt.CreatedAt, &mt.UpdatedAt); err != nil {
+		err = s.pool.QueryRow(ctx, q,
+			mt.ID, mt.OrgID, mt.SpaceID, mt.SpaceSlug, mt.Title, mt.Source, mt.Status,
+			mt.AudioFilename, mt.AudioMimeType, mt.AudioSizeBytes, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD,
+			itemsJSON, mt.TemplateKey, mt.ConsentMode, mt.RetentionPolicy, mt.DurationSec, mt.CreatedBy,
+		).Scan(&mt.CreatedAt, &mt.UpdatedAt)
+	} else {
+		const q = `
+INSERT INTO app_workspace_meetings.meetings
+  (id, org_id, space_id, title, source, status, audio_filename, audio_mime_type, audio_size_bytes,
+   transcript_md, user_notes_md, enhanced_md, action_items, template_key, consent_mode, retention_policy, duration_sec, created_by)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,NULLIF($18,'')::uuid)
+RETURNING created_at, updated_at`
+		err = s.pool.QueryRow(ctx, q,
+			mt.ID, mt.OrgID, mt.SpaceID, mt.Title, mt.Source, mt.Status,
+			mt.AudioFilename, mt.AudioMimeType, mt.AudioSizeBytes, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD,
+			itemsJSON, mt.TemplateKey, mt.ConsentMode, mt.RetentionPolicy, mt.DurationSec, mt.CreatedBy,
+		).Scan(&mt.CreatedAt, &mt.UpdatedAt)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("insert meeting: %w", err)
 	}
 	return &mt, nil
 }
 
 func (s *PGStore) GetMeeting(ctx context.Context, id string) (*Meeting, error) {
-	const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, title, source, status,
+	if !suitekit.IsUUID(id) {
+		return nil, ErrNotFound
+	}
+	q := fmt.Sprintf(`
+SELECT id::text, org_id::text, space_id::text, %s, title, source, status,
        audio_filename, audio_mime_type, audio_size_bytes, transcript_md, user_notes_md, enhanced_md,
        action_items, template_key, consent_mode, retention_policy, duration_sec,
        COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_meetings.meetings
-WHERE id = $1::uuid`
+WHERE id = $1::uuid`, s.meetingSpaceSlugExpr())
 	var mt Meeting
 	var itemsRaw []byte
 	err := s.pool.QueryRow(ctx, q, id).Scan(
@@ -468,7 +538,12 @@ func (s *PGStore) ListMeetings(ctx context.Context, spaceSlug string, limit int)
 	if limit <= 0 {
 		limit = 100
 	}
-	const q = `
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.meetingsHasSpaceSlug {
+		const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, title, source, status,
        audio_filename, audio_mime_type, audio_size_bytes, transcript_md, user_notes_md, enhanced_md,
        action_items, template_key, consent_mode, retention_policy, duration_sec,
@@ -477,7 +552,18 @@ FROM app_workspace_meetings.meetings
 WHERE ($1 = '' OR space_slug = $1)
 ORDER BY created_at DESC
 LIMIT $2`
-	rows, err := s.pool.Query(ctx, q, spaceSlug, limit)
+		rows, err = s.pool.Query(ctx, q, spaceSlug, limit)
+	} else {
+		const q = `
+SELECT id::text, org_id::text, space_id::text, ''::text, title, source, status,
+       audio_filename, audio_mime_type, audio_size_bytes, transcript_md, user_notes_md, enhanced_md,
+       action_items, template_key, consent_mode, retention_policy, duration_sec,
+       COALESCE(created_by::text, ''), created_at, updated_at
+FROM app_workspace_meetings.meetings
+ORDER BY created_at DESC
+LIMIT $1`
+		rows, err = s.pool.Query(ctx, q, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -529,6 +615,11 @@ func (s *PGStore) AddAttachment(ctx context.Context, att MeetingAttachment) (*Me
 	if att.MeetingID == "" || att.Filename == "" {
 		return nil, fmt.Errorf("%w: meeting_id and filename are required", ErrInvalidInput)
 	}
+	kind, err := normalizeAttachmentKind(att.Kind, s.attachmentsAllowAudio)
+	if err != nil {
+		return nil, err
+	}
+	att.Kind = kind
 	mt, err := s.GetMeeting(ctx, att.MeetingID)
 	if err != nil {
 		return nil, err
@@ -541,9 +632,6 @@ func (s *PGStore) AddAttachment(ctx context.Context, att MeetingAttachment) (*Me
 	}
 	if att.SpaceID == "" {
 		att.SpaceID = mt.SpaceID
-	}
-	if att.Kind == "" {
-		att.Kind = "document"
 	}
 	if att.ParseStatus == "" {
 		att.ParseStatus = "ready"
@@ -563,6 +651,9 @@ RETURNING created_at`
 }
 
 func (s *PGStore) ListAttachments(ctx context.Context, meetingID string) ([]MeetingAttachment, error) {
+	if !suitekit.IsUUID(meetingID) {
+		return []MeetingAttachment{}, nil
+	}
 	const q = `
 SELECT id::text, meeting_id::text, org_id::text, space_id::text, filename, mime_type, size_bytes,
        kind, parse_status, extracted_text, COALESCE(created_by::text, ''), created_at
@@ -605,26 +696,51 @@ func (s *PGStore) CreateRule(ctx context.Context, rule MeetingRule) (*MeetingRul
 	if rule.Kind != "template" && rule.Kind != "recipe" {
 		rule.Kind = "template"
 	}
-	const q = `
+	var err error
+	if s.rulesHasSpaceSlug {
+		const q = `
 INSERT INTO app_workspace_meetings.meeting_rules
   (id, org_id, space_id, space_slug, kind, name, prompt_template, auto_extract, enabled)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 RETURNING created_at, updated_at`
-	if err := s.pool.QueryRow(ctx, q,
-		rule.ID, rule.OrgID, rule.SpaceID, rule.SpaceSlug, rule.Kind, rule.Name, rule.PromptTemplate, rule.AutoExtract, rule.Enabled,
-	).Scan(&rule.CreatedAt, &rule.UpdatedAt); err != nil {
+		err = s.pool.QueryRow(ctx, q,
+			rule.ID, rule.OrgID, rule.SpaceID, rule.SpaceSlug, rule.Kind, rule.Name, rule.PromptTemplate, rule.AutoExtract, rule.Enabled,
+		).Scan(&rule.CreatedAt, &rule.UpdatedAt)
+	} else {
+		const q = `
+INSERT INTO app_workspace_meetings.meeting_rules
+  (id, org_id, space_id, kind, name, prompt_template, auto_extract, enabled)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+RETURNING created_at, updated_at`
+		err = s.pool.QueryRow(ctx, q,
+			rule.ID, rule.OrgID, rule.SpaceID, rule.Kind, rule.Name, rule.PromptTemplate, rule.AutoExtract, rule.Enabled,
+		).Scan(&rule.CreatedAt, &rule.UpdatedAt)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &rule, nil
 }
 
 func (s *PGStore) ListRules(ctx context.Context, spaceSlug string) ([]MeetingRule, error) {
-	const q = `
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.rulesHasSpaceSlug {
+		const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, kind, name, prompt_template, auto_extract, enabled, created_at, updated_at
 FROM app_workspace_meetings.meeting_rules
 WHERE ($1 = '' OR space_slug = $1)
 ORDER BY created_at DESC`
-	rows, err := s.pool.Query(ctx, q, spaceSlug)
+		rows, err = s.pool.Query(ctx, q, spaceSlug)
+	} else {
+		const q = `
+SELECT id::text, org_id::text, space_id::text, ''::text, kind, name, prompt_template, auto_extract, enabled, created_at, updated_at
+FROM app_workspace_meetings.meeting_rules
+ORDER BY created_at DESC`
+		rows, err = s.pool.Query(ctx, q)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -644,17 +760,37 @@ func (s *PGStore) SearchMeetings(ctx context.Context, query string, spaceSlugs [
 	if limit <= 0 {
 		limit = 20
 	}
-	const q = `
+	if spaceSlugs == nil {
+		spaceSlugs = []string{}
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.meetingsHasSpaceSlug {
+		const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, title, source, status,
        audio_filename, audio_mime_type, audio_size_bytes, transcript_md, user_notes_md, enhanced_md,
        action_items, template_key, consent_mode, retention_policy, duration_sec,
        COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_meetings.meetings
-WHERE (cardinality($1::text[]) = 0 OR space_slug = ANY($1::text[]))
+WHERE (COALESCE(cardinality($1::text[]), 0) = 0 OR space_slug = ANY($1::text[]))
   AND ($2 = '' OR to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $2))
 ORDER BY updated_at DESC
 LIMIT $3`
-	rows, err := s.pool.Query(ctx, q, spaceSlugs, query, limit)
+		rows, err = s.pool.Query(ctx, q, spaceSlugs, query, limit)
+	} else {
+		const q = `
+SELECT id::text, org_id::text, space_id::text, ''::text, title, source, status,
+       audio_filename, audio_mime_type, audio_size_bytes, transcript_md, user_notes_md, enhanced_md,
+       action_items, template_key, consent_mode, retention_policy, duration_sec,
+       COALESCE(created_by::text, ''), created_at, updated_at
+FROM app_workspace_meetings.meetings
+WHERE ($1 = '' OR to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $1))
+ORDER BY updated_at DESC
+LIMIT $2`
+		rows, err = s.pool.Query(ctx, q, query, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -663,15 +799,42 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
-	ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meetings WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-	if err != nil {
-		return 0, err
+	if !suitekit.IsUUID(spaceID) {
+		spaceID = ""
 	}
-	ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meeting_rules WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-	if err != nil {
-		return 0, err
+	spaceSlug = strings.TrimSpace(spaceSlug)
+	if spaceID == "" && spaceSlug == "" {
+		return 0, nil
 	}
-	return int(ct1.RowsAffected() + ct2.RowsAffected()), nil
+	var total int64
+	if s.meetingsHasSpaceSlug {
+		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meetings WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+		if err != nil {
+			return 0, err
+		}
+		total += ct1.RowsAffected()
+	} else if spaceID != "" {
+		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meetings WHERE space_id = $1::uuid`, spaceID)
+		if err != nil {
+			return 0, err
+		}
+		total += ct1.RowsAffected()
+	}
+
+	if s.rulesHasSpaceSlug {
+		ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meeting_rules WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+		if err != nil {
+			return 0, err
+		}
+		total += ct2.RowsAffected()
+	} else if spaceID != "" {
+		ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meeting_rules WHERE space_id = $1::uuid`, spaceID)
+		if err != nil {
+			return 0, err
+		}
+		total += ct2.RowsAffected()
+	}
+	return int(total), nil
 }
 
 func scanMeetings(rows pgx.Rows) ([]Meeting, error) {

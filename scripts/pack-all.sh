@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Deterministic per-arch Tier 2 .fdbpkg packager for FDBase Workspace Suite (ADR-0006 Plan B).
-# Enforces <= 50 MiB per-architecture bundles with embedded checksums.json and deterministic
-# tar metadata across macOS/Linux.
+# Enforces <= 50 MiB per-architecture bundles with flat checksums.json, fitout.json,
+# optional deterministic Ed25519 signature.ed25519, and deterministic tar metadata across macOS/Linux.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/dist"
@@ -11,16 +11,26 @@ VERSION="0.9.0"
 TARGETS="linux/amd64,linux/arm64,darwin/arm64"
 PLUGINS="all"
 MAX_TIER2_BYTES=$((50 * 1024 * 1024))
+SIGN_KEY_FILE="${FDBASE_SIGNING_KEY_FILE:-}"
+SIGN_KEY_B64="${FDBASE_SIGNING_KEY_B64:-}"
+SIGN_KEY_ID="${FDBASE_SIGNING_KEY_ID:-}"
+SIGNED_AT="${FDBASE_SIGNED_AT:-}"
+REQUIRE_SIGNATURE=0
 
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
-  --plugins <csv|all>   Plugins to package (default: all)
-                        Supported: workspace-calendar, workspace-meetings,
-                        workspace-projects, workspace-hub-chat
-  --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
-  --version <semver>    Package version without leading v (default: 0.9.0)
-  --out-dir <path>      Output directory (default: ./dist)
+  --plugins <csv|all>     Plugins to package (default: all)
+                          Supported: workspace-calendar, workspace-meetings,
+                          workspace-projects, workspace-hub-chat
+  --targets <csv>         OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
+  --version <semver>      Package version without leading v (default: 0.9.0)
+  --out-dir <path>        Output directory (default: ./dist)
+  --sign-key <path>       Ed25519 private key file (PKCS#8 PEM or base64; env: FDBASE_SIGNING_KEY_FILE)
+  --sign-key-b64 <b64>    Ed25519 private key base64 (env: FDBASE_SIGNING_KEY_B64)
+  --key-id <id>           Optional key_id override (env: FDBASE_SIGNING_KEY_ID)
+  --signed-at <rfc3339>   Optional RFC3339 signed_at timestamp (default: 1970-01-01T00:00:00Z for determinism)
+  --require-signature     Fail closed if no Ed25519 signing key is configured
 EOF
 }
 
@@ -30,6 +40,11 @@ while [[ $# -gt 0 ]]; do
     --targets) TARGETS="$2"; shift 2 ;;
     --version) VERSION="${2#v}"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --sign-key) SIGN_KEY_FILE="$2"; shift 2 ;;
+    --sign-key-b64) SIGN_KEY_B64="$2"; shift 2 ;;
+    --key-id) SIGN_KEY_ID="$2"; shift 2 ;;
+    --signed-at) SIGNED_AT="$2"; shift 2 ;;
+    --require-signature) REQUIRE_SIGNATURE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -44,6 +59,14 @@ ALL_PLUGINS=(
 
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "ERROR: invalid SemVer version '${VERSION}'" >&2
+  exit 2
+fi
+
+SIGN_ENABLED=0
+if [[ -n "${SIGN_KEY_FILE}" || -n "${SIGN_KEY_B64}" ]]; then
+  SIGN_ENABLED=1
+elif [[ "${REQUIRE_SIGNATURE}" -eq 1 ]]; then
+  echo "ERROR: --require-signature set, but neither --sign-key/--sign-key-b64 nor FDBASE_SIGNING_KEY_* was provided" >&2
   exit 2
 fi
 
@@ -71,6 +94,17 @@ mkdir -p "${OUT_DIR}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fdbase-workspace-pkg.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
+SIGNER_BIN=""
+if [[ "${SIGN_ENABLED}" -eq 1 ]]; then
+  SIGNER_BIN="${WORK_DIR}/bin/fdbpkg-sign"
+  mkdir -p "$(dirname "${SIGNER_BIN}")"
+  (
+    cd "${REPO_ROOT}"
+    GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}" \
+      go build -trimpath -buildvcs=false -o "${SIGNER_BIN}" ./cmd/fdbpkg-sign
+  )
+fi
+
 build_binary_once() {
   local pkg_path="$1"
   local bin_name="$2"
@@ -93,25 +127,21 @@ build_binary_once() {
   echo "${cached}"
 }
 
-pack_dir_deterministic() {
+write_checksums_json() {
   local stage_dir="$1"
-  local out_file="$2"
-  python3 - "$stage_dir" "$out_file" "$MAX_TIER2_BYTES" <<'PY'
-import gzip
+  python3 - "$stage_dir" <<'PY'
 import hashlib
 import json
 import os
 import sys
-import tarfile
 
-stage_dir, out_file, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
-
+stage_dir = sys.argv[1]
 files = []
 for root, _, filenames in os.walk(stage_dir):
     for name in filenames:
         full = os.path.join(root, name)
         rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
-        if rel == "checksums.json":
+        if rel in ("checksums.json", "signature.ed25519"):
             continue
         files.append((rel, full))
 files.sort(key=lambda x: x[0])
@@ -126,10 +156,50 @@ for rel, full in files:
 
 checksums_path = os.path.join(stage_dir, "checksums.json")
 with open(checksums_path, "w", encoding="utf-8") as f:
-    json.dump({"algorithm": "sha256", "files": checksums}, f, indent=2, sort_keys=True)
+    json.dump(checksums, f, indent=2, sort_keys=True)
     f.write("\n")
+PY
+}
 
-all_entries = files + [("checksums.json", checksums_path)]
+sign_stage_checksums() {
+  local stage_dir="$1"
+  local checksums_path="${stage_dir}/checksums.json"
+  local sig_path="${stage_dir}/signature.ed25519"
+  local sign_args=(-in "${checksums_path}" -out "${sig_path}")
+  if [[ -n "${SIGN_KEY_FILE}" ]]; then
+    sign_args+=(-key-file "${SIGN_KEY_FILE}")
+  fi
+  if [[ -n "${SIGN_KEY_ID}" ]]; then
+    sign_args+=(-key-id "${SIGN_KEY_ID}")
+  fi
+  if [[ -n "${SIGNED_AT}" ]]; then
+    sign_args+=(-signed-at "${SIGNED_AT}")
+  fi
+  # Pass base64 key via environment rather than argv to avoid leaking secrets in process listings.
+  FDBASE_SIGNING_KEY_B64="${SIGN_KEY_B64}" "${SIGNER_BIN}" sign "${sign_args[@]}" >/dev/null
+}
+
+pack_dir_deterministic() {
+  local stage_dir="$1"
+  local out_file="$2"
+  write_checksums_json "${stage_dir}"
+  if [[ "${SIGN_ENABLED}" -eq 1 ]]; then
+    sign_stage_checksums "${stage_dir}"
+  fi
+  python3 - "$stage_dir" "$out_file" "$MAX_TIER2_BYTES" <<'PY'
+import gzip
+import os
+import sys
+import tarfile
+
+stage_dir, out_file, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+all_entries = []
+for root, _, filenames in os.walk(stage_dir):
+    for name in filenames:
+        full = os.path.join(root, name)
+        rel = os.path.relpath(full, stage_dir).replace(os.sep, "/")
+        all_entries.append((rel, full))
 all_entries.sort(key=lambda x: x[0])
 
 with open(out_file, "wb") as raw_f:
@@ -151,7 +221,8 @@ with open(out_file, "wb") as raw_f:
 size = os.path.getsize(out_file)
 if size > max_bytes:
     raise SystemExit(f"ERROR: {out_file} is {size} bytes, exceeding Tier 2 limit ({max_bytes} bytes)")
-print(f"PACKED {os.path.basename(out_file)} ({size} bytes)")
+signed_tag = " [signed]" if any(rel == "signature.ed25519" for rel, _ in all_entries) else ""
+print(f"PACKED {os.path.basename(out_file)} ({size} bytes){signed_tag}")
 PY
 }
 
@@ -176,13 +247,16 @@ for target in "${TARGET_LIST[@]}"; do
     bin_path="$(build_binary_once "./${slug}/cmd" "${slug}" "${os}" "${arch}")"
     cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
     cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
+    cp "${REPO_ROOT}/${slug}/fitout.json" "${stage}/fitout.json"
 
-    for req_asset in icon.svg README.md README.zh-CN.md; do
+    for req_asset in icon.svg README.md README.zh-CN.md ui/index.html ui/app.js; do
       if [[ ! -f "${REPO_ROOT}/${slug}/${req_asset}" ]]; then
         echo "ERROR: ${slug} is missing required ${req_asset}" >&2
         exit 2
       fi
-      cp "${REPO_ROOT}/${slug}/${req_asset}" "${stage}/${req_asset}"
+      if [[ "${req_asset}" != ui/* ]]; then
+        cp "${REPO_ROOT}/${slug}/${req_asset}" "${stage}/${req_asset}"
+      fi
     done
 
     for sql_file in "${REPO_ROOT}/${slug}/migrations"/*.sql; do

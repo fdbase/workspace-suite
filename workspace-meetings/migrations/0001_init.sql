@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS app_workspace_meetings.meeting_attachments (
     mime_type      TEXT NOT NULL DEFAULT '',
     size_bytes     BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
     kind           TEXT NOT NULL DEFAULT 'document'
-                   CHECK (kind IN ('document', 'transcript', 'slides', 'notes')),
+                   CHECK (kind IN ('document', 'transcript', 'slides', 'notes', 'audio')),
     parse_status   TEXT NOT NULL DEFAULT 'ready'
                    CHECK (parse_status IN ('pending', 'ready', 'fallback', 'failed')),
     parse_error    TEXT NOT NULL DEFAULT '',

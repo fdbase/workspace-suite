@@ -12,6 +12,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/workspace-suite/pkg/suitekit"
 )
 
 func TestHubChatManifestAndZeroAgentRunsCoupling(t *testing.T) {
@@ -257,5 +258,58 @@ func TestHubChatMarkReadCannotSelfJoinPrivateConversation(t *testing.T) {
 	})
 	if err != nil || !anonRes.IsError {
 		t.Fatalf("expected anonymous hub.mark_read to be rejected, err=%v res=%+v", err, anonRes)
+	}
+}
+
+func TestHubChatStaticUICSPAndAPIProxyContract(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	htmlRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-hub-chat/index.html",
+	})
+	if err != nil || htmlRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /apps/workspace-hub-chat/index.html failed: err=%v res=%+v", err, htmlRes)
+	}
+	if htmlRes.Headers["Content-Security-Policy"] != suitekit.StaticAssetCSP {
+		t.Fatalf("unexpected CSP: %q", htmlRes.Headers["Content-Security-Policy"])
+	}
+	htmlBytes, err := suitekit.DecodeTransparentBody(htmlRes)
+	if err != nil {
+		t.Fatalf("decode HTML: %v", err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{`href="./tone.css"`, `src="./suite-bridge.js"`, `src="./app.js"`, `message-list`, `agent-run-form`, `unread-badge`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("hub-chat HTML missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"https://", "http://", "onclick="} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("hub-chat HTML violates zero-CDN / CSP rule (%q)", forbidden)
+		}
+	}
+
+	jsRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-hub-chat/app.js",
+	})
+	if err != nil || jsRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET app.js failed: err=%v res=%+v", err, jsRes)
+	}
+	jsBytes, _ := suitekit.DecodeTransparentBody(jsRes)
+	js := string(jsBytes)
+	for _, want := range []string{`createClient("workspace-hub-chat")`, `/conversations`, `/messages`, `/read`, `/trigger-run`} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("hub-chat app.js missing %q", want)
+		}
+	}
+	if strings.Contains(js, "fetch(") {
+		t.Fatalf("hub-chat app.js must use MessageChannel api_proxy instead of direct fetch()")
 	}
 }

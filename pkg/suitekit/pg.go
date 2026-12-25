@@ -2,14 +2,49 @@ package suitekit
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var validAppSchemaRe = regexp.MustCompile(`^app_workspace_[a-z][a-z0-9_]{0,47}$`)
+const (
+	// PGSQLStateInsufficientPrivilege is PostgreSQL SQLSTATE 42501 (insufficient_privilege / must be owner).
+	PGSQLStateInsufficientPrivilege = "42501"
+)
+
+var (
+	validAppSchemaRe = regexp.MustCompile(`^app_workspace_[a-z][a-z0-9_]{0,47}$`)
+
+	createIndexIFNERe = regexp.MustCompile(`(?is)^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+\S+\s+ON\s+(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+	createTableIFNERe = regexp.MustCompile(`(?is)^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+)
+
+// PGMigrationExecutor is the minimal pgx surface needed to apply idempotent schema migrations.
+type PGMigrationExecutor interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// SchemaColumns maps lowercase table_name -> lowercase column_name -> exists for an app_workspace_* schema.
+type SchemaColumns map[string]map[string]bool
+
+// Has reports whether table.column exists in the inspected schema.
+func (sc SchemaColumns) Has(table, column string) bool {
+	if sc == nil {
+		return false
+	}
+	cols := sc[strings.ToLower(strings.TrimSpace(table))]
+	if cols == nil {
+		return false
+	}
+	return cols[strings.ToLower(strings.TrimSpace(column))]
+}
 
 // ValidateAppSchemaName enforces the ADR-0003/ADR-0006 isolated workspace schema naming contract.
 func ValidateAppSchemaName(schema string) error {
@@ -19,9 +54,36 @@ func ValidateAppSchemaName(schema string) error {
 	return nil
 }
 
-// OpenPGPool creates a pgxpool.Pool connected to PostgreSQL and idempotently executes
-// the plugin's isolated schema migration SQL (0001_init.sql).
-func OpenPGPool(ctx context.Context, dsn, schemaName, initSQL string) (*pgxpool.Pool, error) {
+// EnvDatabaseDSN resolves the PostgreSQL DSN from L2-02 / sidecar environment variables
+// in strict precedence order:
+//  1. FDBASE_APP_SCHEMA_DSN (L2-02 isolated app_schema DSN)
+//  2. FDBASE_PLUGIN_DATABASE_URL (Tier-2 supervisor memory-injected scoped DSN)
+//  3. DATABASE_URL (standard Compose / standalone fallback)
+func EnvDatabaseDSN() string {
+	for _, key := range []string{
+		"FDBASE_APP_SCHEMA_DSN",
+		"FDBASE_PLUGIN_DATABASE_URL",
+		"DATABASE_URL",
+	} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// ResolveDatabaseDSN returns an explicit flag DSN when set, otherwise falls back to EnvDatabaseDSN.
+func ResolveDatabaseDSN(flagValue string) string {
+	if v := strings.TrimSpace(flagValue); v != "" {
+		return v
+	}
+	return EnvDatabaseDSN()
+}
+
+// ConfigureSchemaPool parses dsn and pins every pooled connection strictly to
+// search_path=<schemaName> (never falling back to public) for L2-02 app_schema isolation
+// and seamless compatibility with migrate-adopt-external tables.
+func ConfigureSchemaPool(dsn, schemaName string) (*pgxpool.Config, error) {
 	if err := ValidateAppSchemaName(schemaName); err != nil {
 		return nil, err
 	}
@@ -33,6 +95,365 @@ func OpenPGPool(ctx context.Context, dsn, schemaName, initSQL string) (*pgxpool.
 	if err != nil {
 		return nil, fmt.Errorf("parse pg dsn: %w", err)
 	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string, 1)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schemaName
+
+	schemaIdent := pgx.Identifier{schemaName}.Sanitize()
+	prevAfterConnect := cfg.AfterConnect
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if prevAfterConnect != nil {
+			if err := prevAfterConnect(ctx, conn); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.Exec(ctx, "SET search_path TO "+schemaIdent); err != nil {
+			return fmt.Errorf("set search_path=%s: %w", schemaName, err)
+		}
+		return nil
+	}
+	return cfg, nil
+}
+
+// StripCreateSchemaSQL removes the leading CREATE SCHEMA IF NOT EXISTS <schemaName>; statement
+// when the target isolated schema has already been provisioned by fdbase L2-02 or
+// migrate-adopt-external under a least-privilege role_app_<slug> without database CREATE rights.
+func StripCreateSchemaSQL(initSQL, schemaName string) string {
+	if strings.TrimSpace(initSQL) == "" || strings.TrimSpace(schemaName) == "" {
+		return initSQL
+	}
+	re := regexp.MustCompile(`(?im)^\s*CREATE\s+SCHEMA\s+IF\s+NOT\s+EXISTS\s+` + regexp.QuoteMeta(schemaName) + `\s*;\s*$`)
+	return re.ReplaceAllString(initSQL, "")
+}
+
+// IsPGInsufficientPrivilege reports whether err wraps a PostgreSQL SQLSTATE 42501 error
+// (e.g. "must be owner of table" when a least-privilege role runs CREATE INDEX IF NOT EXISTS
+// against a table adopted via migrate-adopt-external).
+func IsPGInsufficientPrivilege(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == PGSQLStateInsufficientPrivilege
+}
+
+// SplitSQLStatements splits a multi-statement PostgreSQL script into trimmed executable statements,
+// respecting single-quoted strings, double-quoted identifiers, dollar-quoted blocks, and SQL comments.
+func SplitSQLStatements(sql string) []string {
+	var out []string
+	var cur strings.Builder
+
+	inSingle := false
+	inDouble := false
+	inLineComment := false
+	inBlockComment := false
+	dollarTag := ""
+
+	flush := func() {
+		stmt := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if stripLeadingSQLComments(stmt) != "" {
+			out = append(out, stmt)
+		}
+	}
+
+	n := len(sql)
+	for i := 0; i < n; i++ {
+		ch := sql[i]
+
+		if inLineComment {
+			cur.WriteByte(ch)
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			cur.WriteByte(ch)
+			if ch == '*' && i+1 < n && sql[i+1] == '/' {
+				cur.WriteByte('/')
+				i++
+				inBlockComment = false
+			}
+			continue
+		}
+		if dollarTag != "" {
+			if strings.HasPrefix(sql[i:], dollarTag) {
+				cur.WriteString(dollarTag)
+				i += len(dollarTag) - 1
+				dollarTag = ""
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if inSingle {
+			cur.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < n && sql[i+1] == '\'' {
+					cur.WriteByte('\'')
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(ch)
+			if ch == '"' {
+				if i+1 < n && sql[i+1] == '"' {
+					cur.WriteByte('"')
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
+
+		// Outside quoted/comment states.
+		if ch == '-' && i+1 < n && sql[i+1] == '-' {
+			inLineComment = true
+			cur.WriteString("--")
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			inBlockComment = true
+			cur.WriteString("/*")
+			i++
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '$' {
+			if tag, ok := matchDollarQuoteTag(sql[i:]); ok {
+				dollarTag = tag
+				cur.WriteString(tag)
+				i += len(tag) - 1
+				continue
+			}
+		}
+		if ch == ';' {
+			flush()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	flush()
+	return out
+}
+
+func matchDollarQuoteTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == '$' {
+			return s[:i+1], true
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func stripLeadingSQLComments(stmt string) string {
+	s := stmt
+	for {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "--") {
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				s = s[idx+1:]
+				continue
+			}
+			return ""
+		}
+		if strings.HasPrefix(s, "/*") {
+			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
+				s = s[2+idx+2:]
+				continue
+			}
+			return ""
+		}
+		return s
+	}
+}
+
+func isCreateSchemaStatement(stmt, schemaName string) bool {
+	core := stripLeadingSQLComments(stmt)
+	re := regexp.MustCompile(`(?is)^CREATE\s+SCHEMA\s+IF\s+NOT\s+EXISTS\s+` + regexp.QuoteMeta(schemaName) + `$`)
+	return re.MatchString(strings.TrimSuffix(strings.TrimSpace(core), ";"))
+}
+
+func parseAdoptedSafeDDLTargetTable(stmt, defaultSchema string) (schema string, table string, ok bool) {
+	core := stripLeadingSQLComments(stmt)
+	if m := createIndexIFNERe.FindStringSubmatch(core); len(m) == 3 {
+		sch := strings.Trim(m[1], `"`)
+		if sch == "" {
+			sch = defaultSchema
+		}
+		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
+	}
+	if m := createTableIFNERe.FindStringSubmatch(core); len(m) == 3 {
+		sch := strings.Trim(m[1], `"`)
+		if sch == "" {
+			sch = defaultSchema
+		}
+		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
+	}
+	return "", "", false
+}
+
+// ApplyMigrationSQL executes initSQL statement-by-statement in schemaName, safely skipping:
+//   - CREATE SCHEMA IF NOT EXISTS <schemaName> when the schema is already provisioned, and
+//   - non-owner DDL (SQLSTATE 42501) on CREATE [UNIQUE] INDEX IF NOT EXISTS / CREATE TABLE IF NOT EXISTS
+//     when the target table already exists in schemaName (as happens under fdbase migrate-adopt-external
+//     where tables are owned by the host role and granted DML to role_app_workspace_<slug>).
+//
+// Any other error or permission failure against a non-existent table fails closed.
+func ApplyMigrationSQL(ctx context.Context, exec PGMigrationExecutor, schemaName, initSQL string) error {
+	if strings.TrimSpace(initSQL) == "" {
+		return nil
+	}
+	var schemaExists bool
+	_ = exec.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`,
+		schemaName,
+	).Scan(&schemaExists)
+
+	stmts := SplitSQLStatements(initSQL)
+	for _, stmt := range stmts {
+		if schemaExists && isCreateSchemaStatement(stmt, schemaName) {
+			continue
+		}
+		if _, err := exec.Exec(ctx, stmt); err != nil {
+			if IsPGInsufficientPrivilege(err) {
+				if isCreateSchemaStatement(stmt, schemaName) && schemaExists {
+					continue
+				}
+				if targetSchema, targetTable, ok := parseAdoptedSafeDDLTargetTable(stmt, schemaName); ok && targetSchema == strings.ToLower(schemaName) {
+					var tableExists bool
+					qErr := exec.QueryRow(ctx,
+						`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
+						targetSchema, targetTable,
+					).Scan(&tableExists)
+					if qErr == nil && tableExists {
+						continue
+					}
+				}
+			}
+			return fmt.Errorf("apply isolated schema migration (%s): %w", schemaName, err)
+		}
+	}
+	return nil
+}
+
+// InspectSchemaColumns queries information_schema.columns for all tables visible to the connected
+// role in schemaName. Used by PGStore implementations to smoothly support both freshly migrated
+// tables (with space_slug) and legacy tables adopted via fdbase migrate-adopt-external.
+func InspectSchemaColumns(ctx context.Context, pool *pgxpool.Pool, schemaName string) (SchemaColumns, error) {
+	if err := ValidateAppSchemaName(schemaName); err != nil {
+		return nil, err
+	}
+	rows, err := pool.Query(ctx,
+		`SELECT lower(table_name), lower(column_name) FROM information_schema.columns WHERE table_schema = $1`,
+		schemaName,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("inspect schema columns (%s): %w", schemaName, err)
+	}
+	defer rows.Close()
+
+	cols := make(SchemaColumns)
+	for rows.Next() {
+		var tbl, col string
+		if err := rows.Scan(&tbl, &col); err != nil {
+			return nil, fmt.Errorf("scan schema column (%s): %w", schemaName, err)
+		}
+		if cols[tbl] == nil {
+			cols[tbl] = make(map[string]bool)
+		}
+		cols[tbl][col] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate schema columns (%s): %w", schemaName, err)
+	}
+	return cols, nil
+}
+
+// TableCheckConstraintAllows inspects pg_catalog.pg_constraint for CHECK constraints on
+// schemaName.tableName mentioning columnName and reports whether value is allowed.
+func TableCheckConstraintAllows(ctx context.Context, pool *pgxpool.Pool, schemaName, tableName, columnName, value string) (bool, error) {
+	if err := ValidateAppSchemaName(schemaName); err != nil {
+		return false, err
+	}
+	rows, err := pool.Query(ctx, `
+SELECT pg_get_constraintdef(c.oid)
+FROM pg_catalog.pg_constraint c
+JOIN pg_catalog.pg_class cl ON cl.oid = c.conrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = cl.relnamespace
+WHERE n.nspname = $1 AND cl.relname = $2 AND c.contype = 'c'`,
+		schemaName, tableName,
+	)
+	if err != nil {
+		return false, fmt.Errorf("inspect check constraints (%s.%s): %w", schemaName, tableName, err)
+	}
+	defer rows.Close()
+
+	var defs []string
+	for rows.Next() {
+		var def string
+		if err := rows.Scan(&def); err != nil {
+			return false, err
+		}
+		defs = append(defs, def)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return CheckConstraintDefsAllowValue(defs, columnName, value), nil
+}
+
+// CheckConstraintDefsAllowValue evaluates PostgreSQL CHECK constraint definitions for columnName
+// and returns false if any constraint restricting columnName omits the literal value.
+func CheckConstraintDefsAllowValue(defs []string, columnName, value string) bool {
+	col := strings.ToLower(strings.TrimSpace(columnName))
+	val := strings.ToLower(strings.TrimSpace(value))
+	if col == "" || val == "" {
+		return true
+	}
+	colRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(col) + `\b`)
+	quotedVal := "'" + val + "'"
+	for _, def := range defs {
+		low := strings.ToLower(def)
+		if !colRe.MatchString(low) {
+			continue
+		}
+		if !strings.Contains(low, quotedVal) {
+			return false
+		}
+	}
+	return true
+}
+
+// OpenPGPool creates a pgxpool.Pool pinned to search_path=<schemaName> and idempotently executes
+// the plugin's isolated schema migration SQL (0001_init.sql), smoothly supporting both freshly
+// created schemas and pre-provisioned / migrate-adopt-external schemas under least-privilege roles.
+func OpenPGPool(ctx context.Context, dsn, schemaName, initSQL string) (*pgxpool.Pool, error) {
+	cfg, err := ConfigureSchemaPool(dsn, schemaName)
+	if err != nil {
+		return nil, err
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open pg pool: %w", err)
@@ -41,11 +462,9 @@ func OpenPGPool(ctx context.Context, dsn, schemaName, initSQL string) (*pgxpool.
 		pool.Close()
 		return nil, fmt.Errorf("ping pg (%s): %w", schemaName, err)
 	}
-	if strings.TrimSpace(initSQL) != "" {
-		if _, err := pool.Exec(ctx, initSQL); err != nil {
-			pool.Close()
-			return nil, fmt.Errorf("apply isolated schema migration (%s): %w", schemaName, err)
-		}
+	if err := ApplyMigrationSQL(ctx, pool, schemaName, initSQL); err != nil {
+		pool.Close()
+		return nil, err
 	}
 	return pool, nil
 }

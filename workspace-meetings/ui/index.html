@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workspace Meetings — FDBase</title>
+  <link rel="stylesheet" href="./tone.css">
+</head>
+<body>
+  <div class="tone-app" id="app" data-plugin="workspace-meetings">
+    <header class="tone-topbar">
+      <div class="tone-title-group">
+        <h1 class="tone-title" id="app-title">Meetings</h1>
+        <span class="tone-subtitle" id="space-badge"></span>
+      </div>
+      <div class="tone-actions">
+        <button type="button" class="tone-btn tone-btn-primary" id="btn-new-meeting">New Meeting</button>
+      </div>
+    </header>
+
+    <div class="tone-shell">
+      <aside class="tone-sidebar" aria-label="Meeting List">
+        <div class="tone-section-label">
+          <span id="lbl-meetings">Meetings</span>
+          <span class="tone-badge" id="meeting-count">0</span>
+        </div>
+        <div class="tone-list" id="meeting-list"></div>
+      </aside>
+
+      <main class="tone-main">
+        <div id="status-banner" class="tone-banner tone-hidden" role="status"></div>
+
+        <form id="meeting-form" class="tone-panel tone-hidden" novalidate>
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-create-meeting">Create Meeting</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-meeting">Close</button>
+          </div>
+          <div class="tone-form-grid">
+            <div class="tone-field">
+              <label class="tone-label" for="mt-title" id="lbl-mt-title">Title</label>
+              <input class="tone-input" id="mt-title" type="text" required placeholder="Weekly Engineering Sync">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="mt-source" id="lbl-mt-source">Source</label>
+              <select class="tone-select" id="mt-source">
+                <option value="upload">upload</option>
+                <option value="desktop_dual_track">desktop_dual_track</option>
+                <option value="audio_ingest">audio_ingest</option>
+                <option value="im_import">im_import</option>
+              </select>
+            </div>
+          </div>
+          <div class="tone-field">
+            <label class="tone-label" for="mt-notes" id="lbl-mt-notes">Initial Notes (Markdown)</label>
+            <textarea class="tone-textarea" id="mt-notes" placeholder="Key discussion topics..."></textarea>
+          </div>
+          <div class="tone-inline">
+            <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-meeting">Create</button>
+          </div>
+        </form>
+
+        <div id="meeting-empty" class="tone-empty">Select or create a meeting to view notes, action items, and audio attachments.</div>
+
+        <div id="meeting-detail" class="tone-stack tone-hidden">
+          <section class="tone-panel" aria-label="Meeting Notes">
+            <div class="tone-panel-header">
+              <div>
+                <h2 class="tone-panel-title" id="detail-title"></h2>
+                <span class="tone-item-meta" id="detail-meta"></span>
+              </div>
+              <div class="tone-tabs" role="tablist" aria-label="Meeting note tabs">
+                <button type="button" class="tone-tab" data-note-tab="enhanced" role="tab" aria-selected="true">Summary</button>
+                <button type="button" class="tone-tab" data-note-tab="notes" role="tab" aria-selected="false">Notes</button>
+                <button type="button" class="tone-tab" data-note-tab="transcript" role="tab" aria-selected="false">Transcript</button>
+              </div>
+            </div>
+            <textarea class="tone-textarea" id="note-editor" rows="6"></textarea>
+            <div class="tone-inline">
+              <button type="button" class="tone-btn tone-btn-primary" id="btn-save-notes">Save Notes</button>
+            </div>
+          </section>
+
+          <section class="tone-panel" aria-label="Action Items">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-actions">Action Items</h2>
+              <span class="tone-badge" id="action-progress">0/0</span>
+            </div>
+            <div class="tone-stack" id="action-list"></div>
+            <form id="action-form" class="tone-inline" novalidate>
+              <input class="tone-input" id="action-title" type="text" placeholder="Add action item..." required>
+              <input class="tone-input" id="action-owner" type="text" placeholder="Owner (optional)">
+              <button type="submit" class="tone-btn" id="btn-add-action">Add</button>
+            </form>
+          </section>
+
+          <section class="tone-panel" aria-label="Audio & Attachments">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-audio">Audio Attachments (Scoped VFS Ticket)</h2>
+              <div class="tone-inline">
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-upload">Issue Upload Ticket</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-download">Issue Playback Ticket</button>
+              </div>
+            </div>
+            <div class="tone-form-grid">
+              <div class="tone-field">
+                <label class="tone-label" for="audio-file" id="lbl-audio-file">Select Local Audio Preview</label>
+                <input class="tone-input" id="audio-file" type="file" accept="audio/*">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" id="lbl-audio-player">Audio Player</label>
+                <audio id="audio-player" controls></audio>
+              </div>
+            </div>
+            <pre id="ticket-preview" class="tone-code-block tone-hidden"></pre>
+            <div class="tone-stack" id="attachment-list"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script defer src="./suite-bridge.js"></script>
+  <script defer src="./app.js"></script>
+</body>
+</html>

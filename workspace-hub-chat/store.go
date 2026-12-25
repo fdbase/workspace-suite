@@ -665,16 +665,58 @@ func slugify(s string) string {
 
 // PGStore persists workspace-hub-chat strictly inside app_workspace_hub_chat.*.
 type PGStore struct {
-	pool *pgxpool.Pool
+	pool                        *pgxpool.Pool
+	groupsHasSpaceSlug          bool
+	conversationsHasSpaceSlug   bool
+	agentProfilesHasSpaceSlug   bool
+	agentProfilesHasBillingMode bool
 }
 
-// NewPGStore connects to PostgreSQL and applies the isolated app_workspace_hub_chat migration.
+// NewPGStore connects to PostgreSQL, applies the isolated app_workspace_hub_chat migration
+// (safely tolerating non-owner DDL on tables adopted via migrate-adopt-external), and inspects
+// actual column metadata to support both fresh and legacy adopted schemas.
 func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 	pool, err := suitekit.OpenPGPool(ctx, dsn, SchemaName, embeddedMigrationSQL)
 	if err != nil {
 		return nil, err
 	}
-	return &PGStore{pool: pool}, nil
+	cols, err := suitekit.InspectSchemaColumns(ctx, pool, SchemaName)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return newPGStoreWithColumns(pool, cols), nil
+}
+
+func newPGStoreWithColumns(pool *pgxpool.Pool, cols suitekit.SchemaColumns) *PGStore {
+	return &PGStore{
+		pool:                        pool,
+		groupsHasSpaceSlug:          cols.Has("conversation_groups", "space_slug"),
+		conversationsHasSpaceSlug:   cols.Has("conversations", "space_slug"),
+		agentProfilesHasSpaceSlug:   cols.Has("agent_profiles", "space_slug"),
+		agentProfilesHasBillingMode: cols.Has("agent_profiles", "billing_mode"),
+	}
+}
+
+func (s *PGStore) conversationSpaceSlugExpr() string {
+	if s.conversationsHasSpaceSlug {
+		return "space_slug"
+	}
+	return "''::text"
+}
+
+func (s *PGStore) agentProfileSpaceSlugExpr() string {
+	if s.agentProfilesHasSpaceSlug {
+		return "space_slug"
+	}
+	return "''::text"
+}
+
+func (s *PGStore) agentProfileBillingModeExpr() string {
+	if s.agentProfilesHasBillingMode {
+		return "billing_mode"
+	}
+	return "'byok_api'::text"
 }
 
 func (s *PGStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
@@ -697,24 +739,47 @@ func (s *PGStore) CreateGroup(ctx context.Context, g ConversationGroup) (*Conver
 	if g.Slug == "" {
 		g.Slug = slugify(g.Name) + "-" + g.ID[:6]
 	}
-	const q = `
+	var err error
+	if s.groupsHasSpaceSlug {
+		const q = `
 INSERT INTO app_workspace_hub_chat.conversation_groups
   (id, org_id, space_id, space_slug, slug, name, sort_order, collapsed_default)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 RETURNING created_at`
-	if err := s.pool.QueryRow(ctx, q, g.ID, g.OrgID, g.SpaceID, g.SpaceSlug, g.Slug, g.Name, g.SortOrder, g.CollapsedDefault).Scan(&g.CreatedAt); err != nil {
+		err = s.pool.QueryRow(ctx, q, g.ID, g.OrgID, g.SpaceID, g.SpaceSlug, g.Slug, g.Name, g.SortOrder, g.CollapsedDefault).Scan(&g.CreatedAt)
+	} else {
+		const q = `
+INSERT INTO app_workspace_hub_chat.conversation_groups
+  (id, org_id, space_id, slug, name, sort_order, collapsed_default)
+VALUES ($1,$2,$3,$4,$5,$6,$7)
+RETURNING created_at`
+		err = s.pool.QueryRow(ctx, q, g.ID, g.OrgID, g.SpaceID, g.Slug, g.Name, g.SortOrder, g.CollapsedDefault).Scan(&g.CreatedAt)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &g, nil
 }
 
 func (s *PGStore) ListGroups(ctx context.Context, spaceSlug string) ([]ConversationGroup, error) {
-	const q = `
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.groupsHasSpaceSlug {
+		const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, slug, name, sort_order, collapsed_default, created_at
 FROM app_workspace_hub_chat.conversation_groups
 WHERE ($1 = '' OR space_slug = $1)
 ORDER BY sort_order ASC, created_at ASC`
-	rows, err := s.pool.Query(ctx, q, spaceSlug)
+		rows, err = s.pool.Query(ctx, q, spaceSlug)
+	} else {
+		const q = `
+SELECT id::text, org_id::text, space_id::text, ''::text, slug, name, sort_order, collapsed_default, created_at
+FROM app_workspace_hub_chat.conversation_groups
+ORDER BY sort_order ASC, created_at ASC`
+		rows, err = s.pool.Query(ctx, q)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -766,15 +831,29 @@ func (s *PGStore) CreateConversation(ctx context.Context, c Conversation, initia
 		c.Status = "active"
 	}
 
-	const q = `
+	var err error
+	if s.conversationsHasSpaceSlug {
+		const q = `
 INSERT INTO app_workspace_hub_chat.conversations
   (id, org_id, space_id, space_slug, group_id, slug, title, topic, kind, mode, visibility, posting_policy, status, owner_id, pinned)
 VALUES ($1,$2,$3,$4,NULLIF($5,'')::uuid,$6,$7,$8,$9,$10,$11,$12,$13,NULLIF($14,'')::uuid,$15)
 RETURNING created_at, updated_at`
-	if err := s.pool.QueryRow(ctx, q,
-		c.ID, c.OrgID, c.SpaceID, c.SpaceSlug, c.GroupID, c.Slug, c.Title, c.Topic,
-		c.Kind, c.Mode, c.Visibility, c.PostingPolicy, c.Status, c.OwnerID, c.Pinned,
-	).Scan(&c.CreatedAt, &c.UpdatedAt); err != nil {
+		err = s.pool.QueryRow(ctx, q,
+			c.ID, c.OrgID, c.SpaceID, c.SpaceSlug, c.GroupID, c.Slug, c.Title, c.Topic,
+			c.Kind, c.Mode, c.Visibility, c.PostingPolicy, c.Status, c.OwnerID, c.Pinned,
+		).Scan(&c.CreatedAt, &c.UpdatedAt)
+	} else {
+		const q = `
+INSERT INTO app_workspace_hub_chat.conversations
+  (id, org_id, space_id, group_id, slug, title, topic, kind, mode, visibility, posting_policy, status, owner_id, pinned)
+VALUES ($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,'')::uuid,$14)
+RETURNING created_at, updated_at`
+		err = s.pool.QueryRow(ctx, q,
+			c.ID, c.OrgID, c.SpaceID, c.GroupID, c.Slug, c.Title, c.Topic,
+			c.Kind, c.Mode, c.Visibility, c.PostingPolicy, c.Status, c.OwnerID, c.Pinned,
+		).Scan(&c.CreatedAt, &c.UpdatedAt)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if c.OwnerID != "" {
@@ -788,11 +867,14 @@ RETURNING created_at, updated_at`
 }
 
 func (s *PGStore) GetConversation(ctx context.Context, id string) (*Conversation, error) {
-	const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, COALESCE(group_id::text, ''), slug, title, topic,
+	if !suitekit.IsUUID(id) {
+		return nil, ErrNotFound
+	}
+	q := fmt.Sprintf(`
+SELECT id::text, org_id::text, space_id::text, %s, COALESCE(group_id::text, ''), slug, title, topic,
        kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
 FROM app_workspace_hub_chat.conversations
-WHERE id = $1::uuid`
+WHERE id = $1::uuid`, s.conversationSpaceSlugExpr())
 	var c Conversation
 	err := s.pool.QueryRow(ctx, q, id).Scan(
 		&c.ID, &c.OrgID, &c.SpaceID, &c.SpaceSlug, &c.GroupID, &c.Slug, &c.Title, &c.Topic,
@@ -809,13 +891,26 @@ WHERE id = $1::uuid`
 }
 
 func (s *PGStore) ListConversations(ctx context.Context, spaceSlug string) ([]Conversation, error) {
-	const q = `
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.conversationsHasSpaceSlug {
+		const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, COALESCE(group_id::text, ''), slug, title, topic,
        kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
 FROM app_workspace_hub_chat.conversations
 WHERE ($1 = '' OR space_slug = $1)
 ORDER BY pinned DESC, updated_at DESC`
-	rows, err := s.pool.Query(ctx, q, spaceSlug)
+		rows, err = s.pool.Query(ctx, q, spaceSlug)
+	} else {
+		const q = `
+SELECT id::text, org_id::text, space_id::text, ''::text, COALESCE(group_id::text, ''), slug, title, topic,
+       kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
+FROM app_workspace_hub_chat.conversations
+ORDER BY pinned DESC, updated_at DESC`
+		rows, err = s.pool.Query(ctx, q)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -844,7 +939,10 @@ INSERT INTO app_workspace_hub_chat.conversation_participants
   (conversation_id, subject_type, subject_id, role, status, notification_level, display_name)
 VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7)
 ON CONFLICT (conversation_id, subject_type, subject_id) DO UPDATE
-SET role = EXCLUDED.role, status = EXCLUDED.status, notification_level = EXCLUDED.notification_level
+SET role = EXCLUDED.role,
+    status = EXCLUDED.status,
+    notification_level = EXCLUDED.notification_level,
+    display_name = CASE WHEN COALESCE(EXCLUDED.display_name, '') <> '' THEN EXCLUDED.display_name ELSE app_workspace_hub_chat.conversation_participants.display_name END
 RETURNING id::text, last_read_seq, joined_at`
 	if err := s.pool.QueryRow(ctx, q, p.ConversationID, p.SubjectType, p.SubjectID, p.Role, p.Status, p.NotificationLevel, p.DisplayName).Scan(&p.ID, &p.LastReadSeq, &p.JoinedAt); err != nil {
 		return nil, err
@@ -853,7 +951,10 @@ RETURNING id::text, last_read_seq, joined_at`
 }
 
 func (s *PGStore) IsParticipant(ctx context.Context, conversationID, userID string) (bool, error) {
-	if strings.TrimSpace(userID) == "" {
+	if !suitekit.IsUUID(conversationID) {
+		return false, ErrNotFound
+	}
+	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
 		return false, nil
 	}
 	const q = `
@@ -904,10 +1005,10 @@ RETURNING last_seq`, msg.ConversationID).Scan(&nextSeq); err != nil {
 
 	const ins = `
 INSERT INTO app_workspace_hub_chat.conversation_messages
-  (conversation_id, seq, sender_type, message_kind, content_md, run_id, status, parent_message_id, search_tokens)
-VALUES ($1::uuid, $2, $3, $4, $5, NULLIF($6,'')::uuid, $7, NULLIF($8, 0), to_tsvector('simple', $5))
-RETURNING id, sent_at`
-	if err := tx.QueryRow(ctx, ins, msg.ConversationID, msg.Seq, msg.SenderType, msg.MessageKind, msg.ContentMD, msg.RunID, msg.Status, msg.ParentMessageID).Scan(&msg.ID, &msg.SentAt); err != nil {
+  (conversation_id, seq, sender_type, message_kind, content_md, run_id, status, parent_message_id, search_tokens, completed_at)
+VALUES ($1::uuid, $2, $3, $4, $5, NULLIF($6,'')::uuid, $7, NULLIF($8, 0), to_tsvector('simple', $5), CASE WHEN $7 = 'complete' THEN now() ELSE NULL END)
+RETURNING id, sent_at, completed_at`
+	if err := tx.QueryRow(ctx, ins, msg.ConversationID, msg.Seq, msg.SenderType, msg.MessageKind, msg.ContentMD, msg.RunID, msg.Status, msg.ParentMessageID).Scan(&msg.ID, &msg.SentAt, &msg.CompletedAt); err != nil {
 		return nil, err
 	}
 	if msg.ParentMessageID > 0 {
@@ -920,16 +1021,25 @@ RETURNING id, sent_at`
 }
 
 func (s *PGStore) ListMessages(ctx context.Context, conversationID string, limit int) ([]Message, error) {
+	if _, err := s.GetConversation(ctx, conversationID); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 100
 	}
 	const q = `
-SELECT id, conversation_id::text, seq, sender_type, message_kind, content_md,
-       COALESCE(run_id::text, ''), status, COALESCE(error, ''), COALESCE(parent_message_id, 0), reply_count, sent_at, completed_at
-FROM app_workspace_hub_chat.conversation_messages
-WHERE conversation_id = $1::uuid AND deleted_at IS NULL
-ORDER BY seq ASC
-LIMIT $2`
+SELECT id, conversation_id, seq, sender_type, message_kind, content_md,
+       run_id, status, error, parent_message_id, reply_count, sent_at, completed_at
+FROM (
+  SELECT id, conversation_id::text AS conversation_id, seq, sender_type, message_kind, content_md,
+         COALESCE(run_id::text, '') AS run_id, status, COALESCE(error, '') AS error,
+         COALESCE(parent_message_id, 0) AS parent_message_id, reply_count, sent_at, completed_at
+  FROM app_workspace_hub_chat.conversation_messages
+  WHERE conversation_id = $1::uuid AND deleted_at IS NULL
+  ORDER BY seq DESC
+  LIMIT $2
+) sub
+ORDER BY seq ASC`
 	rows, err := s.pool.Query(ctx, q, conversationID, limit)
 	if err != nil {
 		return nil, err
@@ -947,6 +1057,9 @@ LIMIT $2`
 }
 
 func (s *PGStore) CompleteRunMessage(ctx context.Context, runID, contentMD, status, errMsg string) (*Message, error) {
+	if !suitekit.IsUUID(strings.TrimSpace(runID)) {
+		return nil, ErrNotFound
+	}
 	if status == "" {
 		status = "complete"
 	}
@@ -993,16 +1106,18 @@ SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_thread_reads.la
 			return 0, err
 		}
 	}
-	_, err = s.pool.Exec(ctx, `
+	var effectiveReadSeq int64
+	err = s.pool.QueryRow(ctx, `
 INSERT INTO app_workspace_hub_chat.conversation_participants (conversation_id, subject_type, subject_id, last_read_seq, last_read_at)
 VALUES ($1::uuid, 'user', $2::uuid, $3, now())
 ON CONFLICT (conversation_id, subject_type, subject_id) DO UPDATE
-SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_participants.last_read_seq, EXCLUDED.last_read_seq), last_read_at = now()`,
-		conversationID, userID, lastReadSeq)
+SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_participants.last_read_seq, EXCLUDED.last_read_seq), last_read_at = now()
+RETURNING last_read_seq`,
+		conversationID, userID, lastReadSeq).Scan(&effectiveReadSeq)
 	if err != nil {
 		return 0, err
 	}
-	unread := c.LastSeq - lastReadSeq
+	unread := c.LastSeq - effectiveReadSeq
 	if unread < 0 {
 		unread = 0
 	}
@@ -1010,6 +1125,12 @@ SET last_read_seq = GREATEST(app_workspace_hub_chat.conversation_participants.la
 }
 
 func (s *PGStore) GetUnreadCount(ctx context.Context, conversationID, userID string) (int64, error) {
+	if !suitekit.IsUUID(conversationID) {
+		return 0, ErrNotFound
+	}
+	if !suitekit.IsUUID(strings.TrimSpace(userID)) {
+		userID = ""
+	}
 	const q = `
 SELECT GREATEST(c.last_seq - COALESCE(p.last_read_seq, 0), 0)
 FROM app_workspace_hub_chat.conversations c
@@ -1049,29 +1170,70 @@ func (s *PGStore) UpsertAgentProfile(ctx context.Context, prof AgentProfile) (*A
 		prof.ToolScope = map[string]any{}
 	}
 	toolScopeRaw, _ := json.Marshal(prof.ToolScope)
-	const q = `
+	var err error
+	switch {
+	case s.agentProfilesHasSpaceSlug && s.agentProfilesHasBillingMode:
+		const q = `
 INSERT INTO app_workspace_hub_chat.agent_profiles
   (org_id, space_id, space_slug, slug, name, kind, engine, model_alias, billing_mode, persona_md, tool_scope, status, created_by)
 VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, $7, NULLIF($8,''), $9, $10, $11, $12, NULLIF($13,'')::uuid)
 ON CONFLICT (org_id, slug) DO UPDATE
 SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
 RETURNING id::text, created_at, updated_at`
-	if err := s.pool.QueryRow(ctx, q,
-		prof.OrgID, prof.SpaceID, prof.SpaceSlug, prof.Slug, prof.Name, prof.Kind, prof.Engine,
-		prof.ModelAlias, prof.BillingMode, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
-	).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt); err != nil {
+		err = s.pool.QueryRow(ctx, q,
+			prof.OrgID, prof.SpaceID, prof.SpaceSlug, prof.Slug, prof.Name, prof.Kind, prof.Engine,
+			prof.ModelAlias, prof.BillingMode, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
+		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
+	case !s.agentProfilesHasSpaceSlug && s.agentProfilesHasBillingMode:
+		const q = `
+INSERT INTO app_workspace_hub_chat.agent_profiles
+  (org_id, space_id, slug, name, kind, engine, model_alias, billing_mode, persona_md, tool_scope, status, created_by)
+VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, NULLIF($7,''), $8, $9, $10, $11, NULLIF($12,'')::uuid)
+ON CONFLICT (org_id, slug) DO UPDATE
+SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
+RETURNING id::text, created_at, updated_at`
+		err = s.pool.QueryRow(ctx, q,
+			prof.OrgID, prof.SpaceID, prof.Slug, prof.Name, prof.Kind, prof.Engine,
+			prof.ModelAlias, prof.BillingMode, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
+		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
+	case s.agentProfilesHasSpaceSlug && !s.agentProfilesHasBillingMode:
+		const q = `
+INSERT INTO app_workspace_hub_chat.agent_profiles
+  (org_id, space_id, space_slug, slug, name, kind, engine, model_alias, persona_md, tool_scope, status, created_by)
+VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, $7, NULLIF($8,''), $9, $10, $11, NULLIF($12,'')::uuid)
+ON CONFLICT (org_id, slug) DO UPDATE
+SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
+RETURNING id::text, created_at, updated_at`
+		err = s.pool.QueryRow(ctx, q,
+			prof.OrgID, prof.SpaceID, prof.SpaceSlug, prof.Slug, prof.Name, prof.Kind, prof.Engine,
+			prof.ModelAlias, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
+		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
+	default:
+		const q = `
+INSERT INTO app_workspace_hub_chat.agent_profiles
+  (org_id, space_id, slug, name, kind, engine, model_alias, persona_md, tool_scope, status, created_by)
+VALUES ($1::uuid, NULLIF($2,'')::uuid, $3, $4, $5, $6, NULLIF($7,''), $8, $9, $10, NULLIF($11,'')::uuid)
+ON CONFLICT (org_id, slug) DO UPDATE
+SET name = EXCLUDED.name, engine = EXCLUDED.engine, model_alias = EXCLUDED.model_alias, persona_md = EXCLUDED.persona_md, status = EXCLUDED.status, updated_at = now()
+RETURNING id::text, created_at, updated_at`
+		err = s.pool.QueryRow(ctx, q,
+			prof.OrgID, prof.SpaceID, prof.Slug, prof.Name, prof.Kind, prof.Engine,
+			prof.ModelAlias, prof.PersonaMD, toolScopeRaw, prof.Status, prof.CreatedBy,
+		).Scan(&prof.ID, &prof.CreatedAt, &prof.UpdatedAt)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &prof, nil
 }
 
 func (s *PGStore) GetAgentProfileBySlug(ctx context.Context, slug string) (*AgentProfile, error) {
-	const q = `
-SELECT id::text, org_id::text, COALESCE(space_id::text, ''), space_slug, slug, name, kind, engine,
-       COALESCE(model_alias, ''), billing_mode, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
+	q := fmt.Sprintf(`
+SELECT id::text, org_id::text, COALESCE(space_id::text, ''), %s, slug, name, kind, engine,
+       COALESCE(model_alias, ''), %s, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_hub_chat.agent_profiles
 WHERE slug = $1
-LIMIT 1`
+LIMIT 1`, s.agentProfileSpaceSlugExpr(), s.agentProfileBillingModeExpr())
 	var a AgentProfile
 	var toolScopeRaw []byte
 	err := s.pool.QueryRow(ctx, q, slug).Scan(
@@ -1089,13 +1251,26 @@ LIMIT 1`
 }
 
 func (s *PGStore) ListAgentProfiles(ctx context.Context, spaceSlug string) ([]AgentProfile, error) {
-	const q = `
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.agentProfilesHasSpaceSlug {
+		q := fmt.Sprintf(`
 SELECT id::text, org_id::text, COALESCE(space_id::text, ''), space_slug, slug, name, kind, engine,
-       COALESCE(model_alias, ''), billing_mode, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
+       COALESCE(model_alias, ''), %s, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_hub_chat.agent_profiles
 WHERE ($1 = '' OR space_slug = '' OR space_slug = $1)
-ORDER BY slug ASC`
-	rows, err := s.pool.Query(ctx, q, spaceSlug)
+ORDER BY slug ASC`, s.agentProfileBillingModeExpr())
+		rows, err = s.pool.Query(ctx, q, spaceSlug)
+	} else {
+		q := fmt.Sprintf(`
+SELECT id::text, org_id::text, COALESCE(space_id::text, ''), ''::text, slug, name, kind, engine,
+       COALESCE(model_alias, ''), %s, persona_md, tool_scope, status, COALESCE(created_by::text, ''), created_at, updated_at
+FROM app_workspace_hub_chat.agent_profiles
+ORDER BY slug ASC`, s.agentProfileBillingModeExpr())
+		rows, err = s.pool.Query(ctx, q)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1120,15 +1295,55 @@ func (s *PGStore) SearchConversations(ctx context.Context, query string, spaceSl
 	if limit <= 0 {
 		limit = 20
 	}
-	const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, COALESCE(group_id::text, ''), slug, title, topic,
-       kind, mode, visibility, posting_policy, status, COALESCE(owner_id::text, ''), pinned, last_seq, last_message_at, created_at, updated_at
-FROM app_workspace_hub_chat.conversations
-WHERE (cardinality($1::text[]) = 0 OR space_slug = ANY($1::text[]))
-  AND ($2 = '' OR title ILIKE '%' || $2 || '%' OR topic ILIKE '%' || $2 || '%')
-ORDER BY updated_at DESC
+	if spaceSlugs == nil {
+		spaceSlugs = []string{}
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.conversationsHasSpaceSlug {
+		const q = `
+SELECT c.id::text, c.org_id::text, c.space_id::text, c.space_slug, COALESCE(c.group_id::text, ''), c.slug, c.title, c.topic,
+       c.kind, c.mode, c.visibility, c.posting_policy, c.status, COALESCE(c.owner_id::text, ''), c.pinned, c.last_seq, c.last_message_at, c.created_at, c.updated_at
+FROM app_workspace_hub_chat.conversations c
+WHERE (COALESCE(cardinality($1::text[]), 0) = 0 OR c.space_slug = ANY($1::text[]))
+  AND (
+    $2 = ''
+    OR c.title ILIKE '%' || $2 || '%'
+    OR c.topic ILIKE '%' || $2 || '%'
+    OR EXISTS (
+      SELECT 1
+      FROM app_workspace_hub_chat.conversation_messages m
+      WHERE m.conversation_id = c.id
+        AND m.deleted_at IS NULL
+        AND m.content_md ILIKE '%' || $2 || '%'
+    )
+  )
+ORDER BY c.updated_at DESC
 LIMIT $3`
-	rows, err := s.pool.Query(ctx, q, spaceSlugs, query, limit)
+		rows, err = s.pool.Query(ctx, q, spaceSlugs, query, limit)
+	} else {
+		const q = `
+SELECT c.id::text, c.org_id::text, c.space_id::text, ''::text, COALESCE(c.group_id::text, ''), c.slug, c.title, c.topic,
+       c.kind, c.mode, c.visibility, c.posting_policy, c.status, COALESCE(c.owner_id::text, ''), c.pinned, c.last_seq, c.last_message_at, c.created_at, c.updated_at
+FROM app_workspace_hub_chat.conversations c
+WHERE (
+    $1 = ''
+    OR c.title ILIKE '%' || $1 || '%'
+    OR c.topic ILIKE '%' || $1 || '%'
+    OR EXISTS (
+      SELECT 1
+      FROM app_workspace_hub_chat.conversation_messages m
+      WHERE m.conversation_id = c.id
+        AND m.deleted_at IS NULL
+        AND m.content_md ILIKE '%' || $1 || '%'
+    )
+  )
+ORDER BY c.updated_at DESC
+LIMIT $2`
+		rows, err = s.pool.Query(ctx, q, query, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1137,19 +1352,56 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
-	ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-	if err != nil {
-		return 0, err
+	if !suitekit.IsUUID(spaceID) {
+		spaceID = ""
 	}
-	ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-	if err != nil {
-		return 0, err
+	spaceSlug = strings.TrimSpace(spaceSlug)
+	if spaceID == "" && spaceSlug == "" {
+		return 0, nil
 	}
-	ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
-	if err != nil {
-		return 0, err
+	var total int64
+	if s.conversationsHasSpaceSlug {
+		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+		if err != nil {
+			return 0, err
+		}
+		total += ct1.RowsAffected()
+	} else if spaceID != "" {
+		ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversations WHERE space_id = $1::uuid`, spaceID)
+		if err != nil {
+			return 0, err
+		}
+		total += ct1.RowsAffected()
 	}
-	return int(ct1.RowsAffected() + ct2.RowsAffected() + ct3.RowsAffected()), nil
+
+	if s.groupsHasSpaceSlug {
+		ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+		if err != nil {
+			return 0, err
+		}
+		total += ct2.RowsAffected()
+	} else if spaceID != "" {
+		ct2, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.conversation_groups WHERE space_id = $1::uuid`, spaceID)
+		if err != nil {
+			return 0, err
+		}
+		total += ct2.RowsAffected()
+	}
+
+	if s.agentProfilesHasSpaceSlug {
+		ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+		if err != nil {
+			return 0, err
+		}
+		total += ct3.RowsAffected()
+	} else if spaceID != "" {
+		ct3, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_hub_chat.agent_profiles WHERE space_id = $1::uuid`, spaceID)
+		if err != nil {
+			return 0, err
+		}
+		total += ct3.RowsAffected()
+	}
+	return int(total), nil
 }
 
 func scanConversations(rows pgx.Rows) ([]Conversation, error) {

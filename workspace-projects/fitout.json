@@ -1,0 +1,11 @@
+{
+  "schema_version": "fdbase.fitout/v1",
+  "slug": "workspace-projects",
+  "version": "0.9.0",
+  "name": {
+    "en": "Workspace Projects",
+    "zh-CN": "协作项目"
+  },
+  "storage_isolation": "app_schema",
+  "schema_name": "app_workspace_projects"
+}

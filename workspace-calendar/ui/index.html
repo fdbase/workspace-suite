@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workspace Calendar — FDBase</title>
+  <link rel="stylesheet" href="./tone.css">
+</head>
+<body>
+  <div class="tone-app" id="app" data-plugin="workspace-calendar">
+    <header class="tone-topbar">
+      <div class="tone-title-group">
+        <h1 class="tone-title" id="app-title">Calendar</h1>
+        <span class="tone-subtitle" id="space-badge"></span>
+      </div>
+      <div class="tone-actions">
+        <div class="tone-tabs" role="tablist" aria-label="Calendar view mode">
+          <button type="button" class="tone-tab" id="tab-week" role="tab" aria-selected="true">Week</button>
+          <button type="button" class="tone-tab" id="tab-month" role="tab" aria-selected="false">Month</button>
+        </div>
+        <button type="button" class="tone-btn" id="btn-export-ics">Export .ics</button>
+        <button type="button" class="tone-btn tone-btn-primary" id="btn-new-event">New Event</button>
+      </div>
+    </header>
+
+    <div class="tone-shell">
+      <aside class="tone-sidebar" aria-label="Calendars">
+        <div class="tone-section-label">
+          <span id="lbl-calendars">Calendars</span>
+          <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-cal-form" aria-label="Create calendar">+</button>
+        </div>
+        <form id="cal-form" class="tone-panel tone-hidden" novalidate>
+          <div class="tone-field">
+            <label class="tone-label" for="cal-name" id="lbl-cal-name">Name</label>
+            <input class="tone-input" id="cal-name" type="text" required placeholder="Team Sync">
+          </div>
+          <div class="tone-field">
+            <label class="tone-label" for="cal-tz" id="lbl-cal-tz">Timezone</label>
+            <input class="tone-input" id="cal-tz" type="text" value="UTC">
+          </div>
+          <div class="tone-inline">
+            <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-save-cal">Create</button>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-cal">Cancel</button>
+          </div>
+        </form>
+        <div class="tone-list" id="calendar-list"></div>
+      </aside>
+
+      <main class="tone-main">
+        <div id="status-banner" class="tone-banner tone-hidden" role="status"></div>
+
+        <form id="event-form" class="tone-panel tone-hidden" novalidate>
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-create-event">Create Event</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-event">Close</button>
+          </div>
+          <div class="tone-form-grid">
+            <div class="tone-field">
+              <label class="tone-label" for="ev-title" id="lbl-ev-title">Title</label>
+              <input class="tone-input" id="ev-title" type="text" required placeholder="Architecture Review">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="ev-location" id="lbl-ev-loc">Location</label>
+              <input class="tone-input" id="ev-location" type="text" placeholder="Room 301 / Online">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="ev-start" id="lbl-ev-start">Start</label>
+              <input class="tone-input" id="ev-start" type="datetime-local" required>
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="ev-end" id="lbl-ev-end">End</label>
+              <input class="tone-input" id="ev-end" type="datetime-local" required>
+            </div>
+          </div>
+          <div class="tone-field">
+            <label class="tone-label" for="ev-desc" id="lbl-ev-desc">Description</label>
+            <textarea class="tone-textarea" id="ev-desc" placeholder="Agenda and notes"></textarea>
+          </div>
+          <div class="tone-inline">
+            <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-event">Save Event</button>
+          </div>
+        </form>
+
+        <section id="ics-panel" class="tone-panel tone-hidden" aria-label="ICS Export">
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-ics-title">RFC 5545 iCalendar (.ics)</h2>
+            <div class="tone-inline">
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-copy-ics">Copy</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-close-ics">Close</button>
+            </div>
+          </div>
+          <pre class="tone-code-block" id="ics-output"></pre>
+        </section>
+
+        <section class="tone-panel" aria-label="Schedule Grid">
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="period-heading">This Week</h2>
+            <div class="tone-inline">
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-prev" aria-label="Previous period">&lt;</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-today">Today</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-next" aria-label="Next period">&gt;</button>
+            </div>
+          </div>
+          <div class="tone-calendar-grid" id="schedule-grid"></div>
+        </section>
+
+        <section class="tone-panel" aria-label="Events List">
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-events">Upcoming Events</h2>
+            <span class="tone-badge" id="event-count">0</span>
+          </div>
+          <div class="tone-stack" id="event-list"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <script defer src="./suite-bridge.js"></script>
+  <script defer src="./app.js"></script>
+</body>
+</html>

@@ -3,7 +3,7 @@ package hubchat
 import (
 	"bytes"
 	"context"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +22,9 @@ var embeddedManifest []byte
 
 //go:embed migrations/0001_init.sql
 var embeddedMigrationSQL string
+
+//go:embed ui/*
+var embeddedUIAssets embed.FS
 
 const (
 	DefaultSlug       = "workspace-hub-chat"
@@ -215,6 +218,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		}
 	}
 
+	suitekit.NormalizePluginTransport(&cfg.Transport, &cfg.Endpoint, &cfg.SocketPath, m.Runtime.Transport)
 	mCopy := suitekit.ApplyRuntimeOverrides(m, cfg.Slug, cfg.Version, cfg.Transport, cfg.Endpoint)
 	p := &Plugin{
 		cfg:            cfg,
@@ -243,12 +247,14 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			wireclient.MethodResourceResolve,
 			wireclient.MethodEventDeliver,
 			wireclient.MethodHTTPInvoke,
+			suitekit.CapabilityHTTPAssets,
+			suitekit.CapabilityUIAssets,
 			wireclient.MethodPluginHealth,
 		},
 		SearchProvider:    DefaultSlug,
 		ResourceProviders: []string{DefaultSlug},
 		Reconnect:         true,
-		Dialer:            cfg.Dialer,
+		Dialer:            suitekit.WrapTransparentDialer(cfg.Transport, cfg.Endpoint, cfg.SocketPath, cfg.Token, cfg.Dialer),
 	})
 
 	p.client.HandleHealth(p.Health).
@@ -802,8 +808,12 @@ func (p *Plugin) HandleEvent(ctx context.Context, evt *extsdk.DomainEvent) error
 	return nil
 }
 
-// HandleHTTP serves ext/wire v2 http.invoke routes for workspace-hub-chat.
+// HandleHTTP serves ext/wire v2 http.invoke routes for workspace-hub-chat,
+// including read-only embedded Tone UI v1.3 assets under /apps/<slug>/*.
 func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+	if res, ok := suitekit.ServeStaticAsset(p.cfg.Slug, embeddedUIAssets, req); ok {
+		return res, nil
+	}
 	segs := suitekit.PathSegments(req.Path)
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 

@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   verify:
-    name: Go Vet, Race Tests, Static Build, Manifest & Tier 2 Packaging Gate
+    name: Go Vet, Race Tests, Static Build, Manifest & Signed Tier 2 Packaging Gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -91,22 +91,26 @@ jobs:
             CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "bin/${slug}" "./${slug}/cmd"
           done
 
-      - name: Tier 2 .fdbpkg smoke & determinism gate
-        env:
-          EVENT_NAME: ${{ github.event_name }}
+      - name: Tier 2 .fdbpkg deterministic Ed25519 signing & verification gate
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
-          else
-            bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1 &
-            p1=$!
-            bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run2 &
-            p2=$!
-            wait "$p1"
-            wait "$p2"
-            diff -u dist-run1/SHA256SUMS.txt dist-run2/SHA256SUMS.txt
-          fi
+          go build -trimpath -buildvcs=false -o bin/fdbpkg-sign ./cmd/fdbpkg-sign
+          KEY_JSON="$(./bin/fdbpkg-sign keygen)"
+          PRIV_B64="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["private_key_b64"])' "${KEY_JSON}")"
+          PUB_B64="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["public_key_b64"])' "${KEY_JSON}")"
+
+          FDBASE_SIGNING_KEY_B64="${PRIV_B64}" bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --require-signature --out-dir dist-run1 &
+          p1=$!
+          FDBASE_SIGNING_KEY_B64="${PRIV_B64}" bash scripts/pack-all.sh --plugins all --targets linux/amd64 --version 0.0.0-ci --require-signature --out-dir dist-run2 &
+          p2=$!
+          wait "$p1"
+          wait "$p2"
+          diff -u dist-run1/SHA256SUMS.txt dist-run2/SHA256SUMS.txt
+
+          for pkg in dist-run1/*.fdbpkg; do
+            ./bin/fdbpkg-sign verify -archive "${pkg}" -pubkey "${PUB_B64}" -require-signature
+          done
+
           python3 - <<'PY'
           import hashlib, json, pathlib, tarfile
 
@@ -116,13 +120,64 @@ jobs:
           for pkg in pkgs:
               with tarfile.open(pkg, "r:gz") as tf:
                   names = set(tf.getnames())
-                  for req in ("checksums.json", "fdbase-extension.json", "icon.svg", "README.md", "README.zh-CN.md", "LICENSE", "NOTICE", "migrations/0001_init.sql"):
+                  for req in ("checksums.json", "signature.ed25519", "fitout.json", "fdbase-extension.json", "icon.svg", "README.md", "README.zh-CN.md", "LICENSE", "NOTICE", "migrations/0001_init.sql"):
                       assert req in names, f"{pkg.name}: missing {req}"
                   sums = json.loads(tf.extractfile("checksums.json").read().decode("utf-8"))
-                  assert sums["algorithm"] == "sha256"
-                  for rel, expected in sums["files"].items():
+                  assert isinstance(sums, dict) and len(sums) > 0, f"{pkg.name}: empty checksums.json"
+                  for rel, expected in sums.items():
+                      assert isinstance(expected, str), f"{pkg.name}: checksums.json must be flat map[string]string"
                       actual = hashlib.sha256(tf.extractfile(rel).read()).hexdigest()
                       assert actual == expected, f"{pkg.name}:{rel} checksum mismatch"
-                  print(f"VERIFIED {pkg.name} ({len(sums['files'])} files, {pkg.stat().st_size} bytes)")
+                  print(f"VERIFIED {pkg.name} ({len(sums)} files, {pkg.stat().st_size} bytes)")
           PY
           rm -rf dist-run1 dist-run2
+
+  pgstore:
+    name: PostgreSQL 17 PGStore Integration Suite (4 Plugins)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ws_ci
+          POSTGRES_PASSWORD: ws_ci_password
+          POSTGRES_DB: workspace_suite_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ws_ci -d workspace_suite_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      GOPROXY: https://proxy.golang.org,direct
+      WORKSPACE_REQUIRE_PG_TESTS: "1"
+      WORKSPACE_TEST_DATABASE_URL: postgres://ws_ci:ws_ci_password@127.0.0.1:5432/workspace_suite_ci?sslmode=disable
+      WORKSPACE_SUITE_TEST_PG_ADMIN_DSN: postgres://ws_ci:ws_ci_password@127.0.0.1:5432/workspace_suite_ci?sslmode=disable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+
+      - name: Setup Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore & save unified Go cache (GOMODCACHE + GOCACHE)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run real PostgreSQL 17 PGStore tests across all 4 plugins
+        run: |
+          set -euo pipefail
+          go test -v -race -count=1 ./workspace-calendar ./workspace-meetings ./workspace-projects ./workspace-hub-chat -run PGStore
