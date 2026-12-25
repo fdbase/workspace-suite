@@ -439,6 +439,9 @@ RETURNING created_at, updated_at`
 }
 
 func (s *PGStore) GetMeeting(ctx context.Context, id string) (*Meeting, error) {
+	if !suitekit.IsUUID(id) {
+		return nil, ErrNotFound
+	}
 	const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, title, source, status,
        audio_filename, audio_mime_type, audio_size_bytes, transcript_md, user_notes_md, enhanced_md,
@@ -563,6 +566,9 @@ RETURNING created_at`
 }
 
 func (s *PGStore) ListAttachments(ctx context.Context, meetingID string) ([]MeetingAttachment, error) {
+	if !suitekit.IsUUID(meetingID) {
+		return []MeetingAttachment{}, nil
+	}
 	const q = `
 SELECT id::text, meeting_id::text, org_id::text, space_id::text, filename, mime_type, size_bytes,
        kind, parse_status, extracted_text, COALESCE(created_by::text, ''), created_at
@@ -644,13 +650,16 @@ func (s *PGStore) SearchMeetings(ctx context.Context, query string, spaceSlugs [
 	if limit <= 0 {
 		limit = 20
 	}
+	if spaceSlugs == nil {
+		spaceSlugs = []string{}
+	}
 	const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, title, source, status,
        audio_filename, audio_mime_type, audio_size_bytes, transcript_md, user_notes_md, enhanced_md,
        action_items, template_key, consent_mode, retention_policy, duration_sec,
        COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_meetings.meetings
-WHERE (cardinality($1::text[]) = 0 OR space_slug = ANY($1::text[]))
+WHERE (COALESCE(cardinality($1::text[]), 0) = 0 OR space_slug = ANY($1::text[]))
   AND ($2 = '' OR to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $2))
 ORDER BY updated_at DESC
 LIMIT $3`
@@ -663,6 +672,13 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
+	if !suitekit.IsUUID(spaceID) {
+		spaceID = ""
+	}
+	spaceSlug = strings.TrimSpace(spaceSlug)
+	if spaceID == "" && spaceSlug == "" {
+		return 0, nil
+	}
 	ct1, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meetings WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
 	if err != nil {
 		return 0, err

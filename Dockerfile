@@ -1,6 +1,6 @@
 # ==============================================================================
 # FDBase Official Workspace Suite Sidecar Images (Tier 3 OCI)
-#   - Builds static CGO_ENABLED=0 plugin binaries against formal extsdk v0.8.0
+#   - Builds static CGO_ENABLED=0 plugin binaries against formal extsdk v0.9.0
 #   - Minimal scratch runtime with CA certificates, running strictly as UID 10002
 # ==============================================================================
 

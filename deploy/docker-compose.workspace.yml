@@ -5,8 +5,10 @@
 #   - All 4 plugins run as non-root UID 10002:10002 with cap_drop: [ALL] and
 #     no-new-privileges:true.
 #   - Each plugin isolates its data in its own app_workspace_* PostgreSQL schema
-#     with zero physical foreign keys to public.* tables.
-#   - All 4 sidecars connect to fdbased over ext/wire v2 (Reverse WebSocket).
+#     with zero physical foreign keys to public.* tables, configured via the
+#     canonical FDBASE_PLUGIN_DATABASE_URL host contract (fail-fast when unset).
+#   - Supports ext/wire v2 over Reverse WebSocket (container default) or shared
+#     Unix Domain Socket (set FDBASE_WIRE_TRANSPORT=unix_socket & FDBASE_WIRE_SOCKET).
 # ==============================================================================
 
 x-sidecar-common: &sidecar-common
@@ -29,10 +31,13 @@ services:
       dockerfile: Dockerfile
       target: workspace-calendar
     environment:
+      FDBASE_PLUGIN_SLUG: "workspace-calendar"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_CALENDAR_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_CALENDAR_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
+      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_CALENDAR_PG_DSN:-${WORKSPACE_PG_DSN:?WORKSPACE_PG_DSN or WORKSPACE_CALENDAR_PG_DSN is required}}"
       WORKSPACE_HEALTH_ADDR: ":18101"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18101/healthz"]
@@ -48,10 +53,13 @@ services:
       dockerfile: Dockerfile
       target: workspace-meetings
     environment:
+      FDBASE_PLUGIN_SLUG: "workspace-meetings"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_MEETINGS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_MEETINGS_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
+      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_MEETINGS_PG_DSN:-${WORKSPACE_PG_DSN:?WORKSPACE_PG_DSN or WORKSPACE_MEETINGS_PG_DSN is required}}"
       MEETINGS_VFS_BASE_URL: "${FDBASE_HOST_API_URL:-http://fdbase:8080}"
       MEETINGS_TICKET_SECRET: "${MEETINGS_TICKET_SECRET:?MEETINGS_TICKET_SECRET is required}"
       WORKSPACE_HEALTH_ADDR: ":18102"
@@ -69,10 +77,13 @@ services:
       dockerfile: Dockerfile
       target: workspace-projects
     environment:
+      FDBASE_PLUGIN_SLUG: "workspace-projects"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_PROJECTS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_PROJECTS_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
+      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_PROJECTS_PG_DSN:-${WORKSPACE_PG_DSN:?WORKSPACE_PG_DSN or WORKSPACE_PROJECTS_PG_DSN is required}}"
       WORKSPACE_HEALTH_ADDR: ":18103"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18103/healthz"]
@@ -88,11 +99,15 @@ services:
       dockerfile: Dockerfile
       target: workspace-hub-chat
     environment:
+      FDBASE_PLUGIN_SLUG: "workspace-hub-chat"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-ws://fdbase:8080/api/v1/ext/wire/ws}}"
+      FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_HUB_CHAT_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_HUB_CHAT_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
+      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_HUB_CHAT_PG_DSN:-${WORKSPACE_PG_DSN:?WORKSPACE_PG_DSN or WORKSPACE_HUB_CHAT_PG_DSN is required}}"
       FDBASE_HOST_API_URL: "${FDBASE_HOST_API_URL:-http://fdbase:8080}"
+      FDBASE_HOST_API_TOKEN: "${FDBASE_HOST_API_TOKEN:-}"
       WORKSPACE_HEALTH_ADDR: ":18104"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18104/healthz"]

@@ -215,6 +215,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		}
 	}
 
+	suitekit.NormalizePluginTransport(&cfg.Transport, &cfg.Endpoint, &cfg.SocketPath, m.Runtime.Transport)
 	mCopy := suitekit.ApplyRuntimeOverrides(m, cfg.Slug, cfg.Version, cfg.Transport, cfg.Endpoint)
 	p := &Plugin{
 		cfg:            cfg,
@@ -327,9 +328,9 @@ func (p *Plugin) authorizeConversation(ctx context.Context, principal extsdk.Pri
 
 // TriggerAgentRunResult combines the DECISIONS #20 guard scope, Headless Run response, and placeholder message.
 type TriggerAgentRunResult struct {
-	Run      HeadlessRunResponse `json:"run"`
-	Scope    VisibilityScope     `json:"visibility_scope"`
-	Message  *Message            `json:"message"`
+	Run     HeadlessRunResponse `json:"run"`
+	Scope   VisibilityScope     `json:"visibility_scope"`
+	Message *Message            `json:"message"`
 }
 
 // TriggerAgentRun enforces DECISIONS #20 visibility guard and invokes fdbased Headless Agent Run API.

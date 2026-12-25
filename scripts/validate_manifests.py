@@ -161,6 +161,10 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
     runtime = data.get("runtime")
     if not isinstance(runtime, dict) or runtime.get("tier") != "sidecar":
         errs.append(f"{rel}: runtime.tier must be 'sidecar'")
+    if isinstance(runtime, dict) and runtime.get("transport") != "unix_socket":
+        errs.append(f"{rel}: runtime.transport must be 'unix_socket' for Tier-2 sidecar parity, got {runtime.get('transport')!r}")
+    if isinstance(runtime, dict) and runtime.get("endpoint"):
+        errs.append(f"{rel}: runtime.endpoint must be omitted for unix_socket sidecar manifests")
     if isinstance(runtime, dict) and not runtime.get("healthcheck"):
         errs.append(f"{rel}: runtime.healthcheck is required")
 

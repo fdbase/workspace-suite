@@ -73,6 +73,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Store = NewMemoryStore()
 	}
 
+	suitekit.NormalizePluginTransport(&cfg.Transport, &cfg.Endpoint, &cfg.SocketPath, m.Runtime.Transport)
 	mCopy := suitekit.ApplyRuntimeOverrides(m, cfg.Slug, cfg.Version, cfg.Transport, cfg.Endpoint)
 	p := &Plugin{
 		cfg:      cfg,

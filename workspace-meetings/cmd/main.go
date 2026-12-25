@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/workspace-suite/pkg/suitekit"
 	meetings "github.com/fdbase/workspace-suite/workspace-meetings"
 )
@@ -18,65 +19,66 @@ import (
 var Version = "0.9.0"
 
 func main() {
+	rtFlags := suitekit.RegisterRuntimeFlags(flag.CommandLine, string(extsdk.TransportUnixSocket), meetings.SchemaName)
 	var (
-		healthProbeURL = flag.String("healthcheck-url", "", "optional one-shot HTTP GET probe URL for scratch container healthchecks")
-		transport      = flag.String("transport", suitekit.EnvOrDefault("FDBASE_WIRE_TRANSPORT", "reverse_ws"), "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint       = flag.String("endpoint", suitekit.EnvOrDefault("FDBASE_WIRE_ENDPOINT", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host wire v2 endpoint")
-		sockPath       = flag.String("socket", suitekit.EnvOrDefault("FDBASE_WIRE_SOCKET", ""), "host Unix Domain Socket path")
-		token          = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		heartbeat      = flag.Duration("heartbeat", suitekit.EnvDurationOrDefault("FDBASE_WIRE_HEARTBEAT", suitekit.DefaultHeartbeatInterval), "plugin.health heartbeat interval")
-		dbDSN          = flag.String("database-url", os.Getenv("DATABASE_URL"), "PostgreSQL DSN for app_workspace_meetings (uses in-memory store when blank)")
-		vfsBaseURL     = flag.String("vfs-base-url", suitekit.EnvOrDefault("MEETINGS_VFS_BASE_URL", meetings.DefaultVFSBaseURL), "internal FDBase VFS base URL for scoped-ticket audio streaming")
-		ticketSecret   = flag.String("ticket-secret", os.Getenv("MEETINGS_TICKET_SECRET"), "HMAC-SHA256 signing secret for scoped audio stream tickets")
-		ticketTTL      = flag.Duration("ticket-ttl", suitekit.EnvDurationOrDefault("MEETINGS_TICKET_TTL", meetings.DefaultTicketTTL), "scoped audio ticket lifetime")
-		healthAddr     = flag.String("health-addr", suitekit.EnvOrDefault("WORKSPACE_HEALTH_ADDR", ""), "optional local HTTP address serving /healthz")
+		vfsBaseURL   = flag.String("vfs-base-url", suitekit.EnvOrDefault("MEETINGS_VFS_BASE_URL", meetings.DefaultVFSBaseURL), "internal FDBase VFS base URL for scoped-ticket audio streaming")
+		ticketSecret = flag.String("ticket-secret", os.Getenv("MEETINGS_TICKET_SECRET"), "HMAC-SHA256 signing secret for scoped audio stream tickets")
+		ticketTTL    = flag.Duration("ticket-ttl", suitekit.EnvDurationOrDefault("MEETINGS_TICKET_TTL", meetings.DefaultTicketTTL), "scoped audio ticket lifetime")
 	)
 	flag.Parse()
 
-	if strings.TrimSpace(*healthProbeURL) != "" {
-		os.Exit(suitekit.RunHealthcheckProbe(strings.TrimSpace(*healthProbeURL)))
+	rtCfg, err := rtFlags.Resolve()
+	if err != nil {
+		slog.Error("invalid workspace-meetings runtime configuration", "error", err)
+		os.Exit(2)
+	}
+
+	if rtCfg.HealthProbeURL != "" {
+		os.Exit(suitekit.RunHealthcheckProbe(rtCfg.HealthProbeURL))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var store meetings.Store
-	if strings.TrimSpace(*dbDSN) != "" {
-		pgStore, err := meetings.NewPGStore(ctx, *dbDSN)
+	if rtCfg.UseMemoryStore {
+		slog.Warn("running workspace-meetings with ephemeral in-memory store (--memory)", "schema", meetings.SchemaName)
+		store = meetings.NewMemoryStore()
+	} else {
+		pgStore, err := meetings.NewPGStore(ctx, rtCfg.DatabaseURL)
 		if err != nil {
-			slog.Error("init workspace-meetings PGStore failed", "error", suitekit.ScrubSecrets(err.Error(), *token, *dbDSN, *ticketSecret))
+			slog.Error("init workspace-meetings PGStore failed", "error", suitekit.ScrubSecrets(err.Error(), rtCfg.Token, rtCfg.DatabaseURL, *ticketSecret))
 			os.Exit(1)
 		}
+		slog.Info("workspace-meetings connected to PostgreSQL", "schema", meetings.SchemaName, "dsn_source", rtCfg.DatabaseSource)
 		store = pgStore
-	} else {
-		store = meetings.NewMemoryStore()
 	}
 
 	plug, err := meetings.NewPlugin(meetings.Config{
 		Slug:              meetings.DefaultSlug,
 		Version:           Version,
-		Transport:         *transport,
-		Endpoint:          *endpoint,
-		SocketPath:        *sockPath,
-		Token:             *token,
-		HeartbeatInterval: *heartbeat,
+		Transport:         rtCfg.Transport,
+		Endpoint:          rtCfg.Endpoint,
+		SocketPath:        rtCfg.SocketPath,
+		Token:             rtCfg.Token,
+		HeartbeatInterval: rtCfg.HeartbeatInterval,
 		VFSBaseURL:        *vfsBaseURL,
 		TicketSecret:      *ticketSecret,
 		TicketTTL:         *ticketTTL,
 		Store:             store,
 	})
 	if err != nil {
-		slog.Error("init workspace-meetings failed", "error", suitekit.ScrubSecrets(err.Error(), *token, *dbDSN, *ticketSecret))
+		slog.Error("init workspace-meetings failed", "error", suitekit.ScrubSecrets(err.Error(), rtCfg.Token, rtCfg.DatabaseURL, *ticketSecret))
 		os.Exit(1)
 	}
 	defer plug.Close()
 
-	if strings.TrimSpace(*healthAddr) != "" {
-		suitekit.StartHealthServer(ctx, strings.TrimSpace(*healthAddr), plug.Health)
+	if strings.TrimSpace(rtCfg.HealthAddr) != "" {
+		suitekit.StartHealthServer(ctx, strings.TrimSpace(rtCfg.HealthAddr), plug.Health)
 	}
 
 	if err := plug.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("workspace-meetings exited with error", "error", suitekit.ScrubSecrets(err.Error(), *token, *dbDSN, *ticketSecret))
+		slog.Error("workspace-meetings exited with error", "error", suitekit.ScrubSecrets(err.Error(), rtCfg.Token, rtCfg.DatabaseURL, *ticketSecret))
 		os.Exit(1)
 	}
 }

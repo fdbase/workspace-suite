@@ -519,6 +519,9 @@ RETURNING created_at, updated_at`
 }
 
 func (s *PGStore) GetCalendar(ctx context.Context, id string) (*Calendar, error) {
+	if !suitekit.IsUUID(id) {
+		return nil, ErrNotFound
+	}
 	const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, COALESCE(owner_id::text, ''),
        name, description, color_token, timezone, visibility, provider, is_read_only, created_at, updated_at
@@ -637,6 +640,9 @@ VALUES ($1,$2,$3,'upsert',$4)`
 }
 
 func (s *PGStore) GetEvent(ctx context.Context, id string) (*Event, error) {
+	if !suitekit.IsUUID(id) {
+		return nil, ErrNotFound
+	}
 	const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, calendar_id::text,
        title, description, location, conference_url, start_utc, end_utc, start_tz, end_tz,
@@ -675,6 +681,9 @@ func (s *PGStore) UpdateEvent(ctx context.Context, ev Event) (*Event, error) {
 	if ev.Location != "" {
 		cur.Location = ev.Location
 	}
+	if ev.ConferenceURL != "" {
+		cur.ConferenceURL = ev.ConferenceURL
+	}
 	if !ev.StartUTC.IsZero() {
 		cur.StartUTC = ev.StartUTC.UTC()
 	}
@@ -688,31 +697,89 @@ func (s *PGStore) UpdateEvent(ctx context.Context, ev Event) (*Event, error) {
 		cur.Status = ev.Status
 	}
 	cur.Sequence++
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	const q = `
 UPDATE app_workspace_calendar.calendar_events
-SET title=$2, description=$3, location=$4, start_utc=$5, end_utc=$6,
-    dtstart_local=$5, dtend_local=$6, status=$7, sequence=$8, updated_at=now()
+SET title=$2, description=$3, location=$4, conference_url=$5, start_utc=$6::timestamptz, end_utc=$7::timestamptz,
+    dtstart_local=($6::timestamptz AT TIME ZONE 'UTC'), dtend_local=($7::timestamptz AT TIME ZONE 'UTC'),
+    status=$8, sequence=$9, updated_at=now()
 WHERE id=$1::uuid AND deleted_at IS NULL
 RETURNING updated_at`
-	if err := s.pool.QueryRow(ctx, q, cur.ID, cur.Title, cur.Description, cur.Location, cur.StartUTC, cur.EndUTC, cur.Status, cur.Sequence).Scan(&cur.UpdatedAt); err != nil {
+	if err := tx.QueryRow(ctx, q, cur.ID, cur.Title, cur.Description, cur.Location, cur.ConferenceURL, cur.StartUTC, cur.EndUTC, cur.Status, cur.Sequence).Scan(&cur.UpdatedAt); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM app_workspace_calendar.event_occurrences WHERE event_id = $1::uuid`, cur.ID); err != nil {
+		return nil, fmt.Errorf("clear event_occurrences: %w", err)
+	}
+	const insOcc = `
+INSERT INTO app_workspace_calendar.event_occurrences
+  (org_id, space_id, calendar_id, event_id, master_event_id, start_utc, end_utc, is_all_day, status, transparency)
+VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9)`
+	if _, err := tx.Exec(ctx, insOcc,
+		cur.OrgID, cur.SpaceID, cur.CalendarID, cur.ID, cur.StartUTC, cur.EndUTC, cur.IsAllDay, cur.Status, cur.Transparency,
+	); err != nil {
+		return nil, fmt.Errorf("refresh event_occurrences: %w", err)
+	}
+
+	payload, _ := json.Marshal(map[string]any{"event_id": cur.ID, "title": cur.Title, "sequence": cur.Sequence})
+	const insOutbox = `
+INSERT INTO app_workspace_calendar.calendar_sync_outbox (org_id, calendar_id, event_id, operation, payload)
+VALUES ($1,$2,$3,'upsert',$4)`
+	if _, err := tx.Exec(ctx, insOutbox, cur.OrgID, cur.CalendarID, cur.ID, payload); err != nil {
+		return nil, fmt.Errorf("insert calendar_sync_outbox: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return cur, nil
 }
 
 func (s *PGStore) DeleteEvent(ctx context.Context, id string) error {
-	const q = `UPDATE app_workspace_calendar.calendar_events SET deleted_at = now(), updated_at = now() WHERE id = $1::uuid AND deleted_at IS NULL`
-	ct, err := s.pool.Exec(ctx, q, id)
+	if !suitekit.IsUUID(id) {
+		return ErrNotFound
+	}
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if ct.RowsAffected() == 0 {
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var orgID, calendarID string
+	err = tx.QueryRow(ctx, `
+UPDATE app_workspace_calendar.calendar_events
+SET deleted_at = now(), updated_at = now()
+WHERE id = $1::uuid AND deleted_at IS NULL
+RETURNING org_id::text, calendar_id::text`, id).Scan(&orgID, &calendarID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM app_workspace_calendar.event_occurrences WHERE event_id = $1::uuid`, id); err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]any{"event_id": id})
+	if _, err := tx.Exec(ctx, `
+INSERT INTO app_workspace_calendar.calendar_sync_outbox (org_id, calendar_id, event_id, operation, payload)
+VALUES ($1,$2,$3,'delete',$4)`, orgID, calendarID, id, payload); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *PGStore) ListEvents(ctx context.Context, filter EventFilter) ([]Event, error) {
+	if filter.CalendarID != "" && !suitekit.IsUUID(filter.CalendarID) {
+		return []Event{}, nil
+	}
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 200
@@ -727,9 +794,11 @@ WHERE deleted_at IS NULL
   AND ($1 = '' OR space_slug = $1)
   AND ($2 = '' OR calendar_id = NULLIF($2, '')::uuid)
   AND ($3 = '' OR title ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR location ILIKE '%' || $3 || '%')
+  AND ($4::timestamptz IS NULL OR end_utc >= $4::timestamptz)
+  AND ($5::timestamptz IS NULL OR start_utc <= $5::timestamptz)
 ORDER BY start_utc ASC
-LIMIT $4`
-	rows, err := s.pool.Query(ctx, q, filter.SpaceSlug, filter.CalendarID, filter.Query, limit)
+LIMIT $6`
+	rows, err := s.pool.Query(ctx, q, filter.SpaceSlug, filter.CalendarID, filter.Query, filter.FromUTC, filter.ToUTC, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -755,6 +824,9 @@ func (s *PGStore) SearchEvents(ctx context.Context, query string, spaceSlugs []s
 	if limit <= 0 {
 		limit = 20
 	}
+	if spaceSlugs == nil {
+		spaceSlugs = []string{}
+	}
 	const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, calendar_id::text,
        title, description, location, conference_url, start_utc, end_utc, start_tz, end_tz,
@@ -762,7 +834,7 @@ SELECT id::text, org_id::text, space_id::text, space_slug, calendar_id::text,
        COALESCE(created_by::text, ''), created_at, updated_at
 FROM app_workspace_calendar.calendar_events
 WHERE deleted_at IS NULL
-  AND (cardinality($1::text[]) = 0 OR space_slug = ANY($1::text[]))
+  AND (COALESCE(cardinality($1::text[]), 0) = 0 OR space_slug = ANY($1::text[]))
   AND ($2 = '' OR to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(description,'') || ' ' || coalesce(location,'')) @@ plainto_tsquery('simple', $2))
 ORDER BY updated_at DESC
 LIMIT $3`
@@ -789,6 +861,13 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
+	if !suitekit.IsUUID(spaceID) {
+		spaceID = ""
+	}
+	spaceSlug = strings.TrimSpace(spaceSlug)
+	if spaceID == "" && spaceSlug == "" {
+		return 0, nil
+	}
 	const q = `
 DELETE FROM app_workspace_calendar.calendars
 WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`
