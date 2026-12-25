@@ -41,6 +41,12 @@ func TestMeetingsManifestAndSchemaIsolation(t *testing.T) {
 	if !strings.Contains(embeddedMigrationSQL, "'audio'") {
 		t.Fatalf("0001_init.sql meeting_attachments CHECK must allow 'audio' to match UI app.js")
 	}
+	for _, sub := range p.Manifest().Events.Subscribes {
+		lower := strings.ToLower(strings.TrimSpace(sub))
+		if strings.Contains(lower, "*") || lower == "core" || strings.HasPrefix(lower, "core.") || lower == "approval" || strings.HasPrefix(lower, "approval.") {
+			t.Fatalf("manifest events.subscribes contains host-reserved or wildcard event pattern %q (targeted approval.decided callbacks are delivered automatically via BindCordisWireApprovals)", sub)
+		}
+	}
 }
 
 func TestMeetingsHostScopedTicketDECISIONS26Contract(t *testing.T) {
