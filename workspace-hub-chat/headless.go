@@ -101,14 +101,61 @@ func (c *HTTPHeadlessRunClient) applyAuthHeaders(req *http.Request) {
 	}
 }
 
+// Non-body audit/scope headers forwarded alongside POST /api/v1/agent/runs so
+// DECISIONS #20 metadata is never placed in the strict CreateAgentRunInputBody JSON payload.
+const (
+	HeaderConversationVisibility = "X-FDBase-Conversation-Visibility"
+	HeaderEffectivePrincipals    = "X-FDBase-Effective-Principals"
+	HeaderGuardPolicy            = "X-FDBase-Guard-Policy"
+	HeaderAgentSlug              = "X-FDBase-Agent-Slug"
+	HeaderTriggeredByUserID      = "X-FDBase-Triggered-By-User-ID"
+)
+
+// createAgentRunWireBody strictly matches fdbase OpenAPI CreateAgentRunInputBody
+// (`additionalProperties: false`, rejecting unknown properties with HTTP 422).
+type createAgentRunWireBody struct {
+	SpaceID             string `json:"space_id,omitempty"`
+	SpaceSlug           string `json:"space_slug,omitempty"`
+	ConversationID      string `json:"conversation_id,omitempty"`
+	Prompt              string `json:"prompt"`
+	Engine              string `json:"engine,omitempty"`
+	ModelAlias          string `json:"model_alias,omitempty"`
+	Mode                string `json:"mode,omitempty"`
+	BillingMode         string `json:"billing_mode,omitempty"`
+	AgentProfileID      string `json:"agent_profile_id,omitempty"`
+	ParentRunID         string `json:"parent_run_id,omitempty"`
+	ThreadRootMessageID *int64 `json:"thread_root_message_id,omitempty"`
+	ApprovalMode        string `json:"approval_mode,omitempty"`
+	Wait                bool   `json:"wait,omitempty"`
+	TimeoutSeconds      int    `json:"timeout_seconds,omitempty"`
+}
+
 // StartRun submits a headless inference request to POST <BaseURL>/api/v1/agent/runs.
-// It decodes both canonical fdbased StartRunResult (`{"run":{"id":...,"status":...},"output":...}`)
+// It marshals only the fields permitted by fdbase OpenAPI CreateAgentRunInputBody and decodes both
+// canonical fdbased StartRunResult (`{"run":{"id":...,"status":...},"output":...}`)
 // and flat mock payloads (`{"run_id":...,"status":...,"summary":...}`).
 func (c *HTTPHeadlessRunClient) StartRun(ctx context.Context, req HeadlessRunRequest) (*HeadlessRunResponse, error) {
-	if strings.TrimSpace(req.Mode) == "" {
-		req.Mode = "execute"
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = "execute"
 	}
-	body, err := json.Marshal(req)
+	wireBody := createAgentRunWireBody{
+		SpaceID:             req.SpaceID,
+		SpaceSlug:           req.SpaceSlug,
+		ConversationID:      req.ConversationID,
+		Prompt:              req.Prompt,
+		Engine:              req.Engine,
+		ModelAlias:          req.ModelAlias,
+		Mode:                mode,
+		BillingMode:         req.BillingMode,
+		AgentProfileID:      req.AgentProfileID,
+		ParentRunID:         req.ParentRunID,
+		ThreadRootMessageID: req.ThreadRootMessageID,
+		ApprovalMode:        req.ApprovalMode,
+		Wait:                req.Wait,
+		TimeoutSeconds:      req.TimeoutSeconds,
+	}
+	body, err := json.Marshal(wireBody)
 	if err != nil {
 		return nil, err
 	}
@@ -118,6 +165,21 @@ func (c *HTTPHeadlessRunClient) StartRun(ctx context.Context, req HeadlessRunReq
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if v := strings.TrimSpace(req.ConversationVisibility); v != "" {
+		httpReq.Header.Set(HeaderConversationVisibility, v)
+	}
+	if len(req.EffectivePrincipals) > 0 {
+		httpReq.Header.Set(HeaderEffectivePrincipals, strings.Join(req.EffectivePrincipals, ","))
+	}
+	if v := strings.TrimSpace(req.GuardPolicy); v != "" {
+		httpReq.Header.Set(HeaderGuardPolicy, v)
+	}
+	if v := strings.TrimSpace(req.AgentSlug); v != "" {
+		httpReq.Header.Set(HeaderAgentSlug, v)
+	}
+	if v := strings.TrimSpace(req.TriggeredByUserID); v != "" {
+		httpReq.Header.Set(HeaderTriggeredByUserID, v)
+	}
 	c.applyAuthHeaders(httpReq)
 
 	resp, err := c.httpClient().Do(httpReq)
@@ -235,6 +297,7 @@ func (c *HTTPHeadlessRunClient) ListRuns(ctx context.Context, spaceID, spaceSlug
 			Status         string `json:"status"`
 			Error          string `json:"error"`
 			CreatedAt      string `json:"created_at"`
+			StartedAt      string `json:"started_at"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(respBody, &raw); err != nil {
@@ -254,7 +317,7 @@ func (c *HTTPHeadlessRunClient) ListRuns(ctx context.Context, spaceID, spaceSlug
 			ModelAlias:     it.ModelAlias,
 			Status:         it.Status,
 			Error:          it.Error,
-			CreatedAt:      it.CreatedAt,
+			CreatedAt:      defaultNonEmpty(it.CreatedAt, it.StartedAt),
 		})
 	}
 	return out, nil

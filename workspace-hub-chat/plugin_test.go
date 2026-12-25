@@ -44,18 +44,31 @@ func TestHubChatDECISIONS20PublicChannelGuardAndHeadlessRunAPI(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		mu          sync.Mutex
-		capturedReq HeadlessRunRequest
-		gotToken    string
+		mu             sync.Mutex
+		capturedBody   createAgentRunWireBody
+		gotToken       string
+		gotVisibility  string
+		gotGuardPolicy string
+		gotPrincipals  string
 	)
 	hostAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/agent/runs" || r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		var wire createAgentRunWireBody
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&wire); err != nil {
+			http.Error(w, "unknown or invalid field: "+err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
 		mu.Lock()
 		gotToken = r.Header.Get(wireclient.HeaderPluginToken)
-		_ = json.NewDecoder(r.Body).Decode(&capturedReq)
+		gotVisibility = r.Header.Get(HeaderConversationVisibility)
+		gotGuardPolicy = r.Header.Get(HeaderGuardPolicy)
+		gotPrincipals = r.Header.Get(HeaderEffectivePrincipals)
+		capturedBody = wire
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(HeadlessRunResponse{
@@ -125,18 +138,31 @@ func TestHubChatDECISIONS20PublicChannelGuardAndHeadlessRunAPI(t *testing.T) {
 	}
 
 	mu.Lock()
-	reqCopy := capturedReq
+	bodyCopy := capturedBody
 	tokCopy := gotToken
+	visCopy := gotVisibility
+	guardCopy := gotGuardPolicy
+	princCopy := gotPrincipals
 	mu.Unlock()
 
 	if tokCopy != "plugin-secret-tok" {
 		t.Fatalf("expected X-FDBase-Plugin-Token forwarded, got %q", tokCopy)
 	}
-	if reqCopy.ConversationVisibility != "space" || reqCopy.GuardPolicy != GuardPolicyDEC20Public {
-		t.Fatalf("DECISIONS #20 violation: expected public guard, got %+v", reqCopy)
+	if bodyCopy.SpaceID != "sp-eng" || bodyCopy.ConversationID != ch.ID {
+		t.Fatalf("unexpected wire body: %+v", bodyCopy)
 	}
-	if len(reqCopy.EffectivePrincipals) != 1 || reqCopy.EffectivePrincipals[0] != "space:sp-eng" {
-		t.Fatalf("DECISIONS #20 VIOLATION: owner in public #channel MUST be narrowed strictly to ['space:sp-eng'], got %v", reqCopy.EffectivePrincipals)
+	if visCopy != "space" || guardCopy != GuardPolicyDEC20Public {
+		t.Fatalf("DECISIONS #20 violation: expected public guard headers, got vis=%q guard=%q", visCopy, guardCopy)
+	}
+	if princCopy != "space:sp-eng" {
+		t.Fatalf("DECISIONS #20 VIOLATION: owner in public #channel MUST be narrowed strictly to 'space:sp-eng', got %q", princCopy)
+	}
+	var triggerOut TriggerAgentRunResult
+	if err := json.Unmarshal(httpRes.Body, &triggerOut); err != nil {
+		t.Fatalf("unmarshal trigger-run response: %v", err)
+	}
+	if triggerOut.Scope.GuardPolicy != GuardPolicyDEC20Public || len(triggerOut.Scope.EffectivePrincipals) != 1 || triggerOut.Scope.EffectivePrincipals[0] != "space:sp-eng" {
+		t.Fatalf("DECISIONS #20 VIOLATION in response scope: %+v", triggerOut.Scope)
 	}
 
 	// Deliver agent.run.finished CloudEvent -> completes soft-referenced run message
