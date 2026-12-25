@@ -11,6 +11,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/workspace-suite/pkg/suitekit"
 )
 
 func TestCalendarManifestAndSchemaIsolation(t *testing.T) {
@@ -198,4 +199,96 @@ func TestCalendarConcurrentRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestCalendarStaticUICSPAndAPIProxyContract(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	// Verify manifest declares L2-03 static /apps/workspace-calendar/index.html UI slots.
+	var foundView bool
+	for _, slot := range p.Manifest().UISlots {
+		if slot.Slot == extsdk.UISlotViewRoute && slot.Entry == "/apps/workspace-calendar/index.html" {
+			foundView = true
+			if slot.Props["render_tier"] != "l2_iframe" {
+				t.Fatalf("expected render_tier=l2_iframe on view.route, got %+v", slot.Props)
+			}
+		}
+	}
+	if !foundView {
+		t.Fatalf("expected view.route slot with /apps/workspace-calendar/index.html entry")
+	}
+
+	// Verify HTML, JS, CSS static asset responses & strict CSP headers.
+	htmlRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-calendar/",
+	})
+	if err != nil || htmlRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /apps/workspace-calendar/ failed: err=%v res=%+v", err, htmlRes)
+	}
+	if got := htmlRes.Headers["Content-Security-Policy"]; got != suitekit.StaticAssetCSP {
+		t.Fatalf("unexpected CSP header: %q", got)
+	}
+	htmlBytes, err := suitekit.DecodeTransparentBody(htmlRes)
+	if err != nil {
+		t.Fatalf("decode HTML: %v", err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{`href="./tone.css"`, `src="./suite-bridge.js"`, `src="./app.js"`, `btn-export-ics`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("calendar HTML missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"https://", "http://", "onclick="} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("calendar HTML violates zero-CDN / CSP rule (%q)", forbidden)
+		}
+	}
+
+	jsRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-calendar/app.js",
+	})
+	if err != nil || jsRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET app.js failed: err=%v res=%+v", err, jsRes)
+	}
+	jsBytes, err := suitekit.DecodeTransparentBody(jsRes)
+	if err != nil {
+		t.Fatalf("decode app.js: %v", err)
+	}
+	js := string(jsBytes)
+	if !strings.Contains(js, `createClient("workspace-calendar")`) || !strings.Contains(js, `/export.ics`) {
+		t.Fatalf("calendar app.js missing api_proxy client or .ics export wiring")
+	}
+	if strings.Contains(js, "fetch(") {
+		t.Fatalf("calendar app.js must use MessageChannel api_proxy instead of direct fetch()")
+	}
+
+	// Verify bridge uses MessageChannel fdbase:rpc-init + api_proxy.
+	bridgeRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-calendar/suite-bridge.js",
+	})
+	if err != nil || bridgeRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET suite-bridge.js failed: err=%v res=%+v", err, bridgeRes)
+	}
+	bridgeBytes, _ := suitekit.DecodeTransparentBody(bridgeRes)
+	for _, want := range []string{"fdbase:rpc-init", "fdbase.shell.rpc", "api_proxy", "theme_state_changed"} {
+		if !strings.Contains(string(bridgeBytes), want) {
+			t.Fatalf("suite-bridge.js missing protocol token %q", want)
+		}
+	}
+
+	// Verify POST rejected with 405 and traversal rejected with 400.
+	if postRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Method: http.MethodPost, Path: "/apps/workspace-calendar/index.html"}); postRes.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST static asset, got %d", postRes.StatusCode)
+	}
+	if badRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/apps/workspace-calendar/%2e%2e/secret"}); badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on traversal, got %d", badRes.StatusCode)
+	}
 }

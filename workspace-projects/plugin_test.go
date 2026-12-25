@@ -10,6 +10,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/workspace-suite/pkg/suitekit"
 )
 
 func TestProjectsManifestAndSchemaIsolation(t *testing.T) {
@@ -235,5 +236,58 @@ func TestProjectsPrivateSubresourceAndToolIDORGuard(t *testing.T) {
 	activeMems, _ := p.Store().ListMemories(ctx, proj.ID, "active")
 	if len(activeMems) != 0 {
 		t.Fatalf("IDOR VIOLATION: attacker approved private memory")
+	}
+}
+
+func TestProjectsStaticUICSPAndAPIProxyContract(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	htmlRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-projects/index.html",
+	})
+	if err != nil || htmlRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /apps/workspace-projects/index.html failed: err=%v res=%+v", err, htmlRes)
+	}
+	if htmlRes.Headers["Content-Security-Policy"] != suitekit.StaticAssetCSP {
+		t.Fatalf("unexpected CSP: %q", htmlRes.Headers["Content-Security-Policy"])
+	}
+	htmlBytes, err := suitekit.DecodeTransparentBody(htmlRes)
+	if err != nil {
+		t.Fatalf("decode HTML: %v", err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{`href="./tone.css"`, `src="./suite-bridge.js"`, `src="./app.js"`, `memory-list`, `link-list`, `member-list`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("projects HTML missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"https://", "http://", "onclick="} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("projects HTML violates zero-CDN / CSP rule (%q)", forbidden)
+		}
+	}
+
+	jsRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method: http.MethodGet,
+		Path:   "/apps/workspace-projects/app.js",
+	})
+	if err != nil || jsRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET app.js failed: err=%v res=%+v", err, jsRes)
+	}
+	jsBytes, _ := suitekit.DecodeTransparentBody(jsRes)
+	js := string(jsBytes)
+	for _, want := range []string{`createClient("workspace-projects")`, `/approve`, `/links`, `/members`, `/context-pack`} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("projects app.js missing %q", want)
+		}
+	}
+	if strings.Contains(js, "fetch(") {
+		t.Fatalf("projects app.js must use MessageChannel api_proxy instead of direct fetch()")
 	}
 }

@@ -177,12 +177,14 @@ for target in "${TARGET_LIST[@]}"; do
     cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
     cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
 
-    for req_asset in icon.svg README.md README.zh-CN.md; do
+    for req_asset in icon.svg README.md README.zh-CN.md ui/index.html ui/app.js; do
       if [[ ! -f "${REPO_ROOT}/${slug}/${req_asset}" ]]; then
         echo "ERROR: ${slug} is missing required ${req_asset}" >&2
         exit 2
       fi
-      cp "${REPO_ROOT}/${slug}/${req_asset}" "${stage}/${req_asset}"
+      if [[ "${req_asset}" != ui/* ]]; then
+        cp "${REPO_ROOT}/${slug}/${req_asset}" "${stage}/${req_asset}"
+      fi
     done
 
     for sql_file in "${REPO_ROOT}/${slug}/migrations"/*.sql; do

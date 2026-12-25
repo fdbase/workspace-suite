@@ -54,6 +54,7 @@
     "fdb.tool.provider",
     "fdb.search.provider",
     "fdb.resource.resolver",
+    "http.assets",
     "cap.workspace.meetings/v1"
   ],
   "events": {
@@ -83,11 +84,16 @@
       },
       "icon": "mic",
       "path": "/workspace/meetings",
+      "entry": "/apps/workspace-meetings/index.html",
       "order": 25,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-meetings",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-meetings-view",
@@ -97,10 +103,16 @@
         "zh-CN": "协作会议"
       },
       "path": "/workspace/meetings",
+      "entry": "/apps/workspace-meetings/index.html",
+      "order": 25,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-meetings",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-meetings-drawer",
@@ -109,12 +121,16 @@
         "en": "Meeting Notes",
         "zh-CN": "会议纪要"
       },
+      "entry": "/apps/workspace-meetings/index.html",
       "uri_pattern": "fdb://*/workspace-meetings/meeting/*",
       "order": 25,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "render_tier": "l2_iframe"
+      }
     }
   ]
 }

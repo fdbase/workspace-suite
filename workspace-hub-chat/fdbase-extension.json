@@ -52,6 +52,7 @@
     "fdb.tool.provider",
     "fdb.search.provider",
     "fdb.resource.resolver",
+    "http.assets",
     "cap.workspace.hub-chat/v1"
   ],
   "events": {
@@ -85,11 +86,16 @@
       },
       "icon": "message-square",
       "path": "/workspace/hub-chat",
+      "entry": "/apps/workspace-hub-chat/index.html",
       "order": 10,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-hub-chat",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-hub-chat-view",
@@ -99,10 +105,16 @@
         "zh-CN": "协作频道与编排室"
       },
       "path": "/workspace/hub-chat",
+      "entry": "/apps/workspace-hub-chat/index.html",
+      "order": 10,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-hub-chat",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-hub-chat-drawer",
@@ -111,12 +123,16 @@
         "en": "Conversation Thread",
         "zh-CN": "会话详情"
       },
+      "entry": "/apps/workspace-hub-chat/index.html",
       "uri_pattern": "fdb://*/workspace-hub-chat/conversation/*",
       "order": 10,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "render_tier": "l2_iframe"
+      }
     }
   ]
 }

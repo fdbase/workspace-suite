@@ -1,18 +1,29 @@
 # ==============================================================================
-# FDBase Official Workspace Suite — One-Command 4-Sidecar Compose Stack
+# FDBase Official Workspace Suite — Production 4-Sidecar Compose Stack (v0.9.0)
 #
-# Security & Isolation Highlights (ADR-0006 Plan B):
-#   - All 4 plugins run as non-root UID 10002:10002 with cap_drop: [ALL] and
-#     no-new-privileges:true.
-#   - Each plugin isolates its data in its own app_workspace_* PostgreSQL schema
-#     with zero physical foreign keys to public.* tables.
-#   - All 4 sidecars connect to fdbased over ext/wire v2 (Reverse WebSocket).
+# Deployment Modes (ADR-0006 Plan B + L2-02/L2-03):
+#   1. Attach to existing fdbase-prod control plane (e.g. /opt/fdbase):
+#        export FDBASE_GATEWAY_URL=http://fdbase:8080
+#        export FDBASE_PLUGIN_TOKEN=<your-plugin-token>
+#        export DATABASE_URL=postgres://<user>:<pass>@postgres:5432/fdbase?sslmode=disable
+#        docker compose -f deploy/docker-compose.workspace.yml up -d
+#   2. Custom / standalone Docker network:
+#        export FDBASE_DOCKER_NETWORK=my_fdbase_net
+#        docker compose -f deploy/docker-compose.workspace.yml up -d
+#
+# Security & Isolation Highlights:
+#   - Non-root UID 10002:10002, read_only: true, cap_drop: [ALL], no-new-privileges:true.
+#   - L2-02 app_schema DSN support (FDBASE_APP_SCHEMA_DSN / DATABASE_URL) with strict
+#     per-connection search_path=app_workspace_<slug> isolation.
+#   - L2-03 embedded Tone UI v1.3 static assets served over ext/wire v2 (/apps/<slug>/*).
 # ==============================================================================
 
 x-sidecar-common: &sidecar-common
   restart: unless-stopped
   user: "10002:10002"
   read_only: true
+  tmpfs:
+    - /tmp:noexec,nosuid,size=16m
   security_opt:
     - no-new-privileges:true
   cap_drop:
@@ -29,16 +40,19 @@ services:
       dockerfile: Dockerfile
       target: workspace-calendar
     environment:
+      FDBASE_GATEWAY_URL: "${FDBASE_GATEWAY_URL:-http://fdbase:8080}"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_CALENDAR_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_CALENDAR_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_CALENDAR_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
+      DATABASE_URL: "${WORKSPACE_CALENDAR_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
       WORKSPACE_HEALTH_ADDR: ":18101"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18101/healthz"]
       interval: 15s
       timeout: 5s
       retries: 3
+      start_period: 10s
 
   workspace-meetings:
     <<: *sidecar-common
@@ -48,18 +62,21 @@ services:
       dockerfile: Dockerfile
       target: workspace-meetings
     environment:
+      FDBASE_GATEWAY_URL: "${FDBASE_GATEWAY_URL:-http://fdbase:8080}"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_MEETINGS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_MEETINGS_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
-      MEETINGS_VFS_BASE_URL: "${FDBASE_HOST_API_URL:-http://fdbase:8080}"
-      MEETINGS_TICKET_SECRET: "${MEETINGS_TICKET_SECRET:?MEETINGS_TICKET_SECRET is required}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_MEETINGS_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
+      DATABASE_URL: "${WORKSPACE_MEETINGS_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
+      MEETINGS_VFS_BASE_URL: "${MEETINGS_VFS_BASE_URL:-${FDBASE_HOST_API_URL:-${FDBASE_GATEWAY_URL:-http://fdbase:8080}}}"
+      MEETINGS_TICKET_SECRET: "${MEETINGS_TICKET_SECRET:-}"
       WORKSPACE_HEALTH_ADDR: ":18102"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18102/healthz"]
       interval: 15s
       timeout: 5s
       retries: 3
+      start_period: 10s
 
   workspace-projects:
     <<: *sidecar-common
@@ -69,16 +86,19 @@ services:
       dockerfile: Dockerfile
       target: workspace-projects
     environment:
+      FDBASE_GATEWAY_URL: "${FDBASE_GATEWAY_URL:-http://fdbase:8080}"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_PROJECTS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_PROJECTS_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_PROJECTS_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
+      DATABASE_URL: "${WORKSPACE_PROJECTS_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
       WORKSPACE_HEALTH_ADDR: ":18103"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18103/healthz"]
       interval: 15s
       timeout: 5s
       retries: 3
+      start_period: 10s
 
   workspace-hub-chat:
     <<: *sidecar-common
@@ -88,19 +108,22 @@ services:
       dockerfile: Dockerfile
       target: workspace-hub-chat
     environment:
+      FDBASE_GATEWAY_URL: "${FDBASE_GATEWAY_URL:-http://fdbase:8080}"
       FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
-      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_HUB_CHAT_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      DATABASE_URL: "${WORKSPACE_HUB_CHAT_PG_DSN:-${WORKSPACE_PG_DSN:-}}"
-      FDBASE_HOST_API_URL: "${FDBASE_HOST_API_URL:-http://fdbase:8080}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_HUB_CHAT_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
+      DATABASE_URL: "${WORKSPACE_HUB_CHAT_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
+      FDBASE_HOST_API_URL: "${FDBASE_HOST_API_URL:-${FDBASE_GATEWAY_URL:-http://fdbase:8080}}"
       WORKSPACE_HEALTH_ADDR: ":18104"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18104/healthz"]
       interval: 15s
       timeout: 5s
       retries: 3
+      start_period: 10s
 
 networks:
   fdbase_net:
     external: true
-    name: "${FDBASE_DOCKER_NETWORK:-fdbase_default}"
+    name: "${FDBASE_DOCKER_NETWORK:-fdbase-prod_fdbase-internal}"

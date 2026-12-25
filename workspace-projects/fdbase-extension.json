@@ -47,6 +47,7 @@
     "fdb.search.provider",
     "fdb.resource.resolver",
     "fdb.context.provider",
+    "http.assets",
     "cap.workspace.projects/v1"
   ],
   "events": {
@@ -78,11 +79,16 @@
       },
       "icon": "folder-kanban",
       "path": "/workspace/projects",
+      "entry": "/apps/workspace-projects/index.html",
       "order": 20,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-projects",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-projects-view",
@@ -92,10 +98,16 @@
         "zh-CN": "协作项目"
       },
       "path": "/workspace/projects",
+      "entry": "/apps/workspace-projects/index.html",
+      "order": 20,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-projects",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-projects-drawer",
@@ -104,12 +116,16 @@
         "en": "Project Overview",
         "zh-CN": "项目详情"
       },
+      "entry": "/apps/workspace-projects/index.html",
       "uri_pattern": "fdb://*/workspace-projects/project/*",
       "order": 20,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-projects-context",

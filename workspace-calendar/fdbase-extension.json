@@ -54,6 +54,7 @@
     "fdb.tool.provider",
     "fdb.search.provider",
     "fdb.resource.resolver",
+    "http.assets",
     "cap.workspace.calendar/v1"
   ],
   "events": {
@@ -83,11 +84,16 @@
       },
       "icon": "calendar",
       "path": "/workspace/calendar",
+      "entry": "/apps/workspace-calendar/index.html",
       "order": 30,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-calendar",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-calendar-view",
@@ -97,10 +103,16 @@
         "zh-CN": "协作日历"
       },
       "path": "/workspace/calendar",
+      "entry": "/apps/workspace-calendar/index.html",
+      "order": 30,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "workspace-calendar",
+        "render_tier": "l2_iframe"
+      }
     },
     {
       "id": "workspace-calendar-event-drawer",
@@ -109,12 +121,16 @@
         "en": "Calendar Event",
         "zh-CN": "日程详情"
       },
+      "entry": "/apps/workspace-calendar/index.html",
       "uri_pattern": "fdb://*/workspace-calendar/event/*",
       "order": 20,
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "render_tier": "l2_iframe"
+      }
     }
   ]
 }

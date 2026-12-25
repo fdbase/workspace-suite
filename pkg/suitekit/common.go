@@ -55,6 +55,95 @@ func EnvOrDefault(key, fallback string) string {
 	return fallback
 }
 
+// DeriveWireEndpointFromGateway converts an FDBASE_GATEWAY_URL (http(s)://... or ws(s)://...)
+// into the canonical ext/wire v2 Reverse WebSocket endpoint (/api/v1/ext/wire/ws).
+func DeriveWireEndpointFromGateway(gatewayURL string) string {
+	raw := strings.TrimSpace(gatewayURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return ""
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if p == "" || !strings.Contains(p, "/api/v1/ext/wire") {
+		u.Path = p + "/api/v1/ext/wire/ws"
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+// DeriveHTTPBaseFromGateway normalizes an FDBASE_GATEWAY_URL (http(s):// or ws(s)://)
+// into an internal HTTP(S) base URL suitable for host API and VFS stream requests.
+func DeriveHTTPBaseFromGateway(gatewayURL string) string {
+	raw := strings.TrimSpace(gatewayURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "ws":
+		u.Scheme = "http"
+	case "wss":
+		u.Scheme = "https"
+	case "http", "https":
+	default:
+		return ""
+	}
+	if idx := strings.Index(u.Path, "/api/v1/ext/wire"); idx >= 0 {
+		u.Path = u.Path[:idx]
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+// EnvWireEndpoint resolves the ext/wire v2 host endpoint from environment variables:
+// FDBASE_WIRE_ENDPOINT -> FDBASE_WIRE_URL -> FDBASE_GATEWAY_URL -> fallback.
+func EnvWireEndpoint(fallback string) string {
+	for _, key := range []string{"FDBASE_WIRE_ENDPOINT", "FDBASE_WIRE_URL"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	if derived := DeriveWireEndpointFromGateway(os.Getenv("FDBASE_GATEWAY_URL")); derived != "" {
+		return derived
+	}
+	return fallback
+}
+
+// EnvHostAPIURL resolves the fdbased HTTP base URL from environment variables:
+// primaryKey (if non-empty) -> FDBASE_HOST_API_URL -> FDBASE_GATEWAY_URL -> fallback.
+func EnvHostAPIURL(primaryKey, fallback string) string {
+	if primaryKey != "" {
+		if v := strings.TrimSpace(os.Getenv(primaryKey)); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FDBASE_HOST_API_URL")); v != "" {
+		return v
+	}
+	if derived := DeriveHTTPBaseFromGateway(os.Getenv("FDBASE_GATEWAY_URL")); derived != "" {
+		return derived
+	}
+	return fallback
+}
+
 // EnvDurationOrDefault parses a duration (Go duration or positive integer seconds) from env.
 func EnvDurationOrDefault(key string, fallback time.Duration) time.Duration {
 	raw := strings.TrimSpace(os.Getenv(key))

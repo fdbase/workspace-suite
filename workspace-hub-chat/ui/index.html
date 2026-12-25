@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workspace Hub Chat — FDBase</title>
+  <link rel="stylesheet" href="./tone.css">
+</head>
+<body>
+  <div class="tone-app" id="app" data-plugin="workspace-hub-chat">
+    <header class="tone-topbar">
+      <div class="tone-title-group">
+        <h1 class="tone-title" id="app-title">Hub Chat</h1>
+        <span class="tone-subtitle" id="space-badge"></span>
+      </div>
+      <div class="tone-actions">
+        <button type="button" class="tone-btn" id="btn-mark-read">Mark Read</button>
+        <button type="button" class="tone-btn tone-btn-primary" id="btn-new-conv">New Channel / DM</button>
+      </div>
+    </header>
+
+    <div class="tone-shell">
+      <aside class="tone-sidebar" aria-label="Channels and Direct Messages">
+        <div class="tone-section-label">
+          <span id="lbl-convs">Channels &amp; DMs</span>
+          <span class="tone-badge" id="conv-count">0</span>
+        </div>
+        <div class="tone-list" id="conv-list"></div>
+      </aside>
+
+      <main class="tone-main">
+        <div id="status-banner" class="tone-banner tone-hidden" role="status"></div>
+
+        <form id="conv-form" class="tone-panel tone-hidden" novalidate>
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-create-conv">Create Channel or DM</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-conv">Close</button>
+          </div>
+          <div class="tone-form-grid">
+            <div class="tone-field">
+              <label class="tone-label" for="conv-title" id="lbl-conv-title">Title</label>
+              <input class="tone-input" id="conv-title" type="text" required placeholder="#engineering">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="conv-kind" id="lbl-conv-kind">Kind</label>
+              <select class="tone-select" id="conv-kind">
+                <option value="channel">channel</option>
+                <option value="dm">dm</option>
+                <option value="war_room">war_room</option>
+                <option value="group">group</option>
+              </select>
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="conv-vis" id="lbl-conv-vis">Visibility</label>
+              <select class="tone-select" id="conv-vis">
+                <option value="space">space (DECISIONS #20 public guard)</option>
+                <option value="private">private</option>
+              </select>
+            </div>
+          </div>
+          <div class="tone-inline">
+            <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-conv">Create</button>
+          </div>
+        </form>
+
+        <div id="conv-empty" class="tone-empty">Select or create a channel or DM to view messages and trigger agent orchestration.</div>
+
+        <div id="conv-detail" class="tone-stack tone-hidden">
+          <section class="tone-panel" aria-label="Conversation Header">
+            <div class="tone-panel-header">
+              <div>
+                <h2 class="tone-panel-title" id="detail-title"></h2>
+                <span class="tone-item-meta" id="detail-guard"></span>
+              </div>
+              <div class="tone-inline">
+                <span class="tone-badge tone-badge-info" id="unread-badge">0 unread</span>
+                <span class="tone-badge" id="vis-badge">space</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="tone-panel" aria-label="Message Stream">
+            <div class="tone-stack" id="message-list"></div>
+            <hr class="tone-divider">
+            <form id="msg-form" class="tone-inline" novalidate>
+              <input class="tone-input" id="msg-input" type="text" required placeholder="Write a message...">
+              <button type="submit" class="tone-btn tone-btn-primary" id="btn-send-msg">Send</button>
+            </form>
+          </section>
+
+          <section class="tone-panel" aria-label="Agent Orchestration">
+            <div class="tone-panel-header">
+              <h3 class="tone-panel-title" id="lbl-agent-run">Headless Agent Orchestration</h3>
+              <span class="tone-badge tone-badge-ai" id="agent-count">0 agents</span>
+            </div>
+            <form id="agent-run-form" class="tone-form-grid" novalidate>
+              <select class="tone-select" id="agent-select" aria-label="Agent profile"></select>
+              <input class="tone-input" id="agent-prompt" type="text" required placeholder="Ask @Agent to summarize or analyze...">
+              <button type="submit" class="tone-btn tone-btn-primary" id="btn-trigger-agent">Trigger Agent</button>
+            </form>
+            <pre id="agent-run-output" class="tone-code-block tone-hidden"></pre>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+  <script defer src="./suite-bridge.js"></script>
+  <script defer src="./app.js"></script>
+</body>
+</html>
