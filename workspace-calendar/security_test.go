@@ -294,7 +294,7 @@ func TestCalendarSecurityCrossTenantSpacePrivateAndReadOnlyIDOR(t *testing.T) {
 		t.Fatalf("principal with SpaceRoles[eng]=read expected 403 PATCH, got %d", res.StatusCode)
 	}
 
-	// 11. Blocker 4 regression: blank OrgID principal MUST fail closed on list/search rather than reading across tenants.
+	// 11. Blocker 4 regression: blank OrgID principal MUST fail closed on list/search and calendar creation.
 	blankOrgUser := extsdk.Principal{UserID: "user-blank-org", OrgID: "", Role: extsdk.RoleMember}
 	if blankCalsRes, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: blankOrgUser, Method: http.MethodGet, Path: "/calendars"}); blankCalsRes.StatusCode == http.StatusOK {
 		var payload struct {
@@ -307,6 +307,91 @@ func TestCalendarSecurityCrossTenantSpacePrivateAndReadOnlyIDOR(t *testing.T) {
 	}
 	if blankSR, err := p.Search(ctx, blankOrgUser, extsdk.SearchQuery{Query: "Sprint"}); err == nil && len(blankSR.Hits) != 0 {
 		t.Fatalf("blank OrgID principal MUST NOT see org-scoped search hits, got %+v", blankSR.Hits)
+	}
+	if blankCreateHTTP, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: blankOrgUser,
+		Method:    http.MethodPost,
+		Path:      "/calendars",
+		Body:      []byte(`{"space_slug":"eng","name":"Orphan Cal"}`),
+	}); blankCreateHTTP.StatusCode != http.StatusForbidden {
+		t.Fatalf("blank OrgID principal POST /calendars expected 403, got %d (%s)", blankCreateHTTP.StatusCode, string(blankCreateHTTP.Body))
+	}
+	if blankCreateTool, _ := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolCreateCalendar,
+		Arguments: []byte(`{"space_slug":"eng","name":"Orphan Tool Cal"}`),
+		Principal: blankOrgUser,
+		SpaceSlug: "eng",
+	}); !blankCreateTool.IsError {
+		t.Fatalf("blank OrgID principal ToolCreateCalendar expected tool error, got %+v", blankCreateTool)
+	}
+
+	// 12. SpaceSlug-scoped non-admin & public-channel space_id IDOR regressions.
+	_, _ = p.Store().CreateEvent(ctx, Event{
+		CalendarID: otherSpaceCal.ID, Title: "Sales Pipeline Review", StartUTC: t0, EndUTC: t0.Add(time.Hour),
+	})
+	slugBoundEngUser := extsdk.Principal{
+		UserID:    "user-slug-eng",
+		OrgID:     "org-alpha",
+		Role:      extsdk.RoleMember,
+		SpaceSlug: "eng",
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: slugBoundEngUser, Method: http.MethodGet, Path: "/calendars", Query: "space_id=sp-sales",
+	}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("SpaceSlug-bound user GET /calendars?space_id=sp-sales expected 403, got %d (%s)", res.StatusCode, string(res.Body))
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: slugBoundEngUser, Method: http.MethodGet, Path: "/events", Query: "space_id=sp-sales",
+	}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("SpaceSlug-bound user GET /events?space_id=sp-sales expected 403, got %d (%s)", res.StatusCode, string(res.Body))
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: slugBoundEngUser, Method: http.MethodPost, Path: "/calendars", Body: []byte(`{"space_id":"sp-sales","name":"X"}`),
+	}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("SpaceSlug-bound user POST /calendars with cross-space space_id expected 403, got %d (%s)", res.StatusCode, string(res.Body))
+	}
+	if toolRes, _ := p.ExecuteTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolCreateCalendar,
+		Arguments: []byte(`{"space_id":"sp-sales","name":"X"}`),
+		Principal: slugBoundEngUser,
+		SpaceSlug: "eng",
+	}); !toolRes.IsError {
+		t.Fatalf("SpaceSlug-bound user ToolCreateCalendar with cross-space space_id expected error, got %+v", toolRes)
+	}
+	// Supplying BOTH space_slug=eng AND space_id=sp-sales MUST pin SpaceSlug=eng and leak 0 sales calendars/events.
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: slugBoundEngUser, Method: http.MethodGet, Path: "/calendars", Query: "space_slug=eng&space_id=sp-sales",
+	}); res.StatusCode == http.StatusOK {
+		var payload struct {
+			Calendars []Calendar `json:"calendars"`
+		}
+		_ = json.Unmarshal(res.Body, &payload)
+		if len(payload.Calendars) != 0 {
+			t.Fatalf("SpaceSlug-bound user MUST NOT read sp-sales calendars via mixed query, got %+v", payload.Calendars)
+		}
+	}
+	// Public channel principal bound only by SpaceSlug must also reject space_id=sp-sales.
+	pubSlugOnly := extsdk.Principal{
+		OrgID:     "org-alpha",
+		Role:      extsdk.RoleChannelPublic,
+		SpaceSlug: "eng",
+	}
+	if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: pubSlugOnly, Method: http.MethodGet, Path: "/calendars", Query: "space_id=sp-sales",
+	}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("SpaceSlug-only public channel GET /calendars?space_id=sp-sales expected 403, got %d", res.StatusCode)
+	}
+	// Unbound public channel principal MUST fail closed with 403 everywhere.
+	unboundPub := extsdk.Principal{
+		OrgID: "org-alpha",
+		Role:  extsdk.RoleChannelPublic,
+	}
+	for _, path := range []string{"/calendars", "/events", "/calendars/" + sharedCal.ID, "/events/" + sharedEv.ID} {
+		if res, _ := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+			Principal: unboundPub, Method: http.MethodGet, Path: path,
+		}); res.StatusCode != http.StatusForbidden {
+			t.Fatalf("unbound public channel GET %s expected 403, got %d (%s)", path, res.StatusCode, string(res.Body))
+		}
 	}
 
 	// 8. Export ICS header injection neutralization.

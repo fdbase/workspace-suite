@@ -88,19 +88,48 @@ func CheckSpaceAccess(p extsdk.Principal, spaceID, spaceSlug string, requireWrit
 	if err := RequireAuthenticated(p); err != nil {
 		return err
 	}
+	if requireWrite && strings.TrimSpace(p.OrgID) == "" {
+		return fmt.Errorf("%w: authenticated org_id is required for write operations", ErrForbidden)
+	}
+	spaceID = strings.TrimSpace(spaceID)
+	spaceSlug = strings.TrimSpace(spaceSlug)
+
 	if p.IsPublicChannelPrincipal() {
 		if requireWrite {
 			return fmt.Errorf("%w: public channel principal cannot perform write operations", ErrForbidden)
 		}
-		if boundSlug := strings.TrimSpace(p.SpaceSlug); boundSlug != "" && strings.TrimSpace(spaceSlug) != "" && !strings.EqualFold(boundSlug, strings.TrimSpace(spaceSlug)) {
-			return fmt.Errorf("%w: public channel principal is restricted to space %q", ErrForbidden, boundSlug)
+		boundSlug := strings.TrimSpace(p.SpaceSlug)
+		boundID := publicChannelBoundSpaceID(p)
+		hasRoles := len(p.SpaceRoles) > 0
+		if boundSlug == "" && boundID == "" && !hasRoles {
+			return fmt.Errorf("%w: public channel principal has no bound space", ErrForbidden)
 		}
-		if boundID := publicChannelBoundSpaceID(p); boundID != "" && strings.TrimSpace(spaceID) != "" && !strings.EqualFold(boundID, strings.TrimSpace(spaceID)) {
-			return fmt.Errorf("%w: public channel principal is restricted to its bound space", ErrForbidden)
-		}
-		if len(p.SpaceRoles) > 0 {
-			if sr, ok := lookupSpaceRole(p, spaceID, spaceSlug); !ok || !roleCanRead(sr) {
+		rolesAuthorized := false
+		if hasRoles {
+			sr, ok := lookupSpaceRole(p, spaceID, spaceSlug)
+			if !ok || !roleCanRead(sr) {
 				return fmt.Errorf("%w: space access denied", ErrForbidden)
+			}
+			rolesAuthorized = true
+		}
+		boundIDMatched := boundID != "" && spaceID != "" && strings.EqualFold(boundID, spaceID)
+		boundSlugMatched := boundSlug != "" && spaceSlug != "" && strings.EqualFold(boundSlug, spaceSlug)
+		if boundSlug != "" {
+			if spaceSlug != "" {
+				if !boundSlugMatched {
+					return fmt.Errorf("%w: public channel principal is restricted to space %q", ErrForbidden, boundSlug)
+				}
+			} else if !boundIDMatched && !rolesAuthorized {
+				return fmt.Errorf("%w: public channel principal is restricted to space %q", ErrForbidden, boundSlug)
+			}
+		}
+		if boundID != "" {
+			if spaceID != "" {
+				if !boundIDMatched {
+					return fmt.Errorf("%w: public channel principal is restricted to its bound space", ErrForbidden)
+				}
+			} else if !boundSlugMatched && !rolesAuthorized {
+				return fmt.Errorf("%w: public channel principal is restricted to its bound space", ErrForbidden)
 			}
 		}
 		return nil
@@ -134,8 +163,11 @@ func CheckSpaceAccess(p extsdk.Principal, spaceID, spaceSlug string, requireWrit
 		}
 	} else {
 		// When SpaceRoles is absent, still enforce Principal.SpaceSlug boundary for non-admins.
-		if pSlug := strings.TrimSpace(p.SpaceSlug); pSlug != "" && strings.TrimSpace(spaceSlug) != "" && !strings.EqualFold(pSlug, strings.TrimSpace(spaceSlug)) && !admin {
-			return fmt.Errorf("%w: principal cannot access space %q outside %q", ErrForbidden, spaceSlug, pSlug)
+		// Fail closed if spaceSlug is blank (e.g. caller supplied only space_id or resource lacks space_slug).
+		if pSlug := strings.TrimSpace(p.SpaceSlug); pSlug != "" && !admin {
+			if spaceSlug == "" || !strings.EqualFold(pSlug, spaceSlug) {
+				return fmt.Errorf("%w: principal cannot access space %q outside %q", ErrForbidden, spaceSlug, pSlug)
+			}
 		}
 	}
 
@@ -265,6 +297,9 @@ func buildReadScope(p extsdk.Principal, reqSpaceID, reqSpaceSlug string, reqSpac
 		ViewerIsAdmin: admin,
 	}
 	if p.IsPublicChannelPrincipal() {
+		if strings.TrimSpace(p.SpaceSlug) == "" && publicChannelBoundSpaceID(p) == "" && len(p.SpaceRoles) == 0 {
+			return accessScope{}, fmt.Errorf("%w: public channel principal has no bound space", ErrForbidden)
+		}
 		scope.ViewerUserID = ""
 		scope.ViewerIsAdmin = false
 	}
@@ -279,6 +314,18 @@ func buildReadScope(p extsdk.Principal, reqSpaceID, reqSpaceSlug string, reqSpac
 		}
 		scope.SpaceID = reqSpaceID
 		scope.SpaceSlug = reqSpaceSlug
+		if p.IsPublicChannelPrincipal() {
+			if boundID := publicChannelBoundSpaceID(p); boundID != "" {
+				scope.SpaceID = boundID
+			}
+			if boundSlug := strings.TrimSpace(p.SpaceSlug); boundSlug != "" && scope.SpaceID == "" {
+				scope.SpaceSlug = boundSlug
+			}
+		} else if len(p.SpaceRoles) == 0 && !admin {
+			if pSlug := strings.TrimSpace(p.SpaceSlug); pSlug != "" {
+				scope.SpaceSlug = pSlug
+			}
+		}
 		return scope, nil
 	}
 
@@ -298,16 +345,27 @@ func buildReadScope(p extsdk.Principal, reqSpaceID, reqSpaceSlug string, reqSpac
 			return accessScope{}, fmt.Errorf("%w: no authorized spaces in request", ErrForbidden)
 		}
 		scope.SpaceSlugs = allowed
+		if p.IsPublicChannelPrincipal() {
+			if boundID := publicChannelBoundSpaceID(p); boundID != "" {
+				scope.SpaceID = boundID
+			}
+		}
 		return scope, nil
 	}
 
 	if p.IsPublicChannelPrincipal() {
-		if boundID := publicChannelBoundSpaceID(p); boundID != "" {
+		boundID := publicChannelBoundSpaceID(p)
+		boundSlug := strings.TrimSpace(p.SpaceSlug)
+		if boundID != "" {
 			scope.SpaceID = boundID
 			scope.SpaceIDs = []string{boundID}
-			if len(scope.SpaceSlugs) == 0 && strings.TrimSpace(p.SpaceSlug) != "" {
-				scope.SpaceSlugs = []string{strings.TrimSpace(p.SpaceSlug)}
+			if len(scope.SpaceSlugs) == 0 && boundSlug != "" {
+				scope.SpaceSlugs = []string{boundSlug}
 			}
+			return scope, nil
+		}
+		if boundSlug != "" && len(p.SpaceRoles) == 0 {
+			scope.SpaceSlug = boundSlug
 			return scope, nil
 		}
 	}

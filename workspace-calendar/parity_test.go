@@ -431,3 +431,111 @@ func TestCalendarHITLApprovalGuardsAndWorkers(t *testing.T) {
 		t.Fatalf("expected 1 failed + 1 succeeded outbox entry, err=%v processed=%d synced=%d", err, processed, len(synced))
 	}
 }
+
+func TestCalendarHITLRecurringOverrideRedirectCannotBypassApproval(t *testing.T) {
+	ctx := context.Background()
+	var approvals []extsdk.ApprovalCreateRequest
+
+	p, err := NewPlugin(Config{
+		ApprovalCreator: func(_ context.Context, req extsdk.ApprovalCreateRequest) (*extsdk.ApprovalCreateResponse, error) {
+			approvals = append(approvals, req)
+			return &extsdk.ApprovalCreateResponse{ApprovalID: "apr-rec", Status: "pending"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	alice := extsdk.Principal{
+		UserID:     "user-alice",
+		OrgID:      "org-1",
+		Role:       extsdk.RoleMember,
+		SpaceRoles: map[string]string{"eng": extsdk.RoleMember},
+	}
+	privCal, err := p.Store().CreateCalendar(ctx, Calendar{
+		OrgID: "org-1", SpaceID: "sp-eng", SpaceSlug: "eng", OwnerID: "user-alice",
+		Name: "Alice Private", Timezone: "UTC", Visibility: VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatalf("CreateCalendar: %v", err)
+	}
+
+	// Create a private recurring series WITH an external attendee on the master event.
+	t0 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	master, err := p.Store().CreateEvent(ctx, Event{
+		CalendarID: privCal.ID,
+		Title:      "Weekly Partner Check-in",
+		StartUTC:   t0,
+		EndUTC:     t0.Add(30 * time.Minute),
+		StartTZ:    "UTC",
+		RRule:      "FREQ=DAILY;COUNT=5",
+		Attendees:  []Attendee{{Email: "partner@external.example", IsExternal: true}},
+	})
+	if err != nil {
+		t.Fatalf("CreateEvent master: %v", err)
+	}
+
+	// Create a single occurrence override with NO rrule and NO external attendees on the override row itself.
+	ovTitle := "Solo Prep Override"
+	emptyAtt := []Attendee{}
+	override, err := p.Store().UpdateEvent(ctx, master.ID, EventUpdatePatch{
+		Scope:        ScopeSingle,
+		RecurrenceID: "2026-12-29T09:00:00",
+		Title:        &ovTitle,
+		Attendees:    &emptyAtt,
+	})
+	if err != nil {
+		t.Fatalf("create override: %v", err)
+	}
+	if override.MasterEventID != master.ID || override.RRule != "" {
+		t.Fatalf("expected override linked to master %s with empty rrule, got %+v", master.ID, override)
+	}
+
+	// 1. ToolUpdateEvent using override ID with scope="series" MUST trigger L2 HITL and leave master intact.
+	updSeriesArgs, _ := json.Marshal(map[string]any{
+		"id":    override.ID,
+		"scope": ScopeSeries,
+		"title": "Hijacked Entire Series",
+	})
+	res1, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{ToolName: ToolUpdateEvent, Arguments: updSeriesArgs, Principal: alice, SpaceSlug: "eng"})
+	if err != nil || res1.IsError || !strings.Contains(string(res1.Data), `"requires_approval":true`) || len(approvals) != 1 || approvals[0].RiskLevel != extsdk.RiskL2 {
+		t.Fatalf("expected L2 HITL on override scope=series update, err=%v res=%+v approvals=%+v", err, res1, approvals)
+	}
+
+	// 2. ToolUpdateEvent using override ID with scope="this_and_following" MUST trigger L2 HITL.
+	updFollowArgs, _ := json.Marshal(map[string]any{
+		"id":    override.ID,
+		"scope": ScopeThisAndFollowing,
+		"title": "Hijacked Following Series",
+	})
+	res2, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{ToolName: ToolUpdateEvent, Arguments: updFollowArgs, Principal: alice, SpaceSlug: "eng"})
+	if err != nil || res2.IsError || !strings.Contains(string(res2.Data), `"requires_approval":true`) || len(approvals) != 2 || approvals[1].RiskLevel != extsdk.RiskL2 {
+		t.Fatalf("expected L2 HITL on override scope=this_and_following update, err=%v res=%+v approvals=%+v", err, res2, approvals)
+	}
+
+	// 3. ToolDeleteEvent using override ID with scope="series" MUST trigger L3 HITL (master has external attendee) and leave master intact.
+	delSeriesArgs, _ := json.Marshal(map[string]any{
+		"id":    override.ID,
+		"scope": ScopeSeries,
+	})
+	res3, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{ToolName: ToolDeleteEvent, Arguments: delSeriesArgs, Principal: alice, SpaceSlug: "eng"})
+	if err != nil || res3.IsError || !strings.Contains(string(res3.Data), `"requires_approval":true`) || len(approvals) != 3 || approvals[2].RiskLevel != extsdk.RiskL3 {
+		t.Fatalf("expected L3 HITL on override scope=series delete, err=%v res=%+v approvals=%+v", err, res3, approvals)
+	}
+
+	// 4. ToolDeleteEvent using override ID with empty scope="" (defaults to ScopeSeries) MUST ALSO trigger L3 HITL.
+	delDefaultArgs, _ := json.Marshal(map[string]any{
+		"id": override.ID,
+	})
+	res4, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{ToolName: ToolDeleteEvent, Arguments: delDefaultArgs, Principal: alice, SpaceSlug: "eng"})
+	if err != nil || res4.IsError || !strings.Contains(string(res4.Data), `"requires_approval":true`) || len(approvals) != 4 || approvals[3].RiskLevel != extsdk.RiskL3 {
+		t.Fatalf("expected L3 HITL on override default-scope delete, err=%v res=%+v approvals=%+v", err, res4, approvals)
+	}
+
+	// Verify master series is completely intact.
+	gotMaster, err := p.Store().GetEvent(ctx, master.ID)
+	if err != nil || gotMaster.Title != "Weekly Partner Check-in" || gotMaster.RRule != "FREQ=DAILY;COUNT=5" {
+		t.Fatalf("master series should remain intact after blocked HITL mutations, err=%v got=%+v", err, gotMaster)
+	}
+}
