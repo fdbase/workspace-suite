@@ -27,6 +27,13 @@ var embeddedManifest []byte
 //go:embed migrations/0001_init.sql
 var embeddedMigrationSQL string
 
+//go:embed migrations/0002_meeting_evidence_links.sql
+var embeddedMigrationV2SQL string
+
+func combinedMigrationSQL() string {
+	return embeddedMigrationSQL + "\n" + embeddedMigrationV2SQL
+}
+
 //go:embed ui/*
 var embeddedUIAssets embed.FS
 
@@ -2633,6 +2640,10 @@ func mapMeetingErr(err error) wireclient.HTTPInvokeResult {
 		return suitekit.HTTPError(http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, ErrConflict):
 		return suitekit.HTTPError(http.StatusConflict, "conflict", err.Error())
+	case errors.Is(err, ErrEvidenceQuoteMismatch):
+		return suitekit.HTTPError(http.StatusUnprocessableEntity, "MEETINGS_EVIDENCE_MISMATCH", err.Error())
+	case errors.Is(err, ErrEvidenceRawBurned):
+		return suitekit.HTTPError(http.StatusGone, "MEETINGS_RAW_BURNED", err.Error())
 	case errors.Is(err, ErrRawPurged):
 		return suitekit.HTTPError(http.StatusGone, "raw_purged", err.Error())
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrConsentRequired), errors.Is(err, ErrUnsafeServiceURL):

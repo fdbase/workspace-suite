@@ -94,6 +94,8 @@ var (
 	ErrVoiceprintForbidden       = errors.New("workspace-meetings: cross-meeting biometric voiceprint database is disabled by compliance policy")
 	ErrVoiceprintAccessDenied    = errors.New("workspace-meetings: insufficient permission for voiceprint operation")
 	ErrRawPurged                 = errors.New("workspace-meetings: raw audio has been purged under retention policy")
+	ErrEvidenceQuoteMismatch     = errors.New("workspace-meetings: evidence quote does not match ground-truth meeting transcript")
+	ErrEvidenceRawBurned         = errors.New("workspace-meetings: raw transcript has been burned under retention policy")
 	ErrHostTicketUnavailable     = errors.New("workspace-meetings: host scoped-ticket service unavailable")
 	ErrHostPushUnavailable       = errors.New("workspace-meetings: host push target service unavailable")
 	ErrHostApprovalUnavailable   = errors.New("workspace-meetings: host approval service unavailable")

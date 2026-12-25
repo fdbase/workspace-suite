@@ -448,6 +448,27 @@ CREATE TABLE app_workspace_meetings.meeting_action_proposals (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE app_workspace_meetings.meeting_evidence_links (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    org_id UUID NOT NULL,
+    space_id UUID NOT NULL,
+    meeting_id UUID NOT NULL REFERENCES app_workspace_meetings.meetings(id) ON DELETE CASCADE,
+    segment_idx INT NOT NULL DEFAULT 0 CHECK (segment_idx >= 0),
+    start_ms BIGINT NOT NULL DEFAULT 0 CHECK (start_ms >= 0),
+    end_ms BIGINT NOT NULL DEFAULT 0 CHECK (end_ms >= start_ms),
+    speaker TEXT NOT NULL DEFAULT '',
+    quote TEXT NOT NULL,
+    deep_link TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('ontology_object', 'ontology_action', 'approval_card')),
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL DEFAULT '',
+    approval_id TEXT NOT NULL DEFAULT '',
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending_approval' CHECK (status IN ('pending_approval', 'committed', 'rejected')),
+    created_by UUID,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA app_workspace_meetings TO role_app_workspace_meetings;
 GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO role_app_workspace_meetings;
 `
@@ -608,6 +629,34 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 			t.Fatalf("[%s] second ClaimPendingProposalByApproval must be idempotent false: err=%v claimed=%t", label, err, claimed2)
 		}
 
+		// Millisecond evidence link persistence (12th table: meeting_evidence_links).
+		evLink, err := store.CreateEvidenceLink(ctx, MeetingEvidenceLink{
+			OrgID:       orgID,
+			SpaceID:     spaceID,
+			MeetingID:   mt.ID,
+			SegmentIdx:  0,
+			StartMS:     10000,
+			EndMS:       20000,
+			Speaker:     "Alice",
+			Quote:       "PG17 evidence quote",
+			DeepLink:    FormatEvidenceDeepLink(mt.ID, 10000, 20000),
+			TargetKind:  TargetKindOntologyAction,
+			TargetType:  "ProposeDecisionFromTranscript",
+			ApprovalID:  "apr_" + suitekit.NewUUID(),
+			PayloadJSON: map[string]any{"risk_level": "medium"},
+			Status:      EvidenceLinkStatusPendingApproval,
+			CreatedBy:   userID,
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		})
+		if err != nil || evLink.ID == "" {
+			t.Fatalf("[%s] CreateEvidenceLink: err=%v", label, err)
+		}
+		evLinks, err := store.ListEvidenceLinks(ctx, mt.ID)
+		if err != nil || len(evLinks) != 1 || evLinks[0].ID != evLink.ID {
+			t.Fatalf("[%s] ListEvidenceLinks: err=%v links=%+v", label, err, evLinks)
+		}
+
 		// Cascade raw purge must clear raw_segments_json / speaker_centroids_json / speaker_matches_json.
 		pr, err := store.PurgeExpiredRaw(ctx, orgID, time.Now().UTC())
 		if err != nil || pr.PurgedCount != 1 {
@@ -639,8 +688,8 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema = 'app_workspace_meetings' AND table_type = 'BASE TABLE'`).Scan(&tableCount); err != nil {
 		t.Fatalf("count tables: %v", err)
 	}
-	if tableCount != 11 {
-		t.Fatalf("expected 11 tables in app_workspace_meetings, got %d", tableCount)
+	if tableCount != 12 {
+		t.Fatalf("expected 12 tables in app_workspace_meetings, got %d", tableCount)
 	}
 	if err := adminPool.QueryRow(ctx, `
 SELECT count(*)
