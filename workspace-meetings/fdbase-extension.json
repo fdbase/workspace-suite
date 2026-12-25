@@ -8,8 +8,8 @@
     "zh-CN": "协作会议"
   },
   "description": {
-    "en": "Meeting transcripts, notes, action items, and signed scoped-ticket VFS audio streaming for FDBase spaces.",
-    "zh-CN": "面向 FDBase 空间的会议纪要、行动项管理与签名 scoped-ticket/vfs-stream 音频流插件。"
+    "en": "Meeting transcripts, ASR transcription, dual-ink AI enhancement, speaker refinement, multi-format export, and DECISIONS #26 host scoped-ticket VFS audio streaming for FDBase spaces.",
+    "zh-CN": "面向 FDBase 空间的会议纪要、ASR 转写、双墨增强、发言人精修、多格式导出与 DECISIONS #26 宿主签名 scoped-ticket/vfs-stream 音频流插件。"
   },
   "license": "Apache-2.0",
   "runtime": {
@@ -28,8 +28,8 @@
       "vfs_base_url": {
         "type": "string",
         "default": "http://fdbase:8080",
-        "title": "FDBase VFS Base URL",
-        "description": "Internal origin used to issue DECISIONS #26 scoped-ticket vfs-stream audio upload/download URLs."
+        "title": "FDBase Host API Base URL",
+        "description": "Internal origin used to request DECISIONS #26 host scoped-ticket (/api/v1/spaces/{slug}/files/scoped-ticket) and vfs-stream audio transfer."
       },
       "ticket_ttl_seconds": {
         "type": "integer",
@@ -37,15 +37,45 @@
         "minimum": 30,
         "maximum": 900,
         "title": "Scoped Audio Ticket TTL (Seconds)",
-        "description": "Lifetime of signed scoped-ticket audio stream tokens (30..900 seconds)."
+        "description": "Requested lifetime for host-signed scoped-ticket audio stream tokens (30..900 seconds)."
       },
-      "ticket_signing_secret": {
+      "asr_base_url": {
         "type": "string",
-        "title": "Scoped Ticket HMAC Secret",
-        "description": "HMAC-SHA256 signing key for scoped-ticket audio stream tokens, managed by FDBase Vault.",
+        "title": "ASR Base URL",
+        "description": "Optional OpenAI Whisper-compatible ASR endpoint base URL."
+      },
+      "asr_api_key": {
+        "type": "string",
+        "title": "ASR API Key",
+        "description": "Optional Bearer API key for the configured ASR endpoint, managed by FDBase Vault.",
         "format": "password",
         "writeOnly": true,
         "x-secret": true
+      },
+      "asr_model": {
+        "type": "string",
+        "default": "whisper-1",
+        "title": "ASR Model",
+        "description": "Speech-to-text model identifier sent to /v1/audio/transcriptions."
+      },
+      "llm_base_url": {
+        "type": "string",
+        "title": "LLM Enhancement Base URL",
+        "description": "Optional OpenAI-compatible Chat Completions endpoint for AI note enhancement (falls back to deterministic enhancer when unset)."
+      },
+      "llm_api_key": {
+        "type": "string",
+        "title": "LLM Enhancement API Key",
+        "description": "Optional Bearer API key for LLM note enhancement, managed by FDBase Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "llm_model": {
+        "type": "string",
+        "default": "gpt-4o-mini",
+        "title": "LLM Enhancement Model",
+        "description": "Chat completion model identifier for structured dual-ink meeting note enhancement."
       }
     }
   },

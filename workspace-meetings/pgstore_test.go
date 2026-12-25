@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -50,7 +51,7 @@ func TestMeetingsPGStoreEndToEnd(t *testing.T) {
 		t.Fatalf("PGStore.Ping: %v", err)
 	}
 
-	// Verify zero cross-public FKs and zero voiceprint tables in app_workspace_meetings.
+	// Verify zero cross-public FKs in app_workspace_meetings.
 	var badFKCount int
 	if err := store.pool.QueryRow(ctx, `
 SELECT count(*)
@@ -69,6 +70,7 @@ WHERE c.contype = 'f'
 	}
 
 	orgID := suitekit.NewUUID()
+	otherOrgID := suitekit.NewUUID()
 	spaceID := suitekit.NewUUID()
 	ownerID := suitekit.NewUUID()
 	spaceSlug := "pg-mtg-" + suitekit.NewUUID()[:8]
@@ -76,35 +78,60 @@ WHERE c.contype = 'f'
 		_, _ = store.DeleteBySpace(context.Background(), spaceID, spaceSlug)
 	})
 
+	// PGStore MUST reject missing/invalid OrgID or SpaceID (zero random UUID fabrication).
+	if _, err := store.CreateMeeting(ctx, Meeting{Title: "No Tenant"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when OrgID/SpaceID missing on CreateMeeting, got %v", err)
+	}
+	if _, err := store.CreateRule(ctx, MeetingRule{Name: "No Tenant Rule", Kind: RuleKindRecipe}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when OrgID/SpaceID missing on CreateRule, got %v", err)
+	}
 	if _, err := store.GetMeeting(ctx, "not-a-uuid"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for non-UUID meeting id, got %v", err)
 	}
 
+	t0 := time.Now().UTC().Add(-26 * time.Hour)
 	mt, err := store.CreateMeeting(ctx, Meeting{
-		OrgID:         orgID,
-		SpaceID:       spaceID,
-		SpaceSlug:     spaceSlug,
-		Title:         "PG17 Architecture Kickoff",
-		Source:        "upload",
-		AudioMimeType: "audio/webm",
-		CreatedBy:     ownerID,
+		OrgID:           orgID,
+		SpaceID:         spaceID,
+		SpaceSlug:       spaceSlug,
+		Title:           "PG17 Architecture Kickoff",
+		Source:          SourceUpload,
+		AudioFilename:   "kickoff.wav",
+		AudioMimeType:   "audio/wav",
+		RetentionPolicy: RetentionBurn24h,
+		CreatedBy:       ownerID,
+		CreatedAt:       t0,
 	})
 	if err != nil {
 		t.Fatalf("CreateMeeting: %v", err)
 	}
 
-	// Update notes & action items.
-	if _, err := store.UpdateNotes(ctx, mt.ID, "Speaker A: Ship PGStore tests.", "User notes", "## Summary\nShipped PG17 suite."); err != nil {
-		t.Fatalf("UpdateNotes: %v", err)
+	// Update notes & verify pointer-based field clearing!
+	if _, err := store.UpdateNotes(ctx, mt.ID, UpdateNotesInput{
+		TranscriptMD: strPtr("[00:00:05] Speaker A: Ship PGStore tests."),
+		UserNotesMD:  strPtr("User notes to keep"),
+		EnhancedMD:   strPtr("## Summary\nShipped PG17 suite."),
+	}); err != nil {
+		t.Fatalf("UpdateNotes (set): %v", err)
 	}
+	cleared, err := store.UpdateNotes(ctx, mt.ID, UpdateNotesInput{
+		EnhancedMD: strPtr(""), // explicit clear!
+	})
+	if err != nil {
+		t.Fatalf("UpdateNotes (clear): %v", err)
+	}
+	if cleared.EnhancedMD != "" || cleared.UserNotesMD != "User notes to keep" || cleared.TranscriptMD == "" {
+		t.Fatalf("pointer-based UpdateNotes failed in PG17: %+v", cleared)
+	}
+
+	// Action items, attachments, and rules CRUD.
 	mtUpd, err := store.UpsertActionItems(ctx, mt.ID, []ActionItem{
-		{Title: "Verify signed .fdbpkg", Owner: ownerID, Priority: "P0"},
+		{Title: "Verify signed .fdbpkg", Owner: ownerID, Priority: "high"},
 	})
 	if err != nil || len(mtUpd.ActionItems) != 1 {
 		t.Fatalf("UpsertActionItems: err=%v mt=%+v", err, mtUpd)
 	}
 
-	// Attachments & Rules.
 	att, err := store.AddAttachment(ctx, MeetingAttachment{
 		MeetingID:     mt.ID,
 		Filename:      "architecture.pdf",
@@ -125,7 +152,7 @@ WHERE c.contype = 'f'
 		OrgID:          orgID,
 		SpaceID:        spaceID,
 		SpaceSlug:      spaceSlug,
-		Kind:           "recipe",
+		Kind:           RuleKindRecipe,
 		Name:           "Action Item Extractor",
 		PromptTemplate: "Extract owners and dates",
 		AutoExtract:    true,
@@ -134,31 +161,84 @@ WHERE c.contype = 'f'
 	if err != nil || rule.ID == "" {
 		t.Fatalf("CreateRule: err=%v rule=%+v", err, rule)
 	}
-	rules, err := store.ListRules(ctx, spaceSlug)
-	if err != nil || len(rules) != 1 {
-		t.Fatalf("ListRules: err=%v len=%d", err, len(rules))
+	if _, err := store.UpdateRule(ctx, rule.ID, UpdateRuleInput{Name: strPtr("Renamed Extractor")}); err != nil {
+		t.Fatalf("UpdateRule: %v", err)
+	}
+	rules, err := store.ListRules(ctx, orgID, spaceSlug, RuleKindRecipe)
+	if err != nil || len(rules) != 1 || rules[0].Name != "Renamed Extractor" {
+		t.Fatalf("ListRules: err=%v rules=%+v", err, rules)
+	}
+	// Cross-org ListRules must return 0.
+	otherRules, err := store.ListRules(ctx, otherOrgID, spaceSlug, "")
+	if err != nil || len(otherRules) != 0 {
+		t.Fatalf("cross-org ListRules leaked rows: err=%v len=%d", err, len(otherRules))
 	}
 
-	// Search with nil spaceSlugs and scoped spaceSlugs.
-	allHits, err := store.SearchMeetings(ctx, "PGStore", nil, 10)
-	if err != nil || len(allHits) == 0 {
-		t.Fatalf("SearchMeetings(nil spaceSlugs) failed: err=%v hits=%+v", err, allHits)
+	// Search with orgID isolation & fail-closed empty orgID & escaped ILIKE wildcards.
+	if emptyMts, err := store.ListMeetings(ctx, ListMeetingsFilter{OrgID: ""}); err != nil || len(emptyMts) != 0 {
+		t.Fatalf("PGStore.ListMeetings('') must fail closed, got err=%v len=%d", err, len(emptyMts))
 	}
-	scopedHits, err := store.SearchMeetings(ctx, "PG17", []string{spaceSlug}, 10)
+	if emptyRules, err := store.ListRules(ctx, "", spaceSlug, ""); err != nil || len(emptyRules) != 0 {
+		t.Fatalf("PGStore.ListRules('') must fail closed, got err=%v len=%d", err, len(emptyRules))
+	}
+	if emptyPurge, err := store.PurgeExpiredRaw(ctx, "", time.Now().UTC()); err != nil || emptyPurge.PurgedCount != 0 {
+		t.Fatalf("PGStore.PurgeExpiredRaw('') must fail closed, got err=%v purged=%d", err, emptyPurge.PurgedCount)
+	}
+	if wildHits, err := store.ListMeetings(ctx, ListMeetingsFilter{OrgID: orgID, Query: "%_%"}); err != nil || len(wildHits) != 0 {
+		t.Fatalf("PGStore.ListMeetings unescaped ILIKE wildcard matched unexpected rows: err=%v len=%d", err, len(wildHits))
+	}
+	scopedHits, err := store.SearchMeetings(ctx, orgID, "PG17", []string{spaceSlug}, 10)
 	if err != nil || len(scopedHits) != 1 || scopedHits[0].ID != mt.ID {
 		t.Fatalf("SearchMeetings(scoped) failed: err=%v hits=%+v", err, scopedHits)
 	}
+	otherHits, err := store.SearchMeetings(ctx, otherOrgID, "PG17", []string{spaceSlug}, 10)
+	if err != nil || len(otherHits) != 0 {
+		t.Fatalf("cross-org SearchMeetings leaked hits: err=%v hits=%+v", err, otherHits)
+	}
 
-	// Wire Plugin with PGStore and test HTTP scoped audio ticket + ResolveResource.
+	// Wire Plugin with PGStore + mock host DECISIONS #26 server and test ticket + enhancement + IDOR + purge.
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(HostScopedFileTicketResponse{
+			Ticket:    "fdft_v1.pg_ticket.sig",
+			ExpiresAt: time.Now().Add(5 * time.Minute),
+			Mode:      "write",
+			SpaceSlug: spaceSlug,
+			RelPath:   "meetings/" + mt.ID + "/kickoff.wav",
+			PluginID:  DefaultSlug,
+			StreamURL: "/api/v1/ext/vfs-stream/fdft_v1.pg_ticket.sig",
+		})
+	}))
+	defer hostSrv.Close()
+
 	plug, err := NewPlugin(Config{
-		Store:        store,
-		TicketSecret: "pg-test-hmac-secret",
-		TicketTTL:    5 * time.Minute,
+		Store:      store,
+		VFSBaseURL: hostSrv.URL,
+		Token:      "pg-plug-token",
+		TicketTTL:  5 * time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("NewPlugin(PGStore): %v", err)
 	}
-	principal := extsdk.Principal{UserID: ownerID, OrgID: orgID, Role: extsdk.RoleMember}
+	principal := extsdk.Principal{
+		UserID:     ownerID,
+		OrgID:      orgID,
+		Role:       extsdk.RoleAdmin,
+		SpaceSlug:  spaceSlug,
+		SpaceRoles: map[string]string{spaceID: "admin", spaceSlug: "admin"},
+	}
+	otherPrincipal := extsdk.Principal{
+		UserID: suitekit.NewUUID(),
+		OrgID:  otherOrgID,
+		Role:   extsdk.RoleOwner,
+	}
+
+	// Negative cross-tenant IDOR over PGStore.
+	if deny, _ := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: otherPrincipal, Method: http.MethodGet, Path: "/meetings/" + mt.ID}); deny.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant GET over PGStore, got %d", deny.StatusCode)
+	}
+
+	// DECISIONS #26 host scoped audio ticket over PGStore.
 	ticketBody, _ := json.Marshal(map[string]string{"operation": AudioOpUpload})
 	httpRes, err := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
 		Principal: principal,
@@ -166,16 +246,33 @@ WHERE c.contype = 'f'
 		Path:      "/meetings/" + mt.ID + "/audio/ticket",
 		Body:      ticketBody,
 	})
-	if err != nil || httpRes.StatusCode != http.StatusOK {
+	if err != nil || httpRes.StatusCode != http.StatusOK || !strings.Contains(string(httpRes.Body), "/api/v1/ext/vfs-stream/") {
 		t.Fatalf("HTTP issue audio ticket over PGStore failed: err=%v res=%+v", err, httpRes)
 	}
 
+	// Enhance meeting over PGStore and verify user_notes_md preserved.
+	if enhRes, err := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: principal, Method: http.MethodPost, Path: "/meetings/" + mt.ID + "/enhance", Body: json.RawMessage(`{"template_key":"review"}`)}); err != nil || enhRes.StatusCode != http.StatusOK {
+		t.Fatalf("enhance over PGStore failed: err=%v res=%+v", err, enhRes)
+	}
 	resolved, err := plug.ResolveResource(ctx, principal, MeetingURI(spaceSlug, mt.ID))
-	if err != nil || resolved.Metadata["action_count"] != 1 {
+	if err != nil || resolved.Metadata["template_key"] != TemplateReview {
 		t.Fatalf("ResolveResource over PGStore failed: err=%v res=%+v", err, resolved)
 	}
 
-	// DeleteBySpace with non-UUID spaceID cleans up meetings, attachments (cascade), and rules.
+	// PurgeExpiredRaw over PGStore clears transcript & audio while keeping user_notes_md & enhanced_md.
+	purgeRes, err := store.PurgeExpiredRaw(ctx, orgID, time.Now().UTC())
+	if err != nil || purgeRes.PurgedCount != 1 {
+		t.Fatalf("PGStore PurgeExpiredRaw failed: err=%v res=%+v", err, purgeRes)
+	}
+	purgedMt, err := store.GetMeeting(ctx, mt.ID)
+	if err != nil || purgedMt.TranscriptMD != "" || purgedMt.RawPurgedAt == nil || purgedMt.UserNotesMD != "User notes to keep" || purgedMt.EnhancedMD == "" {
+		t.Fatalf("unexpected post-purge PG meeting state: err=%v mt=%+v", err, purgedMt)
+	}
+
+	// Delete attachment & DeleteBySpace cleanup.
+	if err := store.DeleteAttachment(ctx, mt.ID, att.ID); err != nil {
+		t.Fatalf("DeleteAttachment: %v", err)
+	}
 	removed, err := store.DeleteBySpace(ctx, "non-uuid-space", spaceSlug)
 	if err != nil || removed != 2 {
 		t.Fatalf("DeleteBySpace(non-uuid, slug) expected 2 rows (1 meeting + 1 rule), got removed=%d err=%v", removed, err)

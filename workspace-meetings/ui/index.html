@@ -12,8 +12,10 @@
       <div class="tone-title-group">
         <h1 class="tone-title" id="app-title">Meetings</h1>
         <span class="tone-subtitle" id="space-badge"></span>
+        <span class="tone-badge" id="asr-status-badge">ASR: checking...</span>
       </div>
       <div class="tone-actions">
+        <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-rules">Rules &amp; Recipes</button>
         <button type="button" class="tone-btn tone-btn-primary" id="btn-new-meeting">New Meeting</button>
       </div>
     </header>
@@ -24,11 +26,46 @@
           <span id="lbl-meetings">Meetings</span>
           <span class="tone-badge" id="meeting-count">0</span>
         </div>
+        <div class="tone-field">
+          <input class="tone-input" id="meeting-search" type="search" placeholder="Search meetings...">
+        </div>
         <div class="tone-list" id="meeting-list"></div>
       </aside>
 
       <main class="tone-main">
         <div id="status-banner" class="tone-banner tone-hidden" role="status"></div>
+
+        <section id="rules-panel" class="tone-panel tone-hidden" aria-label="Rules and Recipes">
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-rules">Templates &amp; Recipes</h2>
+            <div class="tone-inline">
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-run-recipe">Run Recipe</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-close-rules">Close</button>
+            </div>
+          </div>
+          <form id="rule-form" class="tone-form-grid" novalidate>
+            <div class="tone-field">
+              <label class="tone-label" for="rule-name">Rule Name</label>
+              <input class="tone-input" id="rule-name" type="text" required placeholder="Weekly Follow-ups">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="rule-kind">Kind</label>
+              <select class="tone-select" id="rule-kind">
+                <option value="template">template</option>
+                <option value="recipe">recipe</option>
+              </select>
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="rule-prompt">Prompt / Filter</label>
+              <input class="tone-input" id="rule-prompt" type="text" placeholder="Filter: high, Q1 or ## Custom Section">
+            </div>
+            <div class="tone-inline">
+              <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-create-rule">Save Rule</button>
+            </div>
+          </form>
+          <div class="tone-stack" id="rule-list"></div>
+          <pre id="recipe-output" class="tone-code-block tone-hidden"></pre>
+        </section>
 
         <form id="meeting-form" class="tone-panel tone-hidden" novalidate>
           <div class="tone-panel-header">
@@ -49,17 +86,47 @@
                 <option value="im_import">im_import</option>
               </select>
             </div>
+            <div class="tone-field">
+              <label class="tone-label" for="mt-template">Template</label>
+              <select class="tone-select" id="mt-template">
+                <option value="general">general</option>
+                <option value="sales">sales</option>
+                <option value="review">review</option>
+                <option value="interview">interview</option>
+                <option value="weekly">weekly</option>
+              </select>
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="mt-retention">Retention</label>
+              <select class="tone-select" id="mt-retention">
+                <option value="keep">keep</option>
+                <option value="burn_24h">burn_24h</option>
+                <option value="burn_7d">burn_7d</option>
+              </select>
+            </div>
           </div>
           <div class="tone-field">
             <label class="tone-label" for="mt-notes" id="lbl-mt-notes">Initial Notes (Markdown)</label>
-            <textarea class="tone-textarea" id="mt-notes" placeholder="Key discussion topics..."></textarea>
+            <textarea class="tone-textarea" id="mt-notes" rows="3" placeholder="Key discussion topics..."></textarea>
+          </div>
+          <div class="tone-field">
+            <label class="tone-label" for="mt-transcript">Initial Transcript (SRT / VTT / Markdown / Plain)</label>
+            <textarea class="tone-textarea" id="mt-transcript" rows="3" placeholder="[00:00:05] Alice: Decided to ship v0.9.0..."></textarea>
           </div>
           <div class="tone-inline">
+            <label class="tone-check-row">
+              <input id="mt-consent" type="checkbox" checked>
+              <span id="lbl-mt-consent">Recording consent acknowledged</span>
+            </label>
+            <label class="tone-check-row">
+              <input id="mt-auto-enhance" type="checkbox">
+              <span id="lbl-mt-enhance">Auto-enhance on create</span>
+            </label>
             <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-meeting">Create</button>
           </div>
         </form>
 
-        <div id="meeting-empty" class="tone-empty">Select or create a meeting to view notes, action items, and audio attachments.</div>
+        <div id="meeting-empty" class="tone-empty">Select or create a meeting to view notes, speakers, action items, exports, and audio attachments.</div>
 
         <div id="meeting-detail" class="tone-stack tone-hidden">
           <section class="tone-panel" aria-label="Meeting Notes">
@@ -68,16 +135,55 @@
                 <h2 class="tone-panel-title" id="detail-title"></h2>
                 <span class="tone-item-meta" id="detail-meta"></span>
               </div>
-              <div class="tone-tabs" role="tablist" aria-label="Meeting note tabs">
-                <button type="button" class="tone-tab" data-note-tab="enhanced" role="tab" aria-selected="true">Summary</button>
-                <button type="button" class="tone-tab" data-note-tab="notes" role="tab" aria-selected="false">Notes</button>
-                <button type="button" class="tone-tab" data-note-tab="transcript" role="tab" aria-selected="false">Transcript</button>
+              <div class="tone-inline">
+                <select class="tone-select" id="enhance-template" aria-label="Scene template">
+                  <option value="general">general</option>
+                  <option value="sales">sales</option>
+                  <option value="review">review</option>
+                  <option value="interview">interview</option>
+                  <option value="weekly">weekly</option>
+                </select>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-enhance">Enhance</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-delete-meeting">Delete</button>
               </div>
             </div>
-            <textarea class="tone-textarea" id="note-editor" rows="6"></textarea>
+            <div class="tone-tabs" role="tablist" aria-label="Meeting note tabs">
+              <button type="button" class="tone-tab" data-note-tab="enhanced" role="tab" aria-selected="true">Summary</button>
+              <button type="button" class="tone-tab" data-note-tab="notes" role="tab" aria-selected="false">Notes</button>
+              <button type="button" class="tone-tab" data-note-tab="transcript" role="tab" aria-selected="false">Transcript</button>
+            </div>
+            <textarea class="tone-textarea" id="note-editor" rows="7"></textarea>
             <div class="tone-inline">
               <button type="button" class="tone-btn tone-btn-primary" id="btn-save-notes">Save Notes</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-md">Export MD</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-srt">Export SRT</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-vtt">Export VTT</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-json">Export JSON</button>
             </div>
+            <pre id="export-preview" class="tone-code-block tone-hidden"></pre>
+          </section>
+
+          <section class="tone-panel" aria-label="Chapters and Keywords">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-chapters">Chapters &amp; Keywords</h2>
+              <span class="tone-badge" id="chapter-count">0</span>
+            </div>
+            <div class="tone-stack" id="chapter-list"></div>
+            <div class="tone-inline" id="keyword-list"></div>
+          </section>
+
+          <section class="tone-panel" aria-label="Speakers and Segments">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-speakers">Speakers &amp; Transcript Segments</h2>
+              <span class="tone-badge" id="speaker-count">0</span>
+            </div>
+            <div class="tone-stack" id="speaker-list"></div>
+            <form id="rename-speaker-form" class="tone-inline" novalidate>
+              <input class="tone-input" id="spk-from" type="text" placeholder="Current speaker name">
+              <input class="tone-input" id="spk-to" type="text" placeholder="New speaker name">
+              <button type="submit" class="tone-btn tone-btn-sm" id="btn-rename-speaker">Rename Speaker</button>
+            </form>
+            <div class="tone-stack" id="segment-list"></div>
           </section>
 
           <section class="tone-panel" aria-label="Action Items">
@@ -89,19 +195,32 @@
             <form id="action-form" class="tone-inline" novalidate>
               <input class="tone-input" id="action-title" type="text" placeholder="Add action item..." required>
               <input class="tone-input" id="action-owner" type="text" placeholder="Owner (optional)">
+              <input class="tone-input" id="action-due" type="text" placeholder="Due date (optional)">
               <button type="submit" class="tone-btn" id="btn-add-action">Add</button>
             </form>
+            <div class="tone-inline">
+              <input class="tone-input" id="push-target-id" type="text" placeholder="Target Table/Project UUID for Push">
+              <select class="tone-select" id="push-target-kind" aria-label="Push target kind">
+                <option value="table">table</option>
+                <option value="project">project</option>
+              </select>
+            </div>
           </section>
 
           <section class="tone-panel" aria-label="Audio & Attachments">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-audio">Audio Attachments (Scoped VFS Ticket)</h2>
+              <h2 class="tone-panel-title" id="lbl-audio">Audio &amp; Attachments (Host Scoped VFS Ticket)</h2>
               <div class="tone-inline">
                 <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-upload">Issue Upload Ticket</button>
                 <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-download">Issue Playback Ticket</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-transcribe">Transcribe Audio</button>
               </div>
             </div>
             <div class="tone-form-grid">
+              <div class="tone-field">
+                <label class="tone-label" for="audio-rel-path">VFS File Path (DECISIONS #26)</label>
+                <input class="tone-input" id="audio-rel-path" type="text" placeholder="meetings/<id>/audio.wav">
+              </div>
               <div class="tone-field">
                 <label class="tone-label" for="audio-file" id="lbl-audio-file">Select Local Audio Preview</label>
                 <input class="tone-input" id="audio-file" type="file" accept="audio/*">
@@ -109,6 +228,10 @@
               <div class="tone-field">
                 <label class="tone-label" id="lbl-audio-player">Audio Player</label>
                 <audio id="audio-player" controls></audio>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="attachment-file">Upload &amp; Parse Attachment (.srt/.vtt/.md/.txt/.docx/.pdf)</label>
+                <input class="tone-input" id="attachment-file" type="file">
               </div>
             </div>
             <pre id="ticket-preview" class="tone-code-block tone-hidden"></pre>
