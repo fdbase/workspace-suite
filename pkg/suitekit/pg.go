@@ -23,6 +23,7 @@ var (
 
 	createIndexIFNERe = regexp.MustCompile(`(?is)^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+\S+\s+ON\s+(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
 	createTableIFNERe = regexp.MustCompile(`(?is)^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+	alterTableAddColRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\b`)
 )
 
 // PGMigrationExecutor is the minimal pgx surface needed to apply idempotent schema migrations.
@@ -305,6 +306,13 @@ func parseAdoptedSafeDDLTargetTable(stmt, defaultSchema string) (schema string, 
 		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
 	}
 	if m := createTableIFNERe.FindStringSubmatch(core); len(m) == 3 {
+		sch := strings.Trim(m[1], `"`)
+		if sch == "" {
+			sch = defaultSchema
+		}
+		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
+	}
+	if m := alterTableAddColRe.FindStringSubmatch(core); len(m) == 3 {
 		sch := strings.Trim(m[1], `"`)
 		if sch == "" {
 			sch = defaultSchema

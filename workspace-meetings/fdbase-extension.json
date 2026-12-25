@@ -8,8 +8,8 @@
     "zh-CN": "协作会议"
   },
   "description": {
-    "en": "Meeting transcripts, ASR transcription, dual-ink AI enhancement, speaker refinement, multi-format export, and DECISIONS #26 host scoped-ticket VFS audio streaming for FDBase spaces.",
-    "zh-CN": "面向 FDBase 空间的会议纪要、ASR 转写、双墨增强、发言人精修、多格式导出与 DECISIONS #26 宿主签名 scoped-ticket/vfs-stream 音频流插件。"
+    "en": "Meeting transcripts, ASR transcription, dual-ink AI enhancement, ADR-0011 tenant-governed voiceprints & ASR glossary flywheel, cross-device capture deduplication & promotion, 7-state honest retrieval, HITL Ontology action proposals, and DECISIONS #26 host scoped-ticket VFS audio streaming.",
+    "zh-CN": "面向 FDBase 空间的会议纪要、ASR 转写、双墨增强、ADR-0011 租户级声纹治理与词库进化飞轮、跨端三层去重采集与显式晋升、7 态诚实检索、HITL 本体动作提案及 DECISIONS #26 宿主签名 scoped-ticket/vfs-stream 音频流插件。"
   },
   "license": "Apache-2.0",
   "runtime": {
@@ -88,7 +88,8 @@
   ],
   "events": {
     "subscribes": [
-      "space.deleted"
+      "space.deleted",
+      "approval.decided"
     ],
     "emits": [
       "resource.upserted",

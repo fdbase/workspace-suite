@@ -13,12 +13,20 @@
         <h1 class="tone-title" id="app-title">Meetings</h1>
         <span class="tone-subtitle" id="space-badge"></span>
         <span class="tone-badge" id="asr-status-badge">ASR: checking...</span>
+        <span class="tone-badge" id="vp-policy-topbar-badge">VP: --</span>
       </div>
       <div class="tone-actions">
         <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-rules">Rules &amp; Recipes</button>
         <button type="button" class="tone-btn tone-btn-primary" id="btn-new-meeting">New Meeting</button>
       </div>
     </header>
+
+    <nav class="tone-tabs" id="main-view-tabs" role="tablist" aria-label="Workspace Meetings Views">
+      <button type="button" class="tone-tab" data-view-tab="workbench" id="tab-workbench" role="tab" aria-selected="true">Workbench</button>
+      <button type="button" class="tone-tab" data-view-tab="voiceprints" id="tab-voiceprints" role="tab" aria-selected="false">Voiceprints &amp; Glossary</button>
+      <button type="button" class="tone-tab" data-view-tab="capture" id="tab-capture" role="tab" aria-selected="false">Capture &amp; Promote</button>
+      <button type="button" class="tone-tab" data-view-tab="honest" id="tab-honest" role="tab" aria-selected="false">Honest Search &amp; Proposals</button>
+    </nav>
 
     <div class="tone-shell">
       <aside class="tone-sidebar" aria-label="Meeting List">
@@ -35,207 +43,524 @@
       <main class="tone-main">
         <div id="status-banner" class="tone-banner tone-hidden" role="status"></div>
 
-        <section id="rules-panel" class="tone-panel tone-hidden" aria-label="Rules and Recipes">
-          <div class="tone-panel-header">
-            <h2 class="tone-panel-title" id="lbl-rules">Templates &amp; Recipes</h2>
-            <div class="tone-inline">
-              <button type="button" class="tone-btn tone-btn-sm" id="btn-run-recipe">Run Recipe</button>
-              <button type="button" class="tone-btn tone-btn-sm" id="btn-close-rules">Close</button>
-            </div>
-          </div>
-          <form id="rule-form" class="tone-form-grid" novalidate>
-            <div class="tone-field">
-              <label class="tone-label" for="rule-name">Rule Name</label>
-              <input class="tone-input" id="rule-name" type="text" required placeholder="Weekly Follow-ups">
-            </div>
-            <div class="tone-field">
-              <label class="tone-label" for="rule-kind">Kind</label>
-              <select class="tone-select" id="rule-kind">
-                <option value="template">template</option>
-                <option value="recipe">recipe</option>
-              </select>
-            </div>
-            <div class="tone-field">
-              <label class="tone-label" for="rule-prompt">Prompt / Filter</label>
-              <input class="tone-input" id="rule-prompt" type="text" placeholder="Filter: high, Q1 or ## Custom Section">
-            </div>
-            <div class="tone-inline">
-              <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-create-rule">Save Rule</button>
-            </div>
-          </form>
-          <div class="tone-stack" id="rule-list"></div>
-          <pre id="recipe-output" class="tone-code-block tone-hidden"></pre>
-        </section>
-
-        <form id="meeting-form" class="tone-panel tone-hidden" novalidate>
-          <div class="tone-panel-header">
-            <h2 class="tone-panel-title" id="lbl-create-meeting">Create Meeting</h2>
-            <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-meeting">Close</button>
-          </div>
-          <div class="tone-form-grid">
-            <div class="tone-field">
-              <label class="tone-label" for="mt-title" id="lbl-mt-title">Title</label>
-              <input class="tone-input" id="mt-title" type="text" required placeholder="Weekly Engineering Sync">
-            </div>
-            <div class="tone-field">
-              <label class="tone-label" for="mt-source" id="lbl-mt-source">Source</label>
-              <select class="tone-select" id="mt-source">
-                <option value="upload">upload</option>
-                <option value="desktop_dual_track">desktop_dual_track</option>
-                <option value="audio_ingest">audio_ingest</option>
-                <option value="im_import">im_import</option>
-              </select>
-            </div>
-            <div class="tone-field">
-              <label class="tone-label" for="mt-template">Template</label>
-              <select class="tone-select" id="mt-template">
-                <option value="general">general</option>
-                <option value="sales">sales</option>
-                <option value="review">review</option>
-                <option value="interview">interview</option>
-                <option value="weekly">weekly</option>
-              </select>
-            </div>
-            <div class="tone-field">
-              <label class="tone-label" for="mt-retention">Retention</label>
-              <select class="tone-select" id="mt-retention">
-                <option value="keep">keep</option>
-                <option value="burn_24h">burn_24h</option>
-                <option value="burn_7d">burn_7d</option>
-              </select>
-            </div>
-          </div>
-          <div class="tone-field">
-            <label class="tone-label" for="mt-notes" id="lbl-mt-notes">Initial Notes (Markdown)</label>
-            <textarea class="tone-textarea" id="mt-notes" rows="3" placeholder="Key discussion topics..."></textarea>
-          </div>
-          <div class="tone-field">
-            <label class="tone-label" for="mt-transcript">Initial Transcript (SRT / VTT / Markdown / Plain)</label>
-            <textarea class="tone-textarea" id="mt-transcript" rows="3" placeholder="[00:00:05] Alice: Decided to ship v0.9.0..."></textarea>
-          </div>
-          <div class="tone-inline">
-            <label class="tone-check-row">
-              <input id="mt-consent" type="checkbox" checked>
-              <span id="lbl-mt-consent">Recording consent acknowledged</span>
-            </label>
-            <label class="tone-check-row">
-              <input id="mt-auto-enhance" type="checkbox">
-              <span id="lbl-mt-enhance">Auto-enhance on create</span>
-            </label>
-            <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-meeting">Create</button>
-          </div>
-        </form>
-
-        <div id="meeting-empty" class="tone-empty">Select or create a meeting to view notes, speakers, action items, exports, and audio attachments.</div>
-
-        <div id="meeting-detail" class="tone-stack tone-hidden">
-          <section class="tone-panel" aria-label="Meeting Notes">
+        <!-- VIEW 1: WORKBENCH -->
+        <div id="view-workbench" class="tone-stack">
+          <section id="rules-panel" class="tone-panel tone-hidden" aria-label="Rules and Recipes">
             <div class="tone-panel-header">
-              <div>
-                <h2 class="tone-panel-title" id="detail-title"></h2>
-                <span class="tone-item-meta" id="detail-meta"></span>
+              <h2 class="tone-panel-title" id="lbl-rules">Templates &amp; Recipes</h2>
+              <div class="tone-inline">
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-run-recipe">Run Recipe</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-close-rules">Close</button>
+              </div>
+            </div>
+            <form id="rule-form" class="tone-form-grid" novalidate>
+              <div class="tone-field">
+                <label class="tone-label" for="rule-name">Rule Name</label>
+                <input class="tone-input" id="rule-name" type="text" required placeholder="Weekly Follow-ups">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="rule-kind">Kind</label>
+                <select class="tone-select" id="rule-kind">
+                  <option value="template">template</option>
+                  <option value="recipe">recipe</option>
+                </select>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="rule-prompt">Prompt / Filter</label>
+                <input class="tone-input" id="rule-prompt" type="text" placeholder="Filter: high, Q1 or ## Custom Section">
               </div>
               <div class="tone-inline">
-                <select class="tone-select" id="enhance-template" aria-label="Scene template">
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-create-rule">Save Rule</button>
+              </div>
+            </form>
+            <div class="tone-stack" id="rule-list"></div>
+            <pre id="recipe-output" class="tone-code-block tone-hidden"></pre>
+          </section>
+
+          <form id="meeting-form" class="tone-panel tone-hidden" novalidate>
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-create-meeting">Create Meeting</h2>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-meeting">Close</button>
+            </div>
+            <div class="tone-form-grid">
+              <div class="tone-field">
+                <label class="tone-label" for="mt-title" id="lbl-mt-title">Title</label>
+                <input class="tone-input" id="mt-title" type="text" required placeholder="Weekly Engineering Sync">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="mt-source" id="lbl-mt-source">Source</label>
+                <select class="tone-select" id="mt-source">
+                  <option value="upload">upload</option>
+                  <option value="desktop_dual_track">desktop_dual_track</option>
+                  <option value="audio_ingest">audio_ingest</option>
+                  <option value="im_import">im_import</option>
+                  <option value="tencent_meeting">tencent_meeting</option>
+                  <option value="external_sync">external_sync</option>
+                </select>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="mt-template">Template</label>
+                <select class="tone-select" id="mt-template">
                   <option value="general">general</option>
                   <option value="sales">sales</option>
                   <option value="review">review</option>
                   <option value="interview">interview</option>
                   <option value="weekly">weekly</option>
                 </select>
-                <button type="button" class="tone-btn tone-btn-sm" id="btn-enhance">Enhance</button>
-                <button type="button" class="tone-btn tone-btn-sm" id="btn-delete-meeting">Delete</button>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="mt-retention">Retention</label>
+                <select class="tone-select" id="mt-retention">
+                  <option value="keep">keep</option>
+                  <option value="burn_24h">burn_24h</option>
+                  <option value="burn_7d">burn_7d</option>
+                </select>
               </div>
             </div>
-            <div class="tone-tabs" role="tablist" aria-label="Meeting note tabs">
-              <button type="button" class="tone-tab" data-note-tab="enhanced" role="tab" aria-selected="true">Summary</button>
-              <button type="button" class="tone-tab" data-note-tab="notes" role="tab" aria-selected="false">Notes</button>
-              <button type="button" class="tone-tab" data-note-tab="transcript" role="tab" aria-selected="false">Transcript</button>
+            <div class="tone-field">
+              <label class="tone-label" for="mt-notes" id="lbl-mt-notes">Initial Notes (Markdown)</label>
+              <textarea class="tone-textarea" id="mt-notes" rows="3" placeholder="Key discussion topics..."></textarea>
             </div>
-            <textarea class="tone-textarea" id="note-editor" rows="7"></textarea>
+            <div class="tone-field">
+              <label class="tone-label" for="mt-transcript">Initial Transcript (SRT / VTT / Markdown / Plain)</label>
+              <textarea class="tone-textarea" id="mt-transcript" rows="3" placeholder="[00:00:05] Alice: Decided to ship v0.9.0..."></textarea>
+            </div>
             <div class="tone-inline">
-              <button type="button" class="tone-btn tone-btn-primary" id="btn-save-notes">Save Notes</button>
-              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-md">Export MD</button>
-              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-srt">Export SRT</button>
-              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-vtt">Export VTT</button>
-              <button type="button" class="tone-btn tone-btn-sm" id="btn-export-json">Export JSON</button>
+              <label class="tone-check-row">
+                <input id="mt-consent" type="checkbox" checked>
+                <span id="lbl-mt-consent">Recording consent acknowledged</span>
+              </label>
+              <label class="tone-check-row">
+                <input id="mt-auto-enhance" type="checkbox">
+                <span id="lbl-mt-enhance">Auto-enhance on create</span>
+              </label>
+              <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-meeting">Create</button>
             </div>
-            <pre id="export-preview" class="tone-code-block tone-hidden"></pre>
-          </section>
+          </form>
 
-          <section class="tone-panel" aria-label="Chapters and Keywords">
-            <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-chapters">Chapters &amp; Keywords</h2>
-              <span class="tone-badge" id="chapter-count">0</span>
-            </div>
-            <div class="tone-stack" id="chapter-list"></div>
-            <div class="tone-inline" id="keyword-list"></div>
-          </section>
+          <div id="meeting-empty" class="tone-empty">Select or create a meeting to view notes, speakers, action items, exports, and audio attachments.</div>
 
-          <section class="tone-panel" aria-label="Speakers and Segments">
-            <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-speakers">Speakers &amp; Transcript Segments</h2>
-              <span class="tone-badge" id="speaker-count">0</span>
-            </div>
-            <div class="tone-stack" id="speaker-list"></div>
-            <form id="rename-speaker-form" class="tone-inline" novalidate>
-              <input class="tone-input" id="spk-from" type="text" placeholder="Current speaker name">
-              <input class="tone-input" id="spk-to" type="text" placeholder="New speaker name">
-              <button type="submit" class="tone-btn tone-btn-sm" id="btn-rename-speaker">Rename Speaker</button>
-            </form>
-            <div class="tone-stack" id="segment-list"></div>
-          </section>
-
-          <section class="tone-panel" aria-label="Action Items">
-            <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-actions">Action Items</h2>
-              <span class="tone-badge" id="action-progress">0/0</span>
-            </div>
-            <div class="tone-stack" id="action-list"></div>
-            <form id="action-form" class="tone-inline" novalidate>
-              <input class="tone-input" id="action-title" type="text" placeholder="Add action item..." required>
-              <input class="tone-input" id="action-owner" type="text" placeholder="Owner (optional)">
-              <input class="tone-input" id="action-due" type="text" placeholder="Due date (optional)">
-              <button type="submit" class="tone-btn" id="btn-add-action">Add</button>
-            </form>
-            <div class="tone-inline">
-              <input class="tone-input" id="push-target-id" type="text" placeholder="Target Table/Project UUID for Push">
-              <select class="tone-select" id="push-target-kind" aria-label="Push target kind">
-                <option value="table">table</option>
-                <option value="project">project</option>
-              </select>
-            </div>
-          </section>
-
-          <section class="tone-panel" aria-label="Audio & Attachments">
-            <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-audio">Audio &amp; Attachments (Host Scoped VFS Ticket)</h2>
+          <div id="meeting-detail" class="tone-stack tone-hidden">
+            <section class="tone-panel" aria-label="Meeting Notes">
+              <div class="tone-panel-header">
+                <div>
+                  <h2 class="tone-panel-title" id="detail-title"></h2>
+                  <span class="tone-item-meta" id="detail-meta"></span>
+                </div>
+                <div class="tone-inline">
+                  <select class="tone-select" id="enhance-template" aria-label="Scene template">
+                    <option value="general">general</option>
+                    <option value="sales">sales</option>
+                    <option value="review">review</option>
+                    <option value="interview">interview</option>
+                    <option value="weekly">weekly</option>
+                  </select>
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-enhance">Enhance</button>
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-evolve-diff">Evolve Diff</button>
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-delete-meeting">Delete</button>
+                </div>
+              </div>
+              <div class="tone-tabs" role="tablist" aria-label="Meeting note tabs">
+                <button type="button" class="tone-tab" data-note-tab="enhanced" role="tab" aria-selected="true">Summary</button>
+                <button type="button" class="tone-tab" data-note-tab="notes" role="tab" aria-selected="false">Notes</button>
+                <button type="button" class="tone-tab" data-note-tab="transcript" role="tab" aria-selected="false">Transcript</button>
+              </div>
+              <textarea class="tone-textarea" id="note-editor" rows="7"></textarea>
               <div class="tone-inline">
-                <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-upload">Issue Upload Ticket</button>
-                <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-download">Issue Playback Ticket</button>
-                <button type="button" class="tone-btn tone-btn-sm" id="btn-transcribe">Transcribe Audio</button>
+                <button type="button" class="tone-btn tone-btn-primary" id="btn-save-notes">Save Notes</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-export-md">Export MD</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-export-srt">Export SRT</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-export-vtt">Export VTT</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-export-json">Export JSON</button>
+              </div>
+              <pre id="export-preview" class="tone-code-block tone-hidden"></pre>
+            </section>
+
+            <section class="tone-panel" aria-label="Chapters and Keywords">
+              <div class="tone-panel-header">
+                <h2 class="tone-panel-title" id="lbl-chapters">Chapters &amp; Keywords</h2>
+                <span class="tone-badge" id="chapter-count">0</span>
+              </div>
+              <div class="tone-stack" id="chapter-list"></div>
+              <div class="tone-inline" id="keyword-list"></div>
+            </section>
+
+            <section class="tone-panel" aria-label="Speakers and Segments">
+              <div class="tone-panel-header">
+                <h2 class="tone-panel-title" id="lbl-speakers">Speakers &amp; Transcript Segments</h2>
+                <span class="tone-badge" id="speaker-count">0</span>
+              </div>
+              <div class="tone-stack" id="speaker-list"></div>
+              <form id="rename-speaker-form" class="tone-inline" novalidate>
+                <input class="tone-input" id="spk-from" type="text" placeholder="Current speaker name">
+                <input class="tone-input" id="spk-to" type="text" placeholder="New speaker name">
+                <button type="submit" class="tone-btn tone-btn-sm" id="btn-rename-speaker">Rename Speaker</button>
+              </form>
+              <form id="claim-speaker-form" class="tone-inline" novalidate>
+                <input class="tone-input" id="claim-speaker-id" type="text" placeholder="Detected speaker ID (e.g. SPEAKER_00)">
+                <input class="tone-input" id="claim-display-name" type="text" placeholder="Claimed display name">
+                <label class="tone-check-row">
+                  <input id="claim-save-vp" type="checkbox">
+                  <span id="lbl-claim-save-vp">Save voiceprint</span>
+                </label>
+                <button type="submit" class="tone-btn tone-btn-sm" id="btn-claim-speaker">Claim Speaker</button>
+              </form>
+              <div class="tone-stack" id="segment-list"></div>
+            </section>
+
+            <section class="tone-panel" aria-label="Action Items">
+              <div class="tone-panel-header">
+                <h2 class="tone-panel-title" id="lbl-actions">Action Items</h2>
+                <span class="tone-badge" id="action-progress">0/0</span>
+              </div>
+              <div class="tone-stack" id="action-list"></div>
+              <form id="action-form" class="tone-inline" novalidate>
+                <input class="tone-input" id="action-title" type="text" placeholder="Add action item..." required>
+                <input class="tone-input" id="action-owner" type="text" placeholder="Owner (optional)">
+                <input class="tone-input" id="action-due" type="text" placeholder="Due date (optional)">
+                <button type="submit" class="tone-btn" id="btn-add-action">Add</button>
+              </form>
+              <div class="tone-inline">
+                <input class="tone-input" id="push-target-id" type="text" placeholder="Target Table/Project UUID for Push">
+                <select class="tone-select" id="push-target-kind" aria-label="Push target kind">
+                  <option value="table">table</option>
+                  <option value="project">project</option>
+                </select>
+              </div>
+            </section>
+
+            <section class="tone-panel" aria-label="Audio & Attachments">
+              <div class="tone-panel-header">
+                <h2 class="tone-panel-title" id="lbl-audio">Audio &amp; Attachments (Host Scoped VFS Ticket)</h2>
+                <div class="tone-inline">
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-upload">Issue Upload Ticket</button>
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-download">Issue Playback Ticket</button>
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-transcribe">Transcribe Audio</button>
+                </div>
+              </div>
+              <div class="tone-form-grid">
+                <div class="tone-field">
+                  <label class="tone-label" for="audio-rel-path">VFS File Path (DECISIONS #26)</label>
+                  <input class="tone-input" id="audio-rel-path" type="text" placeholder="meetings/<id>/audio.wav">
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="audio-file" id="lbl-audio-file">Select Local Audio Preview</label>
+                  <input class="tone-input" id="audio-file" type="file" accept="audio/*">
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" id="lbl-audio-player">Audio Player</label>
+                  <audio id="audio-player" controls></audio>
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="attachment-file">Upload &amp; Parse Attachment (.srt/.vtt/.md/.txt/.docx/.pdf)</label>
+                  <input class="tone-input" id="attachment-file" type="file">
+                </div>
+              </div>
+              <pre id="ticket-preview" class="tone-code-block tone-hidden"></pre>
+              <div class="tone-stack" id="attachment-list"></div>
+            </section>
+          </div>
+        </div>
+
+        <!-- VIEW 2: VOICEPRINTS & GLOSSARY (ADR-0011 Step 1) -->
+        <div id="view-voiceprints" class="tone-stack tone-hidden">
+          <section class="tone-panel" aria-label="Tenant Voiceprint Governance Policy">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-vp-policy">Voiceprint Governance Policy (ADR-0011)</h2>
+              <span class="tone-badge" id="vp-policy-badge">disabled</span>
+            </div>
+            <div class="tone-inline">
+              <select class="tone-select" id="vp-policy-select" aria-label="Voiceprint policy">
+                <option value="disabled">disabled (Default Zero-Biometric)</option>
+                <option value="personal_only">personal_only (Personal Space Only)</option>
+                <option value="org_opt_in">org_opt_in (Org Shared Opt-In)</option>
+              </select>
+              <button type="button" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-save-vp-policy">Update Policy</button>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-vp">Refresh</button>
+            </div>
+          </section>
+
+          <section class="tone-panel" aria-label="Speaker Voiceprints">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-vp-library">Speaker Voiceprints (Multi-Prototype &amp; Right to Erasure)</h2>
+              <span class="tone-badge" id="vp-count">0</span>
+            </div>
+            <form id="voiceprint-form" class="tone-form-grid" novalidate>
+              <div class="tone-field">
+                <label class="tone-label" for="vp-name" id="lbl-vp-name">Speaker Display Name</label>
+                <input class="tone-input" id="vp-name" type="text" required placeholder="Alice Chen">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="vp-role">Role</label>
+                <select class="tone-select" id="vp-role">
+                  <option value="me">me</option>
+                  <option value="contact">contact</option>
+                </select>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="vp-aliases">Aliases (comma-separated)</label>
+                <input class="tone-input" id="vp-aliases" type="text" placeholder="Alice, AC">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="vp-source-tag">Environment Tag</label>
+                <input class="tone-input" id="vp-source-tag" type="text" placeholder="studio_mic">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="vp-embedding">Embedding Vector (JSON float array, 16..1024 dims)</label>
+                <input class="tone-input tone-mono" id="vp-embedding" type="text" placeholder="[0.12, -0.05, ...]">
+              </div>
+              <div class="tone-inline">
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-enroll-vp">Enroll Voiceprint</button>
+              </div>
+            </form>
+            <div class="tone-stack" id="voiceprint-list"></div>
+          </section>
+
+          <section class="tone-panel" aria-label="ASR Glossary Terms">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-glossary">ASR Glossary &amp; Hotwords</h2>
+              <span class="tone-badge" id="glossary-count">0</span>
+            </div>
+            <form id="glossary-form" class="tone-form-grid" novalidate>
+              <div class="tone-field">
+                <label class="tone-label" for="gl-kind">Kind</label>
+                <select class="tone-select" id="gl-kind">
+                  <option value="hotword">hotword</option>
+                  <option value="correction">correction</option>
+                </select>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="gl-term">Hotword Term</label>
+                <input class="tone-input" id="gl-term" type="text" placeholder="FDBase / Tone UI">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="gl-wrong">Wrong Pattern (for correction)</label>
+                <input class="tone-input" id="gl-wrong" type="text" placeholder="FD Base">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="gl-right">Right Text (for correction)</label>
+                <input class="tone-input" id="gl-right" type="text" placeholder="FDBase">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="gl-mode">Match Mode</label>
+                <select class="tone-select" id="gl-mode">
+                  <option value="literal">literal</option>
+                  <option value="ignorecase">ignorecase</option>
+                  <option value="regex">regex</option>
+                </select>
+              </div>
+              <div class="tone-inline">
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-add-glossary">Add Term</button>
+              </div>
+            </form>
+            <div class="tone-stack" id="glossary-list"></div>
+          </section>
+
+          <section class="tone-panel" aria-label="ASR Evolution Candidates">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-evolution">Evolution Candidates Review Queue</h2>
+              <span class="tone-badge" id="evolution-count">0</span>
+            </div>
+            <div class="tone-stack" id="evolution-list"></div>
+          </section>
+        </div>
+
+        <!-- VIEW 3: CAPTURE & PROMOTE (ADR-0011 Step 2) -->
+        <div id="view-capture" class="tone-stack tone-hidden">
+          <section class="tone-panel" aria-label="Cross-Device Capture Sessions">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-capture-sessions">Cross-Device Capture Sessions &amp; 3-Layer Dedup</h2>
+              <div class="tone-inline">
+                <span class="tone-badge" id="capture-count">0</span>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-capture">Refresh</button>
               </div>
             </div>
-            <div class="tone-form-grid">
+            <form id="capture-session-form" class="tone-form-grid" novalidate>
               <div class="tone-field">
-                <label class="tone-label" for="audio-rel-path">VFS File Path (DECISIONS #26)</label>
-                <input class="tone-input" id="audio-rel-path" type="text" placeholder="meetings/<id>/audio.wav">
+                <label class="tone-label" for="cap-title">Session Title</label>
+                <input class="tone-input" id="cap-title" type="text" placeholder="Desktop + Watch Sync">
               </div>
               <div class="tone-field">
-                <label class="tone-label" for="audio-file" id="lbl-audio-file">Select Local Audio Preview</label>
-                <input class="tone-input" id="audio-file" type="file" accept="audio/*">
+                <label class="tone-label" for="cap-source">Source Type</label>
+                <select class="tone-select" id="cap-source">
+                  <option value="desktop_dual_track">desktop_dual_track (P100)</option>
+                  <option value="mobile_ios">mobile_ios (P80)</option>
+                  <option value="mobile_android">mobile_android (P80)</option>
+                  <option value="usb_watch">usb_watch (P70)</option>
+                  <option value="omi_ble">omi_ble (P60)</option>
+                  <option value="webhook">webhook (P50)</option>
+                </select>
               </div>
               <div class="tone-field">
-                <label class="tone-label" id="lbl-audio-player">Audio Player</label>
-                <audio id="audio-player" controls></audio>
+                <label class="tone-label" for="cap-layout">Channel Layout</label>
+                <select class="tone-select" id="cap-layout">
+                  <option value="dual_track">dual_track</option>
+                  <option value="mono">mono</option>
+                  <option value="stereo">stereo</option>
+                  <option value="dual_track_lr">dual_track_lr</option>
+                </select>
               </div>
               <div class="tone-field">
-                <label class="tone-label" for="attachment-file">Upload &amp; Parse Attachment (.srt/.vtt/.md/.txt/.docx/.pdf)</label>
-                <input class="tone-input" id="attachment-file" type="file">
+                <label class="tone-label" for="cap-device">Device ID</label>
+                <input class="tone-input" id="cap-device" type="text" placeholder="macbook-pro-1">
+              </div>
+              <div class="tone-inline">
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-create-capture">Start Capture Session</button>
+              </div>
+            </form>
+
+            <form id="capture-segment-form" class="tone-form-grid" novalidate>
+              <div class="tone-field">
+                <label class="tone-label" for="seg-session-id">Target Capture Session ID</label>
+                <input class="tone-input tone-mono" id="seg-session-id" type="text" placeholder="Select a capture session below">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="seg-seq">Seq No</label>
+                <input class="tone-input" id="seg-seq" type="number" value="0" min="0">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="seg-start-ms">Start (ms)</label>
+                <input class="tone-input" id="seg-start-ms" type="number" value="0" min="0">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="seg-end-ms">End (ms)</label>
+                <input class="tone-input" id="seg-end-ms" type="number" value="30000" min="1">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="seg-sha256">Audio SHA-256 (64 hex)</label>
+                <input class="tone-input tone-mono" id="seg-sha256" type="text" placeholder="64-char hex digest">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="seg-fp">Fingerprint (optional env32:v1:...)</label>
+                <input class="tone-input tone-mono" id="seg-fp" type="text" placeholder="env32:v1:...">
+              </div>
+              <div class="tone-inline">
+                <button type="submit" class="tone-btn tone-btn-sm" id="btn-add-segment">Register Segment</button>
+              </div>
+            </form>
+
+            <div class="tone-stack" id="capture-session-list"></div>
+            <pre id="capture-finalize-preview" class="tone-code-block tone-hidden"></pre>
+          </section>
+
+          <section class="tone-panel" aria-label="Explicit Cross-Space Meeting Promotion">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-promote">Explicit Cross-Space Promotion Gate</h2>
+              <span class="tone-item-meta" id="promote-source-label">Active meeting: none</span>
+            </div>
+            <form id="promote-form" class="tone-form-grid" novalidate>
+              <div class="tone-field">
+                <label class="tone-label" for="promote-target-space">Target Space Slug</label>
+                <input class="tone-input" id="promote-target-space" type="text" required placeholder="team-engineering">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="promote-note">Promotion Note (optional)</label>
+                <input class="tone-input" id="promote-note" type="text" placeholder="Shared weekly alignment decisions">
+              </div>
+              <div class="tone-inline">
+                <label class="tone-check-row">
+                  <input id="promote-strip-audio" type="checkbox" checked>
+                  <span>Strip Raw Audio</span>
+                </label>
+                <label class="tone-check-row">
+                  <input id="promote-redact-speakers" type="checkbox">
+                  <span>Anonymize Speakers</span>
+                </label>
+                <label class="tone-check-row">
+                  <input id="promote-redact-pii" type="checkbox" checked>
+                  <span>Redact PII</span>
+                </label>
+                <label class="tone-check-row">
+                  <input id="promote-include-vp" type="checkbox">
+                  <span>Include Voiceprint Matches</span>
+                </label>
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-promote-meeting">Promote Meeting</button>
+              </div>
+            </form>
+            <pre id="promote-preview" class="tone-code-block tone-hidden"></pre>
+          </section>
+        </div>
+
+        <!-- VIEW 4: HONEST SEARCH & ACTION PROPOSALS (ADR-0011 Step 3) -->
+        <div id="view-honest" class="tone-stack tone-hidden">
+          <section class="tone-panel" aria-label="7-State Honest Transcript Retrieval">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-honest-search">7-State Honest Transcript Search</h2>
+              <span class="tone-badge" id="honest-status-badge">idle</span>
+            </div>
+            <form id="honest-search-form" class="tone-form-grid" novalidate>
+              <div class="tone-field">
+                <label class="tone-label" for="honest-query">Search Query</label>
+                <input class="tone-input" id="honest-query" type="text" placeholder="Search transcripts (CJK + English FTS)...">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="honest-speaker">Speaker Filter (optional)</label>
+                <input class="tone-input" id="honest-speaker" type="text" placeholder="Alice">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="honest-limit">Limit</label>
+                <input class="tone-input" id="honest-limit" type="number" value="10" min="1" max="50">
+              </div>
+              <div class="tone-inline">
+                <label class="tone-check-row">
+                  <input id="honest-include-private" type="checkbox">
+                  <span>Include personal-* spaces</span>
+                </label>
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-run-honest-search">Run Honest Search</button>
+              </div>
+            </form>
+            <div class="tone-item-meta" id="honest-message"></div>
+            <div class="tone-stack" id="honest-gaps"></div>
+            <div class="tone-stack" id="honest-results"></div>
+          </section>
+
+          <section class="tone-panel" aria-label="HITL Ontology Action Proposals">
+            <div class="tone-panel-header">
+              <h2 class="tone-panel-title" id="lbl-proposals">HITL Ontology Action Proposals</h2>
+              <div class="tone-inline">
+                <span class="tone-badge" id="proposal-count">0</span>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-proposals">Refresh</button>
               </div>
             </div>
-            <pre id="ticket-preview" class="tone-code-block tone-hidden"></pre>
-            <div class="tone-stack" id="attachment-list"></div>
+            <form id="proposal-form" class="tone-form-grid" novalidate>
+              <div class="tone-field">
+                <label class="tone-label" for="prop-title">Proposal Title</label>
+                <input class="tone-input" id="prop-title" type="text" required placeholder="Update Milestone Target Date">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="prop-action-uri">Ontology Action URI</label>
+                <input class="tone-input tone-mono" id="prop-action-uri" type="text" required placeholder="action://ontology/update_milestone">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="prop-evidence-uri">Evidence URI (#t=start_ms-end_ms)</label>
+                <input class="tone-input tone-mono" id="prop-evidence-uri" type="text" required placeholder="fdb://default/ext:workspace-meetings/meeting/<id>#t=0-15000">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="prop-risk">Risk Level</label>
+                <select class="tone-select" id="prop-risk">
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high" selected>high</option>
+                  <option value="critical">critical</option>
+                </select>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="prop-summary">Summary</label>
+                <input class="tone-input" id="prop-summary" type="text" placeholder="Evidence-backed change requested in meeting">
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="prop-payload">Payload JSON</label>
+                <input class="tone-input tone-mono" id="prop-payload" type="text" value="{}">
+              </div>
+              <div class="tone-inline">
+                <label class="tone-check-row">
+                  <input id="prop-draft" type="checkbox" checked>
+                  <span>Create as Draft (local HITL review)</span>
+                </label>
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-create-proposal">Create Proposal</button>
+              </div>
+            </form>
+            <div class="tone-stack" id="proposal-list"></div>
           </section>
         </div>
       </main>

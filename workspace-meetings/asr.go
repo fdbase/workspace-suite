@@ -126,9 +126,10 @@ func NewOpenAICompatibleASRClient(cfg ASRConfig) (*OpenAICompatibleASRClient, er
 	if httpClient == nil {
 		httpClient = newSafeHTTPClient(timeout)
 	}
+	key := strings.TrimSpace(cfg.APIKey)
 	return &OpenAICompatibleASRClient{
 		endpoint:      buildASREndpoint(parsedURL),
-		apiKey:        strings.TrimSpace(cfg.APIKey),
+		apiKey:        key,
 		model:         model,
 		language:      strings.TrimSpace(cfg.Language),
 		timeout:       timeout,

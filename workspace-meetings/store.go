@@ -27,8 +27,10 @@ type Store interface {
 	UpdateTranscriptionState(ctx context.Context, id, status string, progressPct int, stageMsg, errMsg string) (*Meeting, error)
 	AttachAudio(ctx context.Context, id, fileID, filename, mimeType string, sizeBytes int64, durationSec int, status, stageMsg string) (*Meeting, error)
 	ApplyTranscription(ctx context.Context, id string, transcriptMD string, segments []TranscriptSegment, chapters []Chapter, keywords []Keyword, summary SummaryData, durationSec int, asrModel, templateKey, stageMsg string) (*Meeting, error)
+	ApplyPluginTranscription(ctx context.Context, id string, transcriptMD string, segments []TranscriptSegment, rawSegments []ASRPluginSegment, centroids map[string][]float32, matches map[string]ASRPluginSpeakerMatch, chapters []Chapter, keywords []Keyword, summary SummaryData, durationSec int, asrModel, templateKey, stageMsg string) (*Meeting, error)
 	ApplyEnhancement(ctx context.Context, id string, out *EnhanceOutput) (*Meeting, error)
 	UpdateSegmentsAndActions(ctx context.Context, id string, transcriptMD string, segments []TranscriptSegment, summary SummaryData, keywords []Keyword, actions []ActionItem) (*Meeting, error)
+	UpdateSegmentsMatchesAndActions(ctx context.Context, id string, transcriptMD string, segments []TranscriptSegment, rawSegments []ASRPluginSegment, centroids map[string][]float32, matches map[string]ASRPluginSpeakerMatch, summary SummaryData, keywords []Keyword, actions []ActionItem) (*Meeting, error)
 	UpsertActionItems(ctx context.Context, id string, items []ActionItem) (*Meeting, error)
 	AddAttachment(ctx context.Context, att MeetingAttachment) (*MeetingAttachment, error)
 	ListAttachments(ctx context.Context, meetingID string) ([]MeetingAttachment, error)
@@ -41,24 +43,79 @@ type Store interface {
 	SearchMeetings(ctx context.Context, orgID, query string, spaceSlugs []string, limit int) ([]Meeting, error)
 	PurgeExpiredRaw(ctx context.Context, orgID string, now time.Time) (*PurgeResult, error)
 	DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error)
+
+	// ADR-0011 Step 1: Voiceprint governance & ASR glossary/evolution
+	GetVoiceprintPolicy(ctx context.Context, orgID string) (VoiceprintPolicyState, error)
+	SetVoiceprintPolicy(ctx context.Context, orgID, policy, actorUserID string, now time.Time) (VoiceprintPolicyState, error)
+	ListVoiceprints(ctx context.Context, orgID, ownerUserID string) ([]SpeakerVoiceprint, error)
+	ListVoiceprintsWithPrototypes(ctx context.Context, orgID, ownerUserID string) ([]SpeakerVoiceprint, error)
+	GetVoiceprint(ctx context.Context, orgID, voiceprintID string) (*SpeakerVoiceprint, error)
+	FindVoiceprintByDisplayName(ctx context.Context, orgID, displayName, ownerUserID string) (*SpeakerVoiceprint, error)
+	CreateVoiceprint(ctx context.Context, vp SpeakerVoiceprint, sourceTag string) (*SpeakerVoiceprint, error)
+	AddVoiceprintPrototype(ctx context.Context, orgID, voiceprintID, sourceTag string, vec []float32, emaAlpha float64, now time.Time) (*SpeakerVoiceprint, error)
+	DeleteVoiceprint(ctx context.Context, orgID, voiceprintID string) error
+
+	ListGlossaryTerms(ctx context.Context, orgID, spaceID, spaceSlug, kind string) ([]GlossaryTerm, error)
+	GetGlossaryTerm(ctx context.Context, orgID, termID string) (*GlossaryTerm, error)
+	CreateGlossaryTerm(ctx context.Context, term GlossaryTerm) (*GlossaryTerm, error)
+	DeleteGlossaryTerm(ctx context.Context, orgID, termID string) error
+	ListEvolutionCandidates(ctx context.Context, orgID, status string) ([]EvolutionCandidate, error)
+	UpsertEvolutionCandidate(ctx context.Context, orgID, spaceID, spaceSlug, meetingID string, item ASRPluginDiffCandidate, now time.Time) (*EvolutionCandidate, error)
+	UpdateEvolutionCandidateStatus(ctx context.Context, orgID, candidateID, status, reviewedBy string, now time.Time) (*EvolutionCandidate, error)
+
+	// ADR-0011 Step 2: Capture sessions & L1/L2/L3 deduplication
+	CreateCaptureSession(ctx context.Context, cs CaptureSession) (*CaptureSession, error)
+	GetCaptureSession(ctx context.Context, sessionID string) (*CaptureSessionDetail, error)
+	ListCaptureSessions(ctx context.Context, orgID, spaceSlug string, limit int) ([]CaptureSession, error)
+	AddCaptureSegment(ctx context.Context, spaceID string, seg AudioSegment, transcriptEntry *segmentTranscriptEntry) (*AudioSegment, error)
+	FinalizeCaptureSession(ctx context.Context, sessionID, actorUserID string, in FinalizeCaptureSessionInput, now time.Time) (*FinalizeCaptureSessionResult, error)
+
+	// ADR-0011 Step 3: 7-state honest retrieval & HITL Ontology action proposals
+	QueryHonestCandidates(ctx context.Context, orgID string, spaceIDs []string, spaceSlug, query, speaker string, fromMS, toMS int64, hasWindow bool, limit int) ([]Meeting, error)
+	ListCoverageSessions(ctx context.Context, orgID string, spaceIDs []string, spaceSlug string, fromMS, toMS int64) ([]CaptureSession, error)
+	ListCoverageMeetings(ctx context.Context, orgID string, spaceIDs []string, spaceSlug string, fromMS, toMS int64) ([]Meeting, error)
+	HasUnpromotedPersonalMatch(ctx context.Context, orgID, actorUserID string, searchedSpaceIDs []string, searchedSpaceSlug, query string) (bool, error)
+
+	CreateActionProposal(ctx context.Context, prop MeetingActionProposal) (*MeetingActionProposal, error)
+	GetActionProposal(ctx context.Context, proposalID string) (*MeetingActionProposal, error)
+	ListActionProposals(ctx context.Context, meetingID, spaceSlug string) ([]MeetingActionProposal, error)
+	ClaimPendingProposalByApproval(ctx context.Context, approvalID, spaceID, targetStatus, actorID, errMsg string, decidedAt time.Time) (*MeetingActionProposal, bool, error)
+	CompleteActionProposal(ctx context.Context, proposalID, status string, execResult map[string]any, errMsg string, now time.Time) error
+
 	Ping(ctx context.Context) error
 	Close()
 }
 
 // MemoryStore is a concurrency-safe in-memory Store for unit testing and local execution.
 type MemoryStore struct {
-	mu          sync.RWMutex
-	meetings    map[string]Meeting
-	rules       map[string]MeetingRule
-	attachments map[string][]MeetingAttachment
+	mu                   sync.RWMutex
+	meetings             map[string]Meeting
+	rules                map[string]MeetingRule
+	attachments          map[string][]MeetingAttachment
+	voiceprintPolicies   map[string]VoiceprintPolicyState
+	voiceprints          map[string]SpeakerVoiceprint
+	voiceprintPrototypes map[string][]VoiceprintPrototypeRecord
+	glossaryTerms        map[string]GlossaryTerm
+	evolutionCandidates  map[string]EvolutionCandidate
+	captureSessions      map[string]CaptureSession
+	audioSegments        map[string][]AudioSegment
+	actionProposals      map[string]MeetingActionProposal
 }
 
 // NewMemoryStore creates an initialized MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		meetings:    make(map[string]Meeting),
-		rules:       make(map[string]MeetingRule),
-		attachments: make(map[string][]MeetingAttachment),
+		meetings:             make(map[string]Meeting),
+		rules:                make(map[string]MeetingRule),
+		attachments:          make(map[string][]MeetingAttachment),
+		voiceprintPolicies:   make(map[string]VoiceprintPolicyState),
+		voiceprints:          make(map[string]SpeakerVoiceprint),
+		voiceprintPrototypes: make(map[string][]VoiceprintPrototypeRecord),
+		glossaryTerms:        make(map[string]GlossaryTerm),
+		evolutionCandidates:  make(map[string]EvolutionCandidate),
+		captureSessions:      make(map[string]CaptureSession),
+		audioSegments:        make(map[string][]AudioSegment),
+		actionProposals:      make(map[string]MeetingActionProposal),
 	}
 }
 
@@ -91,6 +148,15 @@ func prepareMeetingForCreate(mt Meeting, requireUUIDs bool) (Meeting, error) {
 		}
 		if mt.CreatedBy != "" && !suitekit.IsUUID(mt.CreatedBy) {
 			mt.CreatedBy = ""
+		}
+		if mt.PromotedFromMeetingID != "" && !suitekit.IsUUID(mt.PromotedFromMeetingID) {
+			return Meeting{}, fmt.Errorf("%w: invalid promoted_from_meeting_id %q", ErrInvalidInput, mt.PromotedFromMeetingID)
+		}
+		if mt.PromotedBy != "" && !suitekit.IsUUID(mt.PromotedBy) {
+			mt.PromotedBy = ""
+		}
+		if mt.CaptureSessionID != "" && !suitekit.IsUUID(mt.CaptureSessionID) {
+			return Meeting{}, fmt.Errorf("%w: invalid capture_session_id %q", ErrInvalidInput, mt.CaptureSessionID)
 		}
 	}
 
@@ -170,6 +236,23 @@ func cloneMeeting(mt Meeting, atts []MeetingAttachment) *Meeting {
 	cp := mt
 	cp.ActionItems = append([]ActionItem(nil), mt.ActionItems...)
 	cp.Segments = append([]TranscriptSegment(nil), mt.Segments...)
+	if len(mt.RawSegments) > 0 {
+		cp.RawSegments = append([]ASRPluginSegment(nil), mt.RawSegments...)
+	}
+	if len(mt.SpeakerCentroids) > 0 {
+		cp.SpeakerCentroids = make(map[string][]float32, len(mt.SpeakerCentroids))
+		for k, v := range mt.SpeakerCentroids {
+			vc := make([]float32, len(v))
+			copy(vc, v)
+			cp.SpeakerCentroids[k] = vc
+		}
+	}
+	if len(mt.SpeakerMatches) > 0 {
+		cp.SpeakerMatches = make(map[string]ASRPluginSpeakerMatch, len(mt.SpeakerMatches))
+		for k, v := range mt.SpeakerMatches {
+			cp.SpeakerMatches[k] = v
+		}
+	}
 	cp.Chapters = append([]Chapter(nil), mt.Chapters...)
 	cp.Keywords = append([]Keyword(nil), mt.Keywords...)
 	if atts != nil {
@@ -712,6 +795,9 @@ func (m *MemoryStore) PurgeExpiredRaw(_ context.Context, orgID string, now time.
 		}
 		mt.TranscriptMD = ""
 		mt.Segments = []TranscriptSegment{}
+		mt.RawSegments = []ASRPluginSegment{}
+		mt.SpeakerCentroids = map[string][]float32{}
+		mt.SpeakerMatches = map[string]ASRPluginSpeakerMatch{}
 		mt.AudioFileID = ""
 		mt.AudioFilename = ""
 		mt.AudioMimeType = ""
@@ -744,6 +830,27 @@ func (m *MemoryStore) DeleteBySpace(_ context.Context, spaceID, spaceSlug string
 			removed++
 		}
 	}
+	for id, g := range m.glossaryTerms {
+		if (spaceID != "" && g.SpaceID == spaceID) || (spaceSlug != "" && g.SpaceSlug == spaceSlug) {
+			delete(m.glossaryTerms, id)
+		}
+	}
+	for id, c := range m.evolutionCandidates {
+		if (spaceID != "" && c.SpaceID == spaceID) || (spaceSlug != "" && c.SpaceSlug == spaceSlug) {
+			delete(m.evolutionCandidates, id)
+		}
+	}
+	for id, cs := range m.captureSessions {
+		if (spaceID != "" && cs.SpaceID == spaceID) || (spaceSlug != "" && cs.SpaceSlug == spaceSlug) {
+			delete(m.captureSessions, id)
+			delete(m.audioSegments, id)
+		}
+	}
+	for id, p := range m.actionProposals {
+		if (spaceID != "" && p.SpaceID == spaceID) || (spaceSlug != "" && p.SpaceSlug == spaceSlug) {
+			delete(m.actionProposals, id)
+		}
+	}
 	return removed, nil
 }
 
@@ -751,10 +858,18 @@ func (m *MemoryStore) Ping(_ context.Context) error { return nil }
 func (m *MemoryStore) Close()                       {}
 
 func matchesMeetingText(mt Meeting, q string) bool {
-	return strings.Contains(strings.ToLower(mt.Title), q) ||
+	if strings.Contains(strings.ToLower(mt.Title), q) ||
 		strings.Contains(strings.ToLower(mt.TranscriptMD), q) ||
 		strings.Contains(strings.ToLower(mt.UserNotesMD), q) ||
-		strings.Contains(strings.ToLower(mt.EnhancedMD), q)
+		strings.Contains(strings.ToLower(mt.EnhancedMD), q) {
+		return true
+	}
+	for _, seg := range mt.Segments {
+		if strings.Contains(strings.ToLower(seg.Text), q) {
+			return true
+		}
+	}
+	return false
 }
 
 func meetingHasSpeaker(mt Meeting, q string) bool {
@@ -826,15 +941,23 @@ func normalizeAttachmentKind(kind string, allowAudio bool) (string, error) {
 
 // PGStore persists workspace-meetings strictly inside app_workspace_meetings.*.
 type PGStore struct {
-	pool                  *pgxpool.Pool
-	meetingsHasSpaceSlug  bool
-	rulesHasSpaceSlug     bool
-	attachmentsAllowAudio bool
+	pool                         *pgxpool.Pool
+	meetingsHasSpaceSlug         bool
+	meetingsHasADR0011Cols       bool
+	meetingsHasPromoteCols       bool
+	meetingsAllowExtendedSources bool
+	rulesHasSpaceSlug            bool
+	attachmentsAllowAudio        bool
+	glossaryHasSpaceSlug         bool
+	evolutionHasSpaceSlug        bool
+	captureHasSpaceSlug          bool
+	captureHasCoverageGaps       bool
+	proposalsHasSpaceSlug        bool
 }
 
 // NewPGStore opens a pgxpool.Pool, applies app_workspace_meetings migration SQL (tolerating
 // non-owner DDL on tables adopted via migrate-adopt-external), and inspects actual columns
-// and attachment CHECK constraints for full fresh + legacy adopted compatibility.
+// and CHECK constraints for full fresh + legacy adopted compatibility.
 func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 	pool, err := suitekit.OpenPGPool(ctx, dsn, SchemaName, embeddedMigrationSQL)
 	if err != nil {
@@ -850,15 +973,32 @@ func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 		pool.Close()
 		return nil, err
 	}
-	return newPGStoreWithMetadata(pool, cols, allowAudio), nil
+	allowExtSources, err := suitekit.TableCheckConstraintAllows(ctx, pool, SchemaName, "meetings", "source", SourceTencentMeeting)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return newPGStoreWithMetadataExt(pool, cols, allowAudio, allowExtSources), nil
 }
 
 func newPGStoreWithMetadata(pool *pgxpool.Pool, cols suitekit.SchemaColumns, allowAudio bool) *PGStore {
+	return newPGStoreWithMetadataExt(pool, cols, allowAudio, true)
+}
+
+func newPGStoreWithMetadataExt(pool *pgxpool.Pool, cols suitekit.SchemaColumns, allowAudio, allowExtSources bool) *PGStore {
 	return &PGStore{
-		pool:                  pool,
-		meetingsHasSpaceSlug:  cols.Has("meetings", "space_slug"),
-		rulesHasSpaceSlug:     cols.Has("meeting_rules", "space_slug"),
-		attachmentsAllowAudio: allowAudio,
+		pool:                         pool,
+		meetingsHasSpaceSlug:         cols.Has("meetings", "space_slug"),
+		meetingsHasADR0011Cols:       cols.Has("meetings", "search_tokens") && cols.Has("meetings", "raw_segments_json") && cols.Has("meetings", "speaker_centroids_json") && cols.Has("meetings", "speaker_matches_json"),
+		meetingsHasPromoteCols:       cols.Has("meetings", "promoted_from_meeting_id") && cols.Has("meetings", "promoted_by") && cols.Has("meetings", "promoted_at") && cols.Has("meetings", "capture_session_id"),
+		meetingsAllowExtendedSources: allowExtSources,
+		rulesHasSpaceSlug:            cols.Has("meeting_rules", "space_slug"),
+		attachmentsAllowAudio:        allowAudio,
+		glossaryHasSpaceSlug:         cols.Has("asr_glossary_terms", "space_slug"),
+		evolutionHasSpaceSlug:        cols.Has("asr_evolution_candidates", "space_slug"),
+		captureHasSpaceSlug:          cols.Has("capture_sessions", "space_slug"),
+		captureHasCoverageGaps:       cols.Has("capture_sessions", "coverage_gaps"),
+		proposalsHasSpaceSlug:        cols.Has("meeting_action_proposals", "space_slug"),
 	}
 }
 
@@ -869,6 +1009,20 @@ func (s *PGStore) meetingSpaceSlugExpr() string {
 	return "''::text"
 }
 
+func (s *PGStore) meetingADR0011SelectExpr() string {
+	if s.meetingsHasADR0011Cols {
+		return "COALESCE(raw_segments_json, '[]'::jsonb), COALESCE(speaker_centroids_json, '{}'::jsonb), COALESCE(speaker_matches_json, '{}'::jsonb)"
+	}
+	return "'[]'::jsonb, '{}'::jsonb, '{}'::jsonb"
+}
+
+func (s *PGStore) meetingPromoteSelectExpr() string {
+	if s.meetingsHasPromoteCols {
+		return "COALESCE(promoted_from_meeting_id::text, ''), COALESCE(promoted_by::text, ''), promoted_at, COALESCE(capture_session_id::text, '')"
+	}
+	return "''::text, ''::text, NULL::timestamptz, ''::text"
+}
+
 func (s *PGStore) meetingSelectColumns() string {
 	return fmt.Sprintf(`
 id::text, org_id::text, space_id::text, %s, title, source, status,
@@ -876,9 +1030,14 @@ progress_pct, stage_message, error_message, asr_model,
 COALESCE(audio_file_id::text, ''), audio_filename, audio_mime_type, audio_size_bytes,
 transcript_md_path, transcript_md, user_notes_md, enhanced_md,
 summary_json, action_items, segments_json, chapters_json, keywords_json,
+%s,
 template_key, COALESCE(project_id::text, ''), consent_mode, consent_ack_at,
 retention_policy, purge_raw_at, raw_purged_at, duration_sec,
-COALESCE(created_by::text, ''), created_at, updated_at`, s.meetingSpaceSlugExpr())
+COALESCE(created_by::text, ''), %s, created_at, updated_at`,
+		s.meetingSpaceSlugExpr(),
+		s.meetingADR0011SelectExpr(),
+		s.meetingPromoteSelectExpr(),
+	)
 }
 
 func (s *PGStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
@@ -890,50 +1049,99 @@ func (s *PGStore) CreateMeeting(ctx context.Context, mt Meeting) (*Meeting, erro
 		return nil, err
 	}
 	mt = prepared
+	if !s.meetingsAllowExtendedSources && (mt.Source == SourceTencentMeeting || mt.Source == SourceExternalSync) {
+		mt.Source = SourceUpload
+	}
 
 	summaryJSON, _ := json.Marshal(mt.SummaryJSON)
 	itemsJSON, _ := json.Marshal(mt.ActionItems)
 	segsJSON, _ := json.Marshal(mt.Segments)
 	chapsJSON, _ := json.Marshal(mt.Chapters)
 	kwsJSON, _ := json.Marshal(mt.Keywords)
+	rawSegs := mt.RawSegments
+	if rawSegs == nil {
+		rawSegs = []ASRPluginSegment{}
+	}
+	rawSegsJSON, _ := json.Marshal(rawSegs)
+	centroids := mt.SpeakerCentroids
+	if centroids == nil {
+		centroids = map[string][]float32{}
+	}
+	centroidsJSON, _ := json.Marshal(centroids)
+	matches := mt.SpeakerMatches
+	if matches == nil {
+		matches = map[string]ASRPluginSpeakerMatch{}
+	}
+	matchesJSON, _ := json.Marshal(matches)
+	tokenSrc := BuildMeetingSearchTokenSource(mt.Title, mt.EnhancedMD, mt.UserNotesMD, mt.TranscriptMD)
+
+	cols := []string{
+		"id", "org_id", "space_id",
+	}
+	vals := []string{"$1", "$2", "$3"}
+	args := []any{mt.ID, mt.OrgID, mt.SpaceID}
+	addArg := func(col, exprFmt string, v any) {
+		cols = append(cols, col)
+		args = append(args, v)
+		idx := len(args)
+		if exprFmt == "" {
+			vals = append(vals, fmt.Sprintf("$%d", idx))
+		} else {
+			vals = append(vals, fmt.Sprintf(exprFmt, idx))
+		}
+	}
 
 	if s.meetingsHasSpaceSlug {
-		const q = `
-INSERT INTO app_workspace_meetings.meetings
-  (id, org_id, space_id, space_slug, title, source, status, progress_pct, stage_message, error_message, asr_model,
-   audio_file_id, audio_filename, audio_mime_type, audio_size_bytes, transcript_md_path,
-   transcript_md, user_notes_md, enhanced_md, summary_json, action_items, segments_json, chapters_json, keywords_json,
-   template_key, project_id, consent_mode, consent_ack_at, retention_policy, purge_raw_at, raw_purged_at, duration_sec, created_by)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
-        NULLIF($12,'')::uuid,$13,$14,$15,$16,
-        $17,$18,$19,$20,$21,$22,$23,$24,
-        $25,NULLIF($26,'')::uuid,$27,$28,$29,$30,$31,$32,NULLIF($33,'')::uuid)
-RETURNING created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			mt.ID, mt.OrgID, mt.SpaceID, mt.SpaceSlug, mt.Title, mt.Source, mt.Status, mt.ProgressPct, mt.StageMessage, mt.ErrorMessage, mt.ASRModel,
-			mt.AudioFileID, mt.AudioFilename, mt.AudioMimeType, mt.AudioSizeBytes, mt.TranscriptMDPath,
-			mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD, summaryJSON, itemsJSON, segsJSON, chapsJSON, kwsJSON,
-			mt.TemplateKey, mt.ProjectID, mt.ConsentMode, mt.ConsentAckAt, mt.RetentionPolicy, mt.PurgeRawAt, mt.RawPurgedAt, mt.DurationSec, mt.CreatedBy,
-		).Scan(&mt.CreatedAt, &mt.UpdatedAt)
-	} else {
-		const q = `
-INSERT INTO app_workspace_meetings.meetings
-  (id, org_id, space_id, title, source, status, progress_pct, stage_message, error_message, asr_model,
-   audio_file_id, audio_filename, audio_mime_type, audio_size_bytes, transcript_md_path,
-   transcript_md, user_notes_md, enhanced_md, summary_json, action_items, segments_json, chapters_json, keywords_json,
-   template_key, project_id, consent_mode, consent_ack_at, retention_policy, purge_raw_at, raw_purged_at, duration_sec, created_by)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
-        NULLIF($11,'')::uuid,$12,$13,$14,$15,
-        $16,$17,$18,$19,$20,$21,$22,$23,
-        $24,NULLIF($25,'')::uuid,$26,$27,$28,$29,$30,$31,NULLIF($32,'')::uuid)
-RETURNING created_at, updated_at`
-		err = s.pool.QueryRow(ctx, q,
-			mt.ID, mt.OrgID, mt.SpaceID, mt.Title, mt.Source, mt.Status, mt.ProgressPct, mt.StageMessage, mt.ErrorMessage, mt.ASRModel,
-			mt.AudioFileID, mt.AudioFilename, mt.AudioMimeType, mt.AudioSizeBytes, mt.TranscriptMDPath,
-			mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD, summaryJSON, itemsJSON, segsJSON, chapsJSON, kwsJSON,
-			mt.TemplateKey, mt.ProjectID, mt.ConsentMode, mt.ConsentAckAt, mt.RetentionPolicy, mt.PurgeRawAt, mt.RawPurgedAt, mt.DurationSec, mt.CreatedBy,
-		).Scan(&mt.CreatedAt, &mt.UpdatedAt)
+		addArg("space_slug", "", mt.SpaceSlug)
 	}
+	addArg("title", "", mt.Title)
+	addArg("source", "", mt.Source)
+	addArg("status", "", mt.Status)
+	addArg("progress_pct", "", mt.ProgressPct)
+	addArg("stage_message", "", mt.StageMessage)
+	addArg("error_message", "", mt.ErrorMessage)
+	addArg("asr_model", "", mt.ASRModel)
+	addArg("audio_file_id", "NULLIF($%d,'')::uuid", mt.AudioFileID)
+	addArg("audio_filename", "", mt.AudioFilename)
+	addArg("audio_mime_type", "", mt.AudioMimeType)
+	addArg("audio_size_bytes", "", mt.AudioSizeBytes)
+	addArg("transcript_md_path", "", mt.TranscriptMDPath)
+	addArg("transcript_md", "", mt.TranscriptMD)
+	addArg("user_notes_md", "", mt.UserNotesMD)
+	addArg("enhanced_md", "", mt.EnhancedMD)
+	addArg("summary_json", "", summaryJSON)
+	addArg("action_items", "", itemsJSON)
+	addArg("segments_json", "", segsJSON)
+	addArg("chapters_json", "", chapsJSON)
+	addArg("keywords_json", "", kwsJSON)
+	if s.meetingsHasADR0011Cols {
+		addArg("search_tokens", "to_tsvector('simple', $%d)", tokenSrc)
+		addArg("raw_segments_json", "", rawSegsJSON)
+		addArg("speaker_centroids_json", "", centroidsJSON)
+		addArg("speaker_matches_json", "", matchesJSON)
+	}
+	addArg("template_key", "", mt.TemplateKey)
+	addArg("project_id", "NULLIF($%d,'')::uuid", mt.ProjectID)
+	addArg("consent_mode", "", mt.ConsentMode)
+	addArg("consent_ack_at", "", mt.ConsentAckAt)
+	addArg("retention_policy", "", mt.RetentionPolicy)
+	addArg("purge_raw_at", "", mt.PurgeRawAt)
+	addArg("raw_purged_at", "", mt.RawPurgedAt)
+	addArg("duration_sec", "", mt.DurationSec)
+	addArg("created_by", "NULLIF($%d,'')::uuid", mt.CreatedBy)
+	if s.meetingsHasPromoteCols {
+		addArg("promoted_from_meeting_id", "NULLIF($%d,'')::uuid", mt.PromotedFromMeetingID)
+		addArg("promoted_by", "NULLIF($%d,'')::uuid", mt.PromotedBy)
+		addArg("promoted_at", "", mt.PromotedAt)
+		addArg("capture_session_id", "NULLIF($%d,'')::uuid", mt.CaptureSessionID)
+	}
+
+	q := fmt.Sprintf(
+		"INSERT INTO app_workspace_meetings.meetings (%s) VALUES (%s) RETURNING created_at, updated_at",
+		strings.Join(cols, ", "),
+		strings.Join(vals, ", "),
+	)
+	err = s.pool.QueryRow(ctx, q, args...).Scan(&mt.CreatedAt, &mt.UpdatedAt)
 	if err != nil {
 		if strings.Contains(err.Error(), "23505") {
 			return nil, fmt.Errorf("%w: meeting %q already exists", ErrConflict, mt.ID)
@@ -991,42 +1199,78 @@ func (s *PGStore) ListMeetings(ctx context.Context, filter ListMeetingsFilter) (
 	status := strings.TrimSpace(filter.Status)
 	query := strings.TrimSpace(filter.Query)
 	likePat := ""
+	tsQuery := ""
 	if query != "" {
 		likePat = "%" + escapeLikePattern(query) + "%"
+		tsQuery = BuildMeetingSearchQuery(query)
 	}
 
 	var (
 		rows pgx.Rows
 		err  error
 	)
+	ftsClause := func(qArg, likeArg, tsqArg string) string {
+		if s.meetingsHasADR0011Cols {
+			return fmt.Sprintf(`(
+       (%s <> '' AND search_tokens IS NOT NULL AND search_tokens @@ plainto_tsquery('simple', %s))
+       OR to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', %s)
+       OR title ILIKE %s ESCAPE '\' OR transcript_md ILIKE %s ESCAPE '\' OR user_notes_md ILIKE %s ESCAPE '\' OR enhanced_md ILIKE %s ESCAPE '\'
+  )`, tsqArg, tsqArg, qArg, likeArg, likeArg, likeArg, likeArg)
+		}
+		return fmt.Sprintf(`(
+       to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', %s)
+       OR title ILIKE %s ESCAPE '\' OR transcript_md ILIKE %s ESCAPE '\' OR user_notes_md ILIKE %s ESCAPE '\' OR enhanced_md ILIKE %s ESCAPE '\'
+  )`, qArg, likeArg, likeArg, likeArg, likeArg)
+	}
+
 	if s.meetingsHasSpaceSlug {
-		q := fmt.Sprintf(`
+		if s.meetingsHasADR0011Cols {
+			q := fmt.Sprintf(`
 SELECT %s
 FROM app_workspace_meetings.meetings
 WHERE org_id = $1::uuid
   AND ($2 = '' OR space_slug = $2)
   AND (COALESCE(cardinality($3::text[]), 0) = 0 OR space_slug = ANY($3::text[]))
   AND ($4 = '' OR status = $4)
-  AND ($5 = '' OR (
-       to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $5)
-       OR title ILIKE $6 ESCAPE '\' OR transcript_md ILIKE $6 ESCAPE '\' OR user_notes_md ILIKE $6 ESCAPE '\' OR enhanced_md ILIKE $6 ESCAPE '\'
-  ))
+  AND ($5 = '' OR %s)
 ORDER BY created_at DESC
-LIMIT $7 OFFSET $8`, s.meetingSelectColumns())
-		rows, err = s.pool.Query(ctx, q, orgID, slug, slugs, status, query, likePat, limit, offset)
+LIMIT $8 OFFSET $9`, s.meetingSelectColumns(), ftsClause("$5", "$6", "$7"))
+			rows, err = s.pool.Query(ctx, q, orgID, slug, slugs, status, query, likePat, tsQuery, limit, offset)
+		} else {
+			q := fmt.Sprintf(`
+SELECT %s
+FROM app_workspace_meetings.meetings
+WHERE org_id = $1::uuid
+  AND ($2 = '' OR space_slug = $2)
+  AND (COALESCE(cardinality($3::text[]), 0) = 0 OR space_slug = ANY($3::text[]))
+  AND ($4 = '' OR status = $4)
+  AND ($5 = '' OR %s)
+ORDER BY created_at DESC
+LIMIT $7 OFFSET $8`, s.meetingSelectColumns(), ftsClause("$5", "$6", ""))
+			rows, err = s.pool.Query(ctx, q, orgID, slug, slugs, status, query, likePat, limit, offset)
+		}
 	} else {
-		q := fmt.Sprintf(`
+		if s.meetingsHasADR0011Cols {
+			q := fmt.Sprintf(`
 SELECT %s
 FROM app_workspace_meetings.meetings
 WHERE org_id = $1::uuid
   AND ($2 = '' OR status = $2)
-  AND ($3 = '' OR (
-       to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(transcript_md,'') || ' ' || coalesce(user_notes_md,'') || ' ' || coalesce(enhanced_md,'')) @@ plainto_tsquery('simple', $3)
-       OR title ILIKE $4 ESCAPE '\' OR transcript_md ILIKE $4 ESCAPE '\' OR user_notes_md ILIKE $4 ESCAPE '\' OR enhanced_md ILIKE $4 ESCAPE '\'
-  ))
+  AND ($3 = '' OR %s)
 ORDER BY created_at DESC
-LIMIT $5 OFFSET $6`, s.meetingSelectColumns())
-		rows, err = s.pool.Query(ctx, q, orgID, status, query, likePat, limit, offset)
+LIMIT $6 OFFSET $7`, s.meetingSelectColumns(), ftsClause("$3", "$4", "$5"))
+			rows, err = s.pool.Query(ctx, q, orgID, status, query, likePat, tsQuery, limit, offset)
+		} else {
+			q := fmt.Sprintf(`
+SELECT %s
+FROM app_workspace_meetings.meetings
+WHERE org_id = $1::uuid
+  AND ($2 = '' OR status = $2)
+  AND ($3 = '' OR %s)
+ORDER BY created_at DESC
+LIMIT $5 OFFSET $6`, s.meetingSelectColumns(), ftsClause("$3", "$4", ""))
+			rows, err = s.pool.Query(ctx, q, orgID, status, query, likePat, limit, offset)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -1108,6 +1352,11 @@ func (s *PGStore) DeleteMeeting(ctx context.Context, id string) error {
 	if ct.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	// Logical cascade cleanup for tables that omit physical FKs to meetings(id)
+	// so non-owner 0001..0003 adopted upgrades remain 100% SQLSTATE-42501 safe.
+	_, _ = s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.meeting_action_proposals WHERE meeting_id=$1::uuid`, id)
+	_, _ = s.pool.Exec(ctx, `UPDATE app_workspace_meetings.capture_sessions SET meeting_id=NULL, updated_at=now() WHERE meeting_id=$1::uuid`, id)
+	_, _ = s.pool.Exec(ctx, `UPDATE app_workspace_meetings.asr_evolution_candidates SET meeting_id=NULL, updated_at=now() WHERE meeting_id=$1::uuid`, id)
 	return nil
 }
 
@@ -1136,29 +1385,56 @@ func (s *PGStore) UpdateNotes(ctx context.Context, id string, in UpdateNotesInpu
 	if in.EnhancedMD != nil {
 		mt.EnhancedMD = *in.EnhancedMD
 	}
+	tokenSrc := BuildMeetingSearchTokenSource(mt.Title, mt.EnhancedMD, mt.UserNotesMD, mt.TranscriptMD)
 	if segsChanged {
 		segsJSON, _ := json.Marshal(mt.Segments)
 		chapsJSON, _ := json.Marshal(mt.Chapters)
 		kwsJSON, _ := json.Marshal(mt.Keywords)
 		sumJSON, _ := json.Marshal(normalizeSummaryData(mt.SummaryJSON))
-		const q = `
+		if s.meetingsHasADR0011Cols {
+			const q = `
+UPDATE app_workspace_meetings.meetings
+SET transcript_md=$2, user_notes_md=$3, enhanced_md=$4,
+    segments_json=$5, chapters_json=$6, keywords_json=$7, summary_json=$8,
+    search_tokens=to_tsvector('simple', $9),
+    updated_at=now()
+WHERE id=$1::uuid
+RETURNING updated_at`
+			if err := s.pool.QueryRow(ctx, q, mt.ID, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD, segsJSON, chapsJSON, kwsJSON, sumJSON, tokenSrc).Scan(&mt.UpdatedAt); err != nil {
+				return nil, err
+			}
+		} else {
+			const q = `
 UPDATE app_workspace_meetings.meetings
 SET transcript_md=$2, user_notes_md=$3, enhanced_md=$4,
     segments_json=$5, chapters_json=$6, keywords_json=$7, summary_json=$8,
     updated_at=now()
 WHERE id=$1::uuid
 RETURNING updated_at`
-		if err := s.pool.QueryRow(ctx, q, mt.ID, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD, segsJSON, chapsJSON, kwsJSON, sumJSON).Scan(&mt.UpdatedAt); err != nil {
-			return nil, err
+			if err := s.pool.QueryRow(ctx, q, mt.ID, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD, segsJSON, chapsJSON, kwsJSON, sumJSON).Scan(&mt.UpdatedAt); err != nil {
+				return nil, err
+			}
 		}
 	} else {
-		const q = `
+		if s.meetingsHasADR0011Cols {
+			const q = `
+UPDATE app_workspace_meetings.meetings
+SET transcript_md=$2, user_notes_md=$3, enhanced_md=$4,
+    search_tokens=to_tsvector('simple', $5), updated_at=now()
+WHERE id=$1::uuid
+RETURNING updated_at`
+			if err := s.pool.QueryRow(ctx, q, mt.ID, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD, tokenSrc).Scan(&mt.UpdatedAt); err != nil {
+				return nil, err
+			}
+		} else {
+			const q = `
 UPDATE app_workspace_meetings.meetings
 SET transcript_md=$2, user_notes_md=$3, enhanced_md=$4, updated_at=now()
 WHERE id=$1::uuid
 RETURNING updated_at`
-		if err := s.pool.QueryRow(ctx, q, mt.ID, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD).Scan(&mt.UpdatedAt); err != nil {
-			return nil, err
+			if err := s.pool.QueryRow(ctx, q, mt.ID, mt.TranscriptMD, mt.UserNotesMD, mt.EnhancedMD).Scan(&mt.UpdatedAt); err != nil {
+				return nil, err
+			}
 		}
 	}
 	hydrateMeetingDerived(mt)
@@ -1246,14 +1522,27 @@ func (s *PGStore) ApplyTranscription(ctx context.Context, id string, transcriptM
 	chapsJSON, _ := json.Marshal(chapters)
 	kwsJSON, _ := json.Marshal(keywords)
 	sumJSON, _ := json.Marshal(normalizeSummaryData(summary))
-	const q = `
+	tokenSrc := BuildMeetingSearchTokenSource(mt.Title, mt.EnhancedMD, mt.UserNotesMD, transcriptMD)
+	if s.meetingsHasADR0011Cols {
+		const q = `
+UPDATE app_workspace_meetings.meetings
+SET transcript_md=$2, segments_json=$3, chapters_json=$4, keywords_json=$5, summary_json=$6,
+    duration_sec=$7, asr_model=$8, template_key=$9, status='ready', progress_pct=100,
+    stage_message=$10, error_message='', search_tokens=to_tsvector('simple', $11), updated_at=now()
+WHERE id=$1::uuid`
+		if _, err := s.pool.Exec(ctx, q, mt.ID, transcriptMD, segsJSON, chapsJSON, kwsJSON, sumJSON, durationSec, strings.TrimSpace(asrModel), templateKey, strings.TrimSpace(stageMsg), tokenSrc); err != nil {
+			return nil, err
+		}
+	} else {
+		const q = `
 UPDATE app_workspace_meetings.meetings
 SET transcript_md=$2, segments_json=$3, chapters_json=$4, keywords_json=$5, summary_json=$6,
     duration_sec=$7, asr_model=$8, template_key=$9, status='ready', progress_pct=100,
     stage_message=$10, error_message='', updated_at=now()
 WHERE id=$1::uuid`
-	if _, err := s.pool.Exec(ctx, q, mt.ID, transcriptMD, segsJSON, chapsJSON, kwsJSON, sumJSON, durationSec, strings.TrimSpace(asrModel), templateKey, strings.TrimSpace(stageMsg)); err != nil {
-		return nil, err
+		if _, err := s.pool.Exec(ctx, q, mt.ID, transcriptMD, segsJSON, chapsJSON, kwsJSON, sumJSON, durationSec, strings.TrimSpace(asrModel), templateKey, strings.TrimSpace(stageMsg)); err != nil {
+			return nil, err
+		}
 	}
 	return s.GetMeeting(ctx, mt.ID)
 }
@@ -1276,12 +1565,24 @@ func (s *PGStore) ApplyEnhancement(ctx context.Context, id string, out *EnhanceO
 	chapJSON, _ := json.Marshal(out.Chapters)
 	kwJSON, _ := json.Marshal(out.Keywords)
 	// CRITICAL: user_notes_md is intentionally NOT in the SET clause.
-	const q = `
+	tokenSrc := BuildMeetingSearchTokenSource(mt.Title, out.EnhancedMD, mt.UserNotesMD, mt.TranscriptMD)
+	if s.meetingsHasADR0011Cols {
+		const q = `
+UPDATE app_workspace_meetings.meetings
+SET enhanced_md=$2, summary_json=$3, action_items=$4, chapters_json=$5, keywords_json=$6, template_key=$7,
+    search_tokens=to_tsvector('simple', $8), updated_at=now()
+WHERE id=$1::uuid`
+		if _, err := s.pool.Exec(ctx, q, mt.ID, out.EnhancedMD, sumJSON, actJSON, chapJSON, kwJSON, tk, tokenSrc); err != nil {
+			return nil, err
+		}
+	} else {
+		const q = `
 UPDATE app_workspace_meetings.meetings
 SET enhanced_md=$2, summary_json=$3, action_items=$4, chapters_json=$5, keywords_json=$6, template_key=$7, updated_at=now()
 WHERE id=$1::uuid`
-	if _, err := s.pool.Exec(ctx, q, mt.ID, out.EnhancedMD, sumJSON, actJSON, chapJSON, kwJSON, tk); err != nil {
-		return nil, err
+		if _, err := s.pool.Exec(ctx, q, mt.ID, out.EnhancedMD, sumJSON, actJSON, chapJSON, kwJSON, tk); err != nil {
+			return nil, err
+		}
 	}
 	return s.GetMeeting(ctx, mt.ID)
 }
@@ -1295,12 +1596,24 @@ func (s *PGStore) UpdateSegmentsAndActions(ctx context.Context, id string, trans
 	sumJSON, _ := json.Marshal(normalizeSummaryData(summary))
 	kwJSON, _ := json.Marshal(keywords)
 	actJSON, _ := json.Marshal(normalizeActionItems(actions, mt.ID, mt.Title, mt.SpaceSlug))
-	const q = `
+	tokenSrc := BuildMeetingSearchTokenSource(mt.Title, mt.EnhancedMD, mt.UserNotesMD, transcriptMD)
+	if s.meetingsHasADR0011Cols {
+		const q = `
+UPDATE app_workspace_meetings.meetings
+SET transcript_md=$2, segments_json=$3, summary_json=$4, keywords_json=$5, action_items=$6,
+    search_tokens=to_tsvector('simple', $7), updated_at=now()
+WHERE id=$1::uuid`
+		if _, err := s.pool.Exec(ctx, q, mt.ID, transcriptMD, segsJSON, sumJSON, kwJSON, actJSON, tokenSrc); err != nil {
+			return nil, err
+		}
+	} else {
+		const q = `
 UPDATE app_workspace_meetings.meetings
 SET transcript_md=$2, segments_json=$3, summary_json=$4, keywords_json=$5, action_items=$6, updated_at=now()
 WHERE id=$1::uuid`
-	if _, err := s.pool.Exec(ctx, q, mt.ID, transcriptMD, segsJSON, sumJSON, kwJSON, actJSON); err != nil {
-		return nil, err
+		if _, err := s.pool.Exec(ctx, q, mt.ID, transcriptMD, segsJSON, sumJSON, kwJSON, actJSON); err != nil {
+			return nil, err
+		}
 	}
 	return s.GetMeeting(ctx, mt.ID)
 }
@@ -1628,7 +1941,7 @@ func (s *PGStore) PurgeExpiredRaw(ctx context.Context, orgID string, now time.Ti
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-SELECT id::text, (audio_file_id IS NOT NULL OR audio_filename <> '')
+SELECT id::text, (audio_file_id IS NOT NULL OR audio_filename <> ''), title, enhanced_md, user_notes_md
 FROM app_workspace_meetings.meetings
 WHERE org_id = $1::uuid
   AND purge_raw_at IS NOT NULL
@@ -1640,13 +1953,16 @@ FOR UPDATE SKIP LOCKED`, orgID, now)
 		return nil, err
 	}
 	type cand struct {
-		id       string
-		hasAudio bool
+		id         string
+		hasAudio   bool
+		title      string
+		enhancedMD string
+		userNotes  string
 	}
 	var cands []cand
 	for rows.Next() {
 		var c cand
-		if err := rows.Scan(&c.id, &c.hasAudio); err != nil {
+		if err := rows.Scan(&c.id, &c.hasAudio, &c.title, &c.enhancedMD, &c.userNotes); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1659,7 +1975,27 @@ FOR UPDATE SKIP LOCKED`, orgID, now)
 
 	res := &PurgeResult{PurgedMeetingIDs: make([]string, 0, len(cands))}
 	for _, c := range cands {
-		if _, err := tx.Exec(ctx, `
+		if s.meetingsHasADR0011Cols {
+			reindexed := BuildMeetingSearchTokenSource(c.title, c.enhancedMD, c.userNotes, "")
+			if _, err := tx.Exec(ctx, `
+UPDATE app_workspace_meetings.meetings
+SET transcript_md = '',
+    segments_json = '[]'::jsonb,
+    raw_segments_json = '[]'::jsonb,
+    speaker_centroids_json = '{}'::jsonb,
+    speaker_matches_json = '{}'::jsonb,
+    search_tokens = to_tsvector('simple', $3),
+    audio_file_id = NULL,
+    audio_filename = '',
+    audio_mime_type = '',
+    audio_size_bytes = 0,
+    raw_purged_at = $2,
+    updated_at = $2
+WHERE id = $1::uuid AND raw_purged_at IS NULL`, c.id, now, reindexed); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `
 UPDATE app_workspace_meetings.meetings
 SET transcript_md = '',
     segments_json = '[]'::jsonb,
@@ -1670,7 +2006,8 @@ SET transcript_md = '',
     raw_purged_at = $2,
     updated_at = $2
 WHERE id = $1::uuid AND raw_purged_at IS NULL`, c.id, now); err != nil {
-			return nil, err
+				return nil, err
+			}
 		}
 		res.PurgedCount++
 		if c.hasAudio {
@@ -1720,6 +2057,23 @@ func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) 
 		}
 		total += ct2.RowsAffected()
 	}
+
+	// Best-effort cleanup of ADR-0011 space-scoped tables (meetings CASCADE removes meeting_action_proposals).
+	if s.captureHasSpaceSlug {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.capture_sessions WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	} else if spaceID != "" {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.capture_sessions WHERE space_id = $1::uuid`, spaceID)
+	}
+	if s.glossaryHasSpaceSlug {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.asr_glossary_terms WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	} else if spaceID != "" {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.asr_glossary_terms WHERE space_id = $1::uuid`, spaceID)
+	}
+	if s.evolutionHasSpaceSlug {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.asr_evolution_candidates WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`, spaceID, spaceSlug)
+	} else if spaceID != "" {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.asr_evolution_candidates WHERE space_id = $1::uuid`, spaceID)
+	}
 	return int(total), nil
 }
 
@@ -1729,16 +2083,18 @@ type rowScanner interface {
 
 func scanSingleMeeting(sc rowScanner) (*Meeting, error) {
 	var mt Meeting
-	var sumRaw, itemsRaw, segsRaw, chapsRaw, kwsRaw []byte
+	var sumRaw, itemsRaw, segsRaw, chapsRaw, kwsRaw, rawSegsRaw, centroidsRaw, matchesRaw []byte
 	if err := sc.Scan(
 		&mt.ID, &mt.OrgID, &mt.SpaceID, &mt.SpaceSlug, &mt.Title, &mt.Source, &mt.Status,
 		&mt.ProgressPct, &mt.StageMessage, &mt.ErrorMessage, &mt.ASRModel,
 		&mt.AudioFileID, &mt.AudioFilename, &mt.AudioMimeType, &mt.AudioSizeBytes,
 		&mt.TranscriptMDPath, &mt.TranscriptMD, &mt.UserNotesMD, &mt.EnhancedMD,
 		&sumRaw, &itemsRaw, &segsRaw, &chapsRaw, &kwsRaw,
+		&rawSegsRaw, &centroidsRaw, &matchesRaw,
 		&mt.TemplateKey, &mt.ProjectID, &mt.ConsentMode, &mt.ConsentAckAt,
 		&mt.RetentionPolicy, &mt.PurgeRawAt, &mt.RawPurgedAt, &mt.DurationSec,
-		&mt.CreatedBy, &mt.CreatedAt, &mt.UpdatedAt,
+		&mt.CreatedBy, &mt.PromotedFromMeetingID, &mt.PromotedBy, &mt.PromotedAt, &mt.CaptureSessionID,
+		&mt.CreatedAt, &mt.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -1747,6 +2103,15 @@ func scanSingleMeeting(sc rowScanner) (*Meeting, error) {
 	_ = json.Unmarshal(segsRaw, &mt.Segments)
 	_ = json.Unmarshal(chapsRaw, &mt.Chapters)
 	_ = json.Unmarshal(kwsRaw, &mt.Keywords)
+	if len(rawSegsRaw) > 0 && string(rawSegsRaw) != "[]" {
+		_ = json.Unmarshal(rawSegsRaw, &mt.RawSegments)
+	}
+	if len(centroidsRaw) > 0 && string(centroidsRaw) != "{}" {
+		_ = json.Unmarshal(centroidsRaw, &mt.SpeakerCentroids)
+	}
+	if len(matchesRaw) > 0 && string(matchesRaw) != "{}" {
+		_ = json.Unmarshal(matchesRaw, &mt.SpeakerMatches)
+	}
 	hydrateMeetingDerived(&mt)
 	return &mt, nil
 }

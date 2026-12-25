@@ -75,9 +75,10 @@ func NewOpenAICompatibleLLMEnhancer(cfg LLMConfig) (*OpenAICompatibleLLMEnhancer
 		}
 		client = newSafeHTTPClient(to)
 	}
+	key := strings.TrimSpace(cfg.APIKey)
 	return &OpenAICompatibleLLMEnhancer{
 		endpoint:   buildChatEndpoint(u),
-		apiKey:     strings.TrimSpace(cfg.APIKey),
+		apiKey:     key,
 		model:      model,
 		httpClient: client,
 	}, nil

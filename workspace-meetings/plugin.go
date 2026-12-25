@@ -70,7 +70,9 @@ type Config struct {
 	Store             Store
 	TicketClient      HostScopedTicketClient
 	PushClient        HostPushClient
+	ApprovalClient    HostApprovalClient
 	ASRClient         ASRClient
+	ASRPluginClient   ASRPluginClient
 	Enhancer          Enhancer
 	Now               func() time.Time
 	Dialer            func(ctx context.Context) (wireclient.Transport, error)
@@ -78,19 +80,21 @@ type Config struct {
 
 // Plugin implements the FDBase workspace-meetings out-of-process sidecar over ext/wire v2.
 type Plugin struct {
-	cfg          Config
-	manifest     *extsdk.ManifestV2
-	store        Store
-	client       *wireclient.Client
-	vfsBaseURL   string
-	ticketTTL    time.Duration
-	ticketClient HostScopedTicketClient
-	pushClient   HostPushClient
-	asrClient    ASRClient
-	asrModel     string
-	asrEndpoint  string
-	enhancer     Enhancer
-	now          func() time.Time
+	cfg            Config
+	manifest       *extsdk.ManifestV2
+	store          Store
+	client         *wireclient.Client
+	vfsBaseURL     string
+	ticketTTL      time.Duration
+	ticketClient   HostScopedTicketClient
+	pushClient     HostPushClient
+	approvalClient HostApprovalClient
+	asrClient      ASRClient
+	asrPlugin      ASRPluginClient
+	asrModel       string
+	asrEndpoint    string
+	enhancer       Enhancer
+	now            func() time.Time
 }
 
 // NewPlugin parses the embedded ManifestV2 and wires all ext/wire v2 handlers.
@@ -154,9 +158,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 	asrModel := strings.TrimSpace(cfg.ASRModel)
 	asrEndpoint := ""
 	if asrClient == nil && strings.TrimSpace(cfg.ASRBaseURL) != "" {
+		asrKey := cfg.ASRAPIKey
 		c, err := NewOpenAICompatibleASRClient(ASRConfig{
 			BaseURL:  cfg.ASRBaseURL,
-			APIKey:   cfg.ASRAPIKey,
+			APIKey:   asrKey,
 			Model:    cfg.ASRModel,
 			Language: cfg.ASRLanguage,
 		})
@@ -176,9 +181,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 
 	enhancer := cfg.Enhancer
 	if enhancer == nil && strings.TrimSpace(cfg.LLMBaseURL) != "" {
+		llmKey := cfg.LLMAPIKey
 		le, err := NewOpenAICompatibleLLMEnhancer(LLMConfig{
 			BaseURL: cfg.LLMBaseURL,
-			APIKey:  cfg.LLMAPIKey,
+			APIKey:  llmKey,
 			Model:   cfg.LLMModel,
 		})
 		if err != nil {
@@ -195,18 +201,20 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 	suitekit.NormalizePluginTransport(&cfg.Transport, &cfg.Endpoint, &cfg.SocketPath, m.Runtime.Transport)
 	mCopy := suitekit.ApplyRuntimeOverrides(m, cfg.Slug, cfg.Version, cfg.Transport, cfg.Endpoint)
 	p := &Plugin{
-		cfg:          cfg,
-		manifest:     mCopy,
-		store:        cfg.Store,
-		vfsBaseURL:   vfsBase,
-		ticketTTL:    ttl,
-		ticketClient: ticketClient,
-		pushClient:   pushClient,
-		asrClient:    asrClient,
-		asrModel:     asrModel,
-		asrEndpoint:  asrEndpoint,
-		enhancer:     enhancer,
-		now:          nowFn,
+		cfg:            cfg,
+		manifest:       mCopy,
+		store:          cfg.Store,
+		vfsBaseURL:     vfsBase,
+		ticketTTL:      ttl,
+		ticketClient:   ticketClient,
+		pushClient:     pushClient,
+		approvalClient: cfg.ApprovalClient,
+		asrClient:      asrClient,
+		asrPlugin:      cfg.ASRPluginClient,
+		asrModel:       asrModel,
+		asrEndpoint:    asrEndpoint,
+		enhancer:       enhancer,
+		now:            nowFn,
 	}
 
 	p.client = wireclient.New(wireclient.Config{
@@ -695,6 +703,84 @@ func (p *Plugin) TranscribeMeeting(ctx context.Context, principal extsdk.Princip
 	mimeType := firstNonEmpty(in.MimeType, mt.AudioMimeType, "audio/wav")
 	filename := firstNonEmpty(in.Filename, mt.AudioFilename, "audio.wav")
 
+	// Prefer connected fdbase.asr/v1 plugin (e.g. ext-local-asr) over wire v2 when stream URL / rel_path is supplied.
+	if p.asrPlugin != nil {
+		if pluginSlug, ok := p.asrPlugin.Available(ctx); ok {
+			ticketStreamURL := strings.TrimSpace(in.StreamURL)
+			if ticketStreamURL == "" && strings.TrimSpace(in.RelPath) != "" {
+				if issued, tErr := p.IssueAudioTicket(ctx, principal, mt.ID, AudioOpDownload, in.RelPath, mimeType, authHeaders); tErr == nil && issued != nil {
+					ticketStreamURL = issued.StreamURL
+					if filename == "audio.wav" {
+						filename = path.Base(in.RelPath)
+					}
+				}
+			}
+			if ticketStreamURL != "" {
+				if _, err := p.store.UpdateTranscriptionState(ctx, mt.ID, StatusTranscribing, 45, "Transcribing via "+pluginSlug, ""); err != nil {
+					return nil, err
+				}
+				asrCtx, _ := p.BuildASRContextForMeeting(ctx, principal, mt.OrgID, mt.SpaceID, mt.SpaceSlug, in.Hotwords, true)
+				plugReq := ASRPluginTranscribeRequest{
+					AudioTicketURL: ticketStreamURL,
+					Filename:       filename,
+					MimeType:       mimeType,
+					Language:       in.Language,
+					ChannelLayout:  DefaultChannelLayout,
+				}
+				if mt.Source == SourceDesktopDualTrack {
+					plugReq.ChannelLayout = ChannelLayoutDualTrack
+				}
+				if asrCtx != nil {
+					plugReq.Hotwords = asrCtx.Hotwords
+					plugReq.Voiceprints = asrCtx.Voiceprints
+					plugReq.VoiceprintCandidates = asrCtx.Voiceprints
+					plugReq.Corrections = asrCtx.Corrections
+					plugReq.CorrectionRules = asrCtx.Corrections
+					plugReq.ChineseEntities = asrCtx.ChineseEntities
+				}
+				plugRes, pErr := p.asrPlugin.Transcribe(ctx, plugReq)
+				if pErr == nil && plugRes != nil && len(plugRes.Segments) > 0 {
+					if _, err := p.store.UpdateTranscriptionState(ctx, mt.ID, StatusAnalyzing, 80, "Building chapters and keywords", ""); err != nil {
+						return nil, err
+					}
+					segs := pluginSegmentsToTranscriptSegments(plugRes.Segments)
+					parsed := buildParsedTranscript(FormatJSON, segs)
+					finalDur := int(plugRes.DurationSec + 0.5)
+					if finalDur <= 0 {
+						finalDur = parsed.DurationSec
+					}
+					tk := strings.ToLower(strings.TrimSpace(in.TemplateKey))
+					if tk == "" {
+						tk = mt.TemplateKey
+					}
+					if !IsValidTemplateKey(tk) {
+						tk = TemplateGeneral
+					}
+					chapters := buildDeterministicChapters(parsed.Segments, mt.Title, isChineseText(mt.Title+" "+parsed.Markdown))
+					keywords := extractKeywordsFromSegments(parsed.Segments, 12)
+					summary := mt.SummaryJSON
+					summary.Speakers = parsed.Speakers
+					summary.TemplateKey = tk
+					summary = normalizeSummaryData(summary)
+					rawSegs := plugRes.RawSegments
+					if len(rawSegs) == 0 {
+						rawSegs = plugRes.Segments
+					}
+					updated, err := p.store.ApplyPluginTranscription(ctx, mt.ID, parsed.Markdown, parsed.Segments, rawSegs, plugRes.SpeakerCentroids, plugRes.SpeakerMatches, chapters, keywords, summary, finalDur, pluginSlug, tk, "Transcription complete")
+					if err != nil {
+						return nil, err
+					}
+					if in.AutoEnhance {
+						if enhanced, eErr := p.EnhanceMeeting(ctx, principal, updated.ID, EnhanceOptions{TemplateKey: tk}); eErr == nil && enhanced != nil {
+							return enhanced, nil
+						}
+					}
+					return updated, nil
+				}
+			}
+		}
+	}
+
 	switch {
 	case strings.TrimSpace(in.StreamURL) != "":
 		raw, ct, dErr := p.ticketClient.DownloadVFSStream(ctx, in.StreamURL, DefaultMaxAudioBytes)
@@ -1058,7 +1144,7 @@ func (p *Plugin) PushActionItem(ctx context.Context, principal extsdk.Principal,
 
 // ToolSpecs returns all unified Agent + MCP tools exposed by workspace-meetings.
 func (p *Plugin) ToolSpecs() []extsdk.ToolSpec {
-	return []extsdk.ToolSpec{
+	base := []extsdk.ToolSpec{
 		{
 			Name:           ToolListMeetings,
 			Title:          "List Meetings",
@@ -1328,6 +1414,7 @@ func (p *Plugin) ToolSpecs() []extsdk.ToolSpec {
 			},
 		},
 	}
+	return append(base, p.adr0011ToolSpecs()...)
 }
 
 // ExecuteTool dispatches tool calls from fdbased with full Principal/OrgID/SpaceACL enforcement.
@@ -1576,6 +1663,9 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		return suitekit.ToolOK(fmt.Sprintf("purged %d expired meeting(s)", res.PurgedCount), res)
 
 	default:
+		if res, ok := p.executeADR0011Tool(ctx, inv); ok {
+			return res, nil
+		}
 		return suitekit.ToolErr(fmt.Sprintf("unknown tool %q", inv.ToolName)), nil
 	}
 }
@@ -1628,7 +1718,7 @@ func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal
 	if err != nil {
 		return nil, err
 	}
-	if parsed.Provider != DefaultSlug || parsed.Kind != "meeting" {
+	if (parsed.Provider != DefaultSlug && parsed.Provider != "ext:"+DefaultSlug && parsed.Provider != "ext:"+p.cfg.Slug) || parsed.Kind != "meeting" {
 		return nil, fmt.Errorf("unsupported workspace-meetings URI %q", rawURI)
 	}
 	mt, err := p.loadAuthorizedMeeting(ctx, principal, parsed.ResourceID, accessRead)
@@ -1658,17 +1748,20 @@ func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal
 	}, nil
 }
 
-// HandleEvent reacts to space.deleted CloudEvents for asynchronous cleanup.
+// HandleEvent reacts to space.deleted and approval.decided CloudEvents.
 func (p *Plugin) HandleEvent(ctx context.Context, evt *extsdk.DomainEvent) error {
 	if evt == nil {
 		return nil
 	}
-	if evt.Type == extsdk.EventSpaceDeleted {
+	switch evt.Type {
+	case extsdk.EventSpaceDeleted:
 		spaceID, spaceSlug := suitekit.ExtractSpaceKeysFromEvent(evt)
 		if spaceID != "" || spaceSlug != "" {
 			_, err := p.store.DeleteBySpace(ctx, spaceID, spaceSlug)
 			return err
 		}
+	case "approval.decided":
+		return p.handleApprovalDecidedEvent(ctx, evt)
 	}
 	return nil
 }
@@ -1709,15 +1802,17 @@ func (p *Plugin) createMeetingFromPayload(ctx context.Context, principal extsdk.
 	if err := json.Unmarshal(rawBody, &in); err != nil {
 		return nil, fmt.Errorf("%w: invalid json: %v", ErrInvalidInput, err)
 	}
-	if in.EnableCrossMeetingVoiceprint {
-		return nil, ErrVoiceprintForbidden
-	}
 	if in.SpaceSlug == "" {
 		in.SpaceSlug = fallbackSpaceSlug
 	}
 	orgID, spaceID, spaceSlug, err := resolveCreateTenantScope(principal, in.OrgID, in.SpaceID, in.SpaceSlug)
 	if err != nil {
 		return nil, err
+	}
+	if in.EnableCrossMeetingVoiceprint {
+		if _, vpErr := p.CheckVoiceprintPolicyAllowed(ctx, orgID, principal.UserID); vpErr != nil {
+			return nil, vpErr
+		}
 	}
 	source := strings.TrimSpace(in.Source)
 	if source == "" {
@@ -1823,6 +1918,10 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 
 	segs := suitekit.PathSegments(req.Path)
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
+
+	if adrRes, handled := p.handleADR0011HTTP(ctx, req, segs, method); handled {
+		return adrRes, nil
+	}
 
 	// GET /templates
 	if len(segs) == 1 && segs[0] == "templates" && method == http.MethodGet {
@@ -2526,7 +2625,9 @@ func mapMeetingErr(err error) wireclient.HTTPInvokeResult {
 	switch {
 	case errors.Is(err, ErrUnauthorized):
 		return suitekit.HTTPError(http.StatusUnauthorized, "unauthorized", err.Error())
-	case errors.Is(err, ErrForbidden), errors.Is(err, ErrVoiceprintForbidden), errors.Is(err, ErrPersonalIsolationRequired):
+	case errors.Is(err, ErrVoiceprintForbidden):
+		return suitekit.HTTPError(http.StatusForbidden, "MEETINGS_VOICEPRINT_FORBIDDEN", err.Error())
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrVoiceprintAccessDenied), errors.Is(err, ErrPersonalIsolationRequired):
 		return suitekit.HTTPError(http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, ErrNotFound):
 		return suitekit.HTTPError(http.StatusNotFound, "not_found", err.Error())
@@ -2536,7 +2637,7 @@ func mapMeetingErr(err error) wireclient.HTTPInvokeResult {
 		return suitekit.HTTPError(http.StatusGone, "raw_purged", err.Error())
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrConsentRequired), errors.Is(err, ErrUnsafeServiceURL):
 		return suitekit.HTTPError(http.StatusBadRequest, "invalid_input", err.Error())
-	case errors.Is(err, ErrASRNotConfigured), errors.Is(err, ErrHostTicketUnavailable), errors.Is(err, ErrHostPushUnavailable):
+	case errors.Is(err, ErrASRNotConfigured), errors.Is(err, ErrHostTicketUnavailable), errors.Is(err, ErrHostPushUnavailable), errors.Is(err, ErrHostApprovalUnavailable):
 		return suitekit.HTTPError(http.StatusServiceUnavailable, "service_unavailable", err.Error())
 	case errors.Is(err, ErrASRFailed):
 		return suitekit.HTTPError(http.StatusBadGateway, "asr_failed", err.Error())
