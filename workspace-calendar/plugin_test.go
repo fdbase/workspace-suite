@@ -44,12 +44,19 @@ func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
 	}
 	defer p.Close()
 
-	principal := extsdk.Principal{UserID: "user-1", OrgID: "org-1", Role: extsdk.RoleMember}
+	principal := extsdk.Principal{
+		UserID:     "user-1",
+		OrgID:      "org-1",
+		Role:       extsdk.RoleMember,
+		SpaceRoles: map[string]string{"eng": extsdk.RoleMember},
+	}
+	// Create a private local calendar so L1 agent tool create_event executes directly without HITL.
 	calArgs, _ := json.Marshal(map[string]any{
 		"space_slug": "eng",
 		"space_id":   "sp-eng",
 		"name":       "Engineering Sync",
 		"timezone":   "Asia/Shanghai",
+		"visibility": VisibilityPrivate,
 	})
 	calRes, err := p.ExecuteTool(ctx, extsdk.ToolInvocation{
 		ToolName:  ToolCreateCalendar,
@@ -91,6 +98,9 @@ func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
 	if stored, err := mem.GetEvent(ctx, ev.ID); err != nil || stored.LinkedURIs == nil {
 		t.Fatalf("expected stored event to normalize LinkedURIs to non-nil empty slice for PG NOT NULL safety, err=%v stored=%+v", err, stored)
 	}
+	if ev.DTStartLocal != "2026-12-26T10:00:00" {
+		t.Fatalf("expected Asia/Shanghai local wall-clock 2026-12-26T10:00:00, got %q", ev.DTStartLocal)
+	}
 	if mem.OutboxLen() != 1 {
 		t.Fatalf("expected 1 outbox entry, got %d", mem.OutboxLen())
 	}
@@ -111,7 +121,7 @@ func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
 		t.Fatalf("unexpected search response: err=%v res=%+v", err, sr)
 	}
 
-	// ICS Export over HTTP
+	// ICS Export over HTTP (verify transparent text encoding + sanitized Content-Disposition + wire body_text rewrite)
 	httpRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
 		Principal: principal,
 		Method:    http.MethodGet,
@@ -120,21 +130,42 @@ func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
 	if err != nil || httpRes.StatusCode != http.StatusOK {
 		t.Fatalf("HTTP ICS export failed: err=%v res=%+v", err, httpRes)
 	}
-	var icsBody string
-	if err := json.Unmarshal(httpRes.Body, &icsBody); err != nil {
-		t.Fatalf("unmarshal ICS body: %v", err)
+	if got := httpRes.Headers["Content-Disposition"]; got != `attachment; filename="engineering-sync.ics"` {
+		t.Fatalf("unexpected Content-Disposition header: %q", got)
 	}
+	icsBytes, err := suitekit.DecodeTransparentBody(httpRes)
+	if err != nil {
+		t.Fatalf("decode ICS body: %v", err)
+	}
+	icsBody := string(icsBytes)
 	for _, want := range []string{
 		"BEGIN:VCALENDAR\r\n",
 		"BEGIN:VEVENT\r\n",
 		`SUMMARY:Weekly Architecture Review\, Q4`,
 		`LOCATION:Room 301\; Floor 3`,
 		`DESCRIPTION:Review ADR-0006\nPlan B rollout`,
+		"DTSTART;TZID=Asia/Shanghai:20261226T100000",
 		"END:VCALENDAR\r\n",
 	} {
 		if !strings.Contains(icsBody, want) {
 			t.Fatalf("ICS export missing %q:\n%s", want, icsBody)
 		}
+	}
+
+	// Verify wire rewrite outputs plain body_text rather than JSON-encoded body.
+	rawRes, _ := json.Marshal(httpRes)
+	rawFrame, _ := json.Marshal(wireclient.Frame{JSONRPC: "2.0", ID: 1, Result: rawRes})
+	rewritten, ok := suitekit.RewriteTransparentHTTPFrame(rawFrame)
+	if !ok {
+		t.Fatalf("expected RewriteTransparentHTTPFrame to rewrite ICS response to body_text")
+	}
+	var wireFrame struct {
+		Result struct {
+			BodyText string `json:"body_text"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rewritten, &wireFrame); err != nil || !strings.HasPrefix(wireFrame.Result.BodyText, "BEGIN:VCALENDAR\r\n") {
+		t.Fatalf("expected plain RFC 5545 body_text on wire, err=%v got=%q", err, wireFrame.Result.BodyText)
 	}
 
 	// Update & Delete via HTTP
@@ -157,7 +188,7 @@ func TestCalendarCRUDICSResolveSearchAndSpaceDeleted(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HandleEvent space.deleted failed: %v", err)
 	}
-	calsAfter, _ := mem.ListCalendars(ctx, "eng")
+	calsAfter, _ := mem.ListCalendars(ctx, CalendarFilter{SpaceSlug: "eng"})
 	evsAfter, _ := mem.ListEvents(ctx, EventFilter{SpaceSlug: "eng"})
 	if len(calsAfter) != 0 || len(evsAfter) != 0 {
 		t.Fatalf("expected space.deleted to purge calendars & events, got cals=%d evs=%d", len(calsAfter), len(evsAfter))
@@ -172,10 +203,11 @@ func TestCalendarConcurrentRace(t *testing.T) {
 	}
 	defer p.Close()
 
-	cal, err := p.Store().CreateCalendar(ctx, Calendar{SpaceSlug: "ops", Name: "Ops"})
+	cal, err := p.Store().CreateCalendar(ctx, Calendar{OrgID: "org-ops", SpaceSlug: "ops", Name: "Ops"})
 	if err != nil {
 		t.Fatalf("CreateCalendar: %v", err)
 	}
+	principal := extsdk.Principal{UserID: "ops-user", OrgID: "org-ops", Role: extsdk.RoleMember}
 
 	var wg sync.WaitGroup
 	base := time.Now().UTC().Truncate(time.Second)
@@ -194,8 +226,8 @@ func TestCalendarConcurrentRace(t *testing.T) {
 				t.Errorf("concurrent create event: %v", err)
 				return
 			}
-			_, _ = p.Search(ctx, extsdk.Principal{}, extsdk.SearchQuery{Query: "Shift", SpaceSlugs: []string{"ops"}})
-			_, _ = p.ResolveResource(ctx, extsdk.Principal{}, EventURI("ops", ev.ID))
+			_, _ = p.Search(ctx, principal, extsdk.SearchQuery{Query: "Shift", SpaceSlugs: []string{"ops"}})
+			_, _ = p.ResolveResource(ctx, principal, EventURI("ops", ev.ID))
 		}(i)
 	}
 	wg.Wait()
@@ -239,7 +271,7 @@ func TestCalendarStaticUICSPAndAPIProxyContract(t *testing.T) {
 		t.Fatalf("decode HTML: %v", err)
 	}
 	html := string(htmlBytes)
-	for _, want := range []string{`href="./tone.css"`, `src="./suite-bridge.js"`, `src="./app.js"`, `btn-export-ics`} {
+	for _, want := range []string{`href="./tone.css"`, `src="./suite-bridge.js"`, `src="./app.js"`, `btn-export-ics`, `btn-import-ics`, `btn-find-slots`, `ev-rrule`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("calendar HTML missing %q", want)
 		}
@@ -262,11 +294,15 @@ func TestCalendarStaticUICSPAndAPIProxyContract(t *testing.T) {
 		t.Fatalf("decode app.js: %v", err)
 	}
 	js := string(jsBytes)
-	if !strings.Contains(js, `createClient("workspace-calendar")`) || !strings.Contains(js, `/export.ics`) {
-		t.Fatalf("calendar app.js missing api_proxy client or .ics export wiring")
+	for _, want := range []string{`createClient("workspace-calendar")`, `/export.ics`, `/import-ics`, `/find-slots`} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("calendar app.js missing %q", want)
+		}
 	}
-	if strings.Contains(js, "fetch(") {
-		t.Fatalf("calendar app.js must use MessageChannel api_proxy instead of direct fetch()")
+	for _, forbidden := range []string{"fetch(", "innerHTML"} {
+		if strings.Contains(js, forbidden) {
+			t.Fatalf("calendar app.js violates sandbox/XSS rule (%q)", forbidden)
+		}
 	}
 
 	// Verify bridge uses MessageChannel fdbase:rpc-init + api_proxy.

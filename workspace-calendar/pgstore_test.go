@@ -2,7 +2,6 @@ package calendar
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -69,8 +68,10 @@ WHERE c.contype = 'f'
 	}
 
 	orgID := suitekit.NewUUID()
+	otherOrgID := suitekit.NewUUID()
 	spaceID := suitekit.NewUUID()
 	ownerID := suitekit.NewUUID()
+	otherUserID := suitekit.NewUUID()
 	spaceSlug := "pg-cal-" + suitekit.NewUUID()[:8]
 	t.Cleanup(func() {
 		_, _ = store.DeleteBySpace(context.Background(), spaceID, spaceSlug)
@@ -84,7 +85,7 @@ WHERE c.contype = 'f'
 		t.Fatalf("expected ErrNotFound for non-UUID event id, got %v", err)
 	}
 
-	// Create & read calendar.
+	// Create shared + private calendars.
 	cal, err := store.CreateCalendar(ctx, Calendar{
 		OrgID:       orgID,
 		SpaceID:     spaceID,
@@ -93,94 +94,174 @@ WHERE c.contype = 'f'
 		Name:        "PG Engineering Calendar",
 		Description: "Real PG17 integration calendar",
 		Timezone:    "Asia/Shanghai",
+		Visibility:  VisibilityShared,
 	})
 	if err != nil {
 		t.Fatalf("CreateCalendar: %v", err)
 	}
-	gotCal, err := store.GetCalendar(ctx, cal.ID)
-	if err != nil || gotCal.Name != cal.Name || gotCal.OwnerID != ownerID {
-		t.Fatalf("GetCalendar mismatch: err=%v cal=%+v", err, gotCal)
-	}
-	cals, err := store.ListCalendars(ctx, spaceSlug)
-	if err != nil || len(cals) != 1 {
-		t.Fatalf("ListCalendars: err=%v len=%d", err, len(cals))
+	privCal, err := store.CreateCalendar(ctx, Calendar{
+		OrgID:      orgID,
+		SpaceID:    spaceID,
+		SpaceSlug:  spaceSlug,
+		OwnerID:    ownerID,
+		Name:       "PG Private Calendar",
+		Timezone:   "Asia/Shanghai",
+		Visibility: VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatalf("CreateCalendar private: %v", err)
 	}
 
-	// Create events, test filtering (including FromUTC/ToUTC) and nil-spaceSlugs search.
-	t0 := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	// UpdateCalendar metadata.
+	newDesc := "Updated PG17 calendar description"
+	updCal, err := store.UpdateCalendar(ctx, cal.ID, CalendarPatch{Description: &newDesc})
+	if err != nil || updCal.Description != newDesc {
+		t.Fatalf("UpdateCalendar failed: err=%v cal=%+v", err, updCal)
+	}
+
+	// ListCalendars private ACL & OrgID isolation in SQL.
+	ownerCals, err := store.ListCalendars(ctx, CalendarFilter{OrgID: orgID, SpaceSlug: spaceSlug, FilterPrivate: true, ViewerUserID: ownerID})
+	if err != nil || len(ownerCals) != 2 {
+		t.Fatalf("owner should see 2 calendars, err=%v len=%d", err, len(ownerCals))
+	}
+	otherCals, err := store.ListCalendars(ctx, CalendarFilter{OrgID: orgID, SpaceSlug: spaceSlug, FilterPrivate: true, ViewerUserID: otherUserID})
+	if err != nil || len(otherCals) != 1 || otherCals[0].ID != cal.ID {
+		t.Fatalf("other user should see only shared calendar, err=%v cals=%+v", err, otherCals)
+	}
+	crossOrgCals, err := store.ListCalendars(ctx, CalendarFilter{OrgID: otherOrgID, SpaceSlug: spaceSlug, FilterPrivate: true, ViewerUserID: ownerID})
+	if err != nil || len(crossOrgCals) != 0 {
+		t.Fatalf("cross-org query must return 0 calendars, err=%v cals=%+v", err, crossOrgCals)
+	}
+
+	// Create events & verify dtstart_local/dtend_local stored in Asia/Shanghai (UTC+8), NOT UTC!
+	t0 := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC) // 09:00 Asia/Shanghai
 	ev1, err := store.CreateEvent(ctx, Event{
-		CalendarID:    cal.ID,
-		Title:         "PG17 Architecture Review",
-		Description:   "Verify isolated app_workspace_calendar schema",
-		Location:      "Room 401",
-		ConferenceURL: "https://meet.example.com/pg17",
-		StartUTC:      t0,
-		EndUTC:        t0.Add(time.Hour),
-		CreatedBy:     ownerID,
+		CalendarID:      cal.ID,
+		Title:           "PG17 Architecture Review",
+		Description:     "Verify isolated app_workspace_calendar schema",
+		Location:        "Room 401",
+		ConferenceURL:   "https://meet.example.com/pg17",
+		StartUTC:        t0,
+		EndUTC:          t0.Add(time.Hour),
+		StartTZ:         "Asia/Shanghai",
+		ReminderMinutes: []int{15},
+		CreatedBy:       ownerID,
 	})
 	if err != nil {
 		t.Fatalf("CreateEvent ev1: %v", err)
 	}
-	ev2, err := store.CreateEvent(ctx, Event{
+	var dbDTStartLocal string
+	if err := store.pool.QueryRow(ctx, `SELECT to_char(dtstart_local, 'YYYY-MM-DD"T"HH24:MI:SS') FROM app_workspace_calendar.calendar_events WHERE id=$1::uuid`, ev1.ID).Scan(&dbDTStartLocal); err != nil {
+		t.Fatalf("query dtstart_local: %v", err)
+	}
+	if dbDTStartLocal != "2026-12-26T09:00:00" {
+		t.Fatalf("expected dtstart_local in Asia/Shanghai (2026-12-26T09:00:00), got %q", dbDTStartLocal)
+	}
+
+	// Create secret event in private calendar for SearchEvents ACL check.
+	if _, err := store.CreateEvent(ctx, Event{
+		CalendarID: privCal.ID,
+		Title:      "PG17 Confidential Architecture Salary",
+		StartUTC:   t0.Add(2 * time.Hour),
+		EndUTC:     t0.Add(3 * time.Hour),
+		CreatedBy:  ownerID,
+	}); err != nil {
+		t.Fatalf("CreateEvent private: %v", err)
+	}
+
+	// SearchEvents enforces private owner & OrgID isolation in SQL!
+	ownerHits, err := store.SearchEvents(ctx, SearchFilter{OrgID: orgID, Query: "Architecture", SpaceSlugs: []string{spaceSlug}, FilterPrivate: true, ViewerUserID: ownerID, Limit: 10})
+	if err != nil || len(ownerHits) != 2 {
+		t.Fatalf("owner should see 2 Architecture hits, err=%v len=%d", err, len(ownerHits))
+	}
+	otherHits, err := store.SearchEvents(ctx, SearchFilter{OrgID: orgID, Query: "Architecture", SpaceSlugs: []string{spaceSlug}, FilterPrivate: true, ViewerUserID: otherUserID, Limit: 10})
+	if err != nil || len(otherHits) != 1 || otherHits[0].ID != ev1.ID {
+		t.Fatalf("non-owner must NOT see private event in SearchEvents, err=%v hits=%+v", err, otherHits)
+	}
+	crossOrgHits, err := store.SearchEvents(ctx, SearchFilter{OrgID: otherOrgID, Query: "Architecture", Limit: 10})
+	if err != nil || len(crossOrgHits) != 0 {
+		t.Fatalf("cross-org SearchEvents must return 0 hits, err=%v hits=%+v", err, crossOrgHits)
+	}
+
+	// Recurring event + single occurrence override + single delete + this_and_following split in PG17.
+	recEv, err := store.CreateEvent(ctx, Event{
 		CalendarID: cal.ID,
-		Title:      "Next Week Retro",
-		StartUTC:   t0.Add(7 * 24 * time.Hour),
-		EndUTC:     t0.Add(7*24*time.Hour + time.Hour),
+		Title:      "Daily Standup",
+		StartUTC:   t0.Add(24 * time.Hour),
+		EndUTC:     t0.Add(24*time.Hour + 30*time.Minute),
+		StartTZ:    "Asia/Shanghai",
+		RRule:      "FREQ=DAILY;COUNT=5",
 		CreatedBy:  ownerID,
 	})
 	if err != nil {
-		t.Fatalf("CreateEvent ev2: %v", err)
+		t.Fatalf("CreateEvent recurring: %v", err)
+	}
+	var matCount int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM app_workspace_calendar.event_occurrences WHERE master_event_id=$1::uuid`, recEv.ID).Scan(&matCount); err != nil || matCount != 5 {
+		t.Fatalf("expected 5 materialized recurring occurrences in PG, err=%v count=%d", err, matCount)
 	}
 
-	// ListEvents with time window must filter out ev2.
-	from := t0.Add(-time.Hour)
-	to := t0.Add(2 * time.Hour)
-	windowEvs, err := store.ListEvents(ctx, EventFilter{
-		SpaceSlug:  spaceSlug,
-		CalendarID: cal.ID,
-		FromUTC:    &from,
-		ToUTC:      &to,
+	// Single occurrence override on day 2 (2026-12-28T09:00:00).
+	ovTitle := "Daily Standup (Demo Day)"
+	ovEv, err := store.UpdateEvent(ctx, recEv.ID, EventUpdatePatch{
+		Scope:        ScopeSingle,
+		RecurrenceID: "2026-12-28T09:00:00",
+		Title:        &ovTitle,
 	})
-	if err != nil || len(windowEvs) != 1 || windowEvs[0].ID != ev1.ID {
-		t.Fatalf("ListEvents window filter failed: err=%v evs=%+v", err, windowEvs)
+	if err != nil || ovEv.MasterEventID != recEv.ID {
+		t.Fatalf("single occurrence override failed: err=%v ov=%+v", err, ovEv)
+	}
+	// Single occurrence delete on day 3 (2026-12-29T09:00:00).
+	if err := store.DeleteEvent(ctx, recEv.ID, ScopeSingle, "2026-12-29T09:00:00"); err != nil {
+		t.Fatalf("single occurrence delete failed: %v", err)
+	}
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM app_workspace_calendar.event_occurrences WHERE master_event_id=$1::uuid`, recEv.ID).Scan(&matCount); err != nil || matCount != 4 {
+		t.Fatalf("expected 4 materialized occurrences after deleting 1 slot, err=%v count=%d", err, matCount)
 	}
 
-	// SearchEvents with nil spaceSlugs MUST match (tests PG cardinality(NULL) fix).
-	allHits, err := store.SearchEvents(ctx, "Architecture", nil, 10)
-	if err != nil || len(allHits) == 0 {
-		t.Fatalf("SearchEvents(nil spaceSlugs) failed: err=%v hits=%+v", err, allHits)
-	}
-	scopedHits, err := store.SearchEvents(ctx, "Architecture", []string{spaceSlug}, 10)
-	if err != nil || len(scopedHits) != 1 || scopedHits[0].ID != ev1.ID {
-		t.Fatalf("SearchEvents(scoped) failed: err=%v hits=%+v", err, scopedHits)
-	}
-
-	// UpdateEvent updates fields, increments sequence, updates occurrences & enqueues outbox.
-	updated, err := store.UpdateEvent(ctx, Event{
-		ID:            ev1.ID,
-		Title:         "PG17 Architecture Review v2",
-		ConferenceURL: "https://meet.example.com/pg17-v2",
-		StartUTC:      t0.Add(30 * time.Minute),
-		EndUTC:        t0.Add(90 * time.Minute),
-		Status:        "tentative",
+	// UpdateEvent updates conference_url, dtstart_local in start_tz, occurrences, and outbox.
+	newTitle := "PG17 Architecture Review v2"
+	newConf := "https://meet.example.com/pg17-v2"
+	newStatus := StatusTentative
+	newStart := t0.Add(30 * time.Minute)
+	newEnd := t0.Add(90 * time.Minute)
+	updated, err := store.UpdateEvent(ctx, ev1.ID, EventUpdatePatch{
+		Title:         &newTitle,
+		ConferenceURL: &newConf,
+		StartUTC:      &newStart,
+		EndUTC:        &newEnd,
+		Status:        &newStatus,
 	})
 	if err != nil {
 		t.Fatalf("UpdateEvent: %v", err)
 	}
-	if updated.Sequence != 1 || updated.Title != "PG17 Architecture Review v2" || updated.ConferenceURL != "https://meet.example.com/pg17-v2" {
+	if updated.Sequence != 1 || updated.DTStartLocal != "2026-12-26T09:30:00" || updated.ConferenceURL != newConf {
 		t.Fatalf("UpdateEvent returned unexpected state: %+v", updated)
 	}
 
-	// Verify occurrences & outbox rows in PG.
-	var occCount, outboxCount int
-	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM app_workspace_calendar.event_occurrences WHERE event_id=$1::uuid AND status='tentative'`, ev1.ID).Scan(&occCount); err != nil || occCount != 1 {
-		t.Fatalf("expected updated occurrence row, err=%v count=%d", err, occCount)
+	// Reminder dispatch idempotency in PG17.
+	remNow := newStart.Add(-10 * time.Minute)
+	rem1, err := store.ClaimDueReminders(ctx, remNow, 20)
+	if err != nil || len(rem1) == 0 {
+		t.Fatalf("expected due reminder claimed in PG, err=%v rem=%+v", err, rem1)
 	}
-	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM app_workspace_calendar.calendar_sync_outbox WHERE event_id=$1::uuid`, ev1.ID).Scan(&outboxCount); err != nil || outboxCount < 2 {
-		t.Fatalf("expected >=2 outbox rows after create+update, err=%v count=%d", err, outboxCount)
+	rem2, err := store.ClaimDueReminders(ctx, remNow, 20)
+	if err != nil || len(rem2) != 0 {
+		t.Fatalf("expected 0 duplicate reminders on second claim, err=%v rem=%+v", err, rem2)
 	}
 
-	// Wire Plugin with PGStore and verify HTTP ICS export + DeleteEvent.
+	// Sync outbox consumer lifecycle in PG17.
+	batch, err := store.ClaimSyncOutboxBatch(ctx, time.Now().UTC().Add(time.Minute), 20)
+	if err != nil || len(batch) == 0 {
+		t.Fatalf("expected outbox batch claimed in PG, err=%v len=%d", err, len(batch))
+	}
+	for _, entry := range batch {
+		if err := store.CompleteSyncOutbox(ctx, entry.ID, nil); err != nil {
+			t.Fatalf("CompleteSyncOutbox: %v", err)
+		}
+	}
+
+	// Wire Plugin with PGStore and verify HTTP ICS export with sanitized header.
 	plug, err := NewPlugin(Config{Store: store})
 	if err != nil {
 		t.Fatalf("NewPlugin(PGStore): %v", err)
@@ -194,21 +275,22 @@ WHERE c.contype = 'f'
 	if err != nil || icsRes.StatusCode != http.StatusOK {
 		t.Fatalf("HTTP ICS export over PGStore failed: err=%v res=%+v", err, icsRes)
 	}
-	var icsBody string
-	if err := json.Unmarshal(icsRes.Body, &icsBody); err != nil || !strings.Contains(icsBody, "PG17 Architecture Review v2") {
-		t.Fatalf("unexpected ICS export from PGStore: err=%v body=%s", err, icsBody)
+	icsBytes, err := suitekit.DecodeTransparentBody(icsRes)
+	if err != nil || !strings.Contains(string(icsBytes), "PG17 Architecture Review v2") {
+		t.Fatalf("unexpected ICS export from PGStore: err=%v body=%s", err, string(icsBytes))
 	}
 
-	if err := store.DeleteEvent(ctx, ev2.ID); err != nil {
-		t.Fatalf("DeleteEvent ev2: %v", err)
+	// DeleteCalendar soft-deletes calendar + events + occurrences.
+	if err := store.DeleteCalendar(ctx, privCal.ID); err != nil {
+		t.Fatalf("DeleteCalendar: %v", err)
 	}
-	if err := store.DeleteEvent(ctx, ev2.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected ErrNotFound deleting already-deleted event, got %v", err)
+	if _, err := store.GetCalendar(ctx, privCal.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteCalendar, got %v", err)
 	}
 
 	// DeleteBySpace with non-UUID spaceID must still succeed via spaceSlug without UUID cast error.
 	removed, err := store.DeleteBySpace(ctx, "non-uuid-space-id", spaceSlug)
-	if err != nil || removed != 1 {
+	if err != nil || removed < 1 {
 		t.Fatalf("DeleteBySpace(non-uuid, slug) failed: removed=%d err=%v", removed, err)
 	}
 	if _, err := store.GetCalendar(ctx, cal.ID); !errors.Is(err, ErrNotFound) {

@@ -31,11 +31,14 @@
     $("app-title").textContent = client.t("Calendar", "协作日历");
     $("tab-week").textContent = client.t("Week", "周视图");
     $("tab-month").textContent = client.t("Month", "月视图");
+    $("btn-find-slots").textContent = client.t("Find Slots", "智能空档");
+    $("btn-import-ics").textContent = client.t("Import .ics", "导入 .ics");
     $("btn-export-ics").textContent = client.t("Export .ics", "导出 .ics");
     $("btn-new-event").textContent = client.t("New Event", "新建日程");
     $("lbl-calendars").textContent = client.t("Calendars", "日历列表");
     $("lbl-cal-name").textContent = client.t("Name", "日历名称");
     $("lbl-cal-tz").textContent = client.t("Timezone", "时区");
+    $("lbl-cal-vis").textContent = client.t("Visibility", "可见性");
     $("btn-save-cal").textContent = client.t("Create", "创建");
     $("btn-cancel-cal").textContent = client.t("Cancel", "取消");
     $("lbl-create-event").textContent = client.t("Create Event", "新建日程");
@@ -44,8 +47,19 @@
     $("lbl-ev-loc").textContent = client.t("Location", "地点");
     $("lbl-ev-start").textContent = client.t("Start", "开始时间");
     $("lbl-ev-end").textContent = client.t("End", "结束时间");
+    $("lbl-ev-rrule").textContent = client.t("Recurrence (RRULE)", "重复规则");
+    $("lbl-ev-conf").textContent = client.t("Conference URL", "会议链接");
     $("lbl-ev-desc").textContent = client.t("Description", "备注");
     $("btn-submit-event").textContent = client.t("Save Event", "保存日程");
+    $("lbl-import-ics").textContent = client.t("Import RFC 5545 (.ics)", "导入 RFC 5545 (.ics)");
+    $("lbl-import-content").textContent = client.t("iCalendar Payload", "iCalendar 文本内容");
+    $("btn-submit-import").textContent = client.t("Import", "导入");
+    $("btn-close-import").textContent = client.t("Close", "关闭");
+    $("lbl-slots-title").textContent = client.t("Available Meeting Slots", "可用会议空档");
+    $("lbl-slots-dur").textContent = client.t("Duration (min)", "时长（分钟）");
+    $("lbl-slots-tz").textContent = client.t("Timezone", "时区");
+    $("btn-run-slots").textContent = client.t("Search Slots", "查询空档");
+    $("btn-close-slots").textContent = client.t("Close", "关闭");
     $("btn-today").textContent = client.t("Today", "今天");
     $("lbl-events").textContent = client.t("Events", "日程列表");
     $("btn-copy-ics").textContent = client.t("Copy", "复制");
@@ -63,6 +77,22 @@
     return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
   }
 
+  function currentWindowBounds() {
+    var anchor = new Date(state.anchor.getFullYear(), state.anchor.getMonth(), state.anchor.getDate());
+    var start, end;
+    if (state.view === "week") {
+      var dow = anchor.getDay();
+      start = new Date(anchor);
+      start.setDate(anchor.getDate() - dow);
+      end = new Date(start);
+      end.setDate(start.getDate() + 7);
+    } else {
+      start = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+      end = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 1);
+    }
+    return { start: start, end: end };
+  }
+
   function renderCalendars() {
     var list = $("calendar-list");
     clearNode(list);
@@ -72,23 +102,40 @@
     }
     state.calendars.forEach(function (cal) {
       var active = cal.id === state.selectedCalendarId;
-      var btn = el("button", {
-        type: "button",
-        class: "tone-list-item" + (active ? " is-active" : ""),
-        "aria-current": active ? "true" : "false",
-        onClick: function () {
-          state.selectedCalendarId = cal.id;
-          renderCalendars();
-          loadEvents();
-        }
-      }, [
-        el("div", { class: "tone-item-row" }, [
+      var item = el("div", { class: "tone-list-item" + (active ? " is-active" : "") }, [
+        el("button", {
+          type: "button",
+          class: "tone-item-row",
+          "aria-current": active ? "true" : "false",
+          onClick: function () {
+            state.selectedCalendarId = cal.id;
+            renderCalendars();
+            loadEvents();
+          }
+        }, [
           el("span", { class: "tone-item-title", text: cal.name }),
           el("span", { class: "tone-badge", text: cal.timezone || "UTC" })
         ]),
-        el("span", { class: "tone-item-meta", text: cal.visibility || "shared" })
+        el("div", { class: "tone-item-row" }, [
+          el("span", { class: "tone-item-meta", text: (cal.visibility || "shared") + (cal.is_read_only ? " · ro" : "") }),
+          el("button", {
+            type: "button",
+            class: "tone-btn tone-btn-sm tone-btn-danger",
+            text: client.t("Del", "删"),
+            onClick: function (ev) {
+              ev.stopPropagation();
+              client.api("DELETE", "/calendars/" + encodeURIComponent(cal.id))
+                .then(function () {
+                  if (state.selectedCalendarId === cal.id) state.selectedCalendarId = "";
+                  setStatus(client.t("Calendar deleted", "已删除日历"), "success");
+                  loadCalendars();
+                })
+                .catch(function (err) { setStatus(err.message, "error"); });
+            }
+          })
+        ])
       ]);
-      list.appendChild(btn);
+      list.appendChild(item);
     });
   }
 
@@ -141,31 +188,54 @@
     clearNode(list);
     $("event-count").textContent = String(state.events.length);
     if (!state.events.length) {
-      list.appendChild(el("div", { class: "tone-empty", text: client.t("No events in this calendar", "当前日历暂无日程") }));
+      list.appendChild(el("div", { class: "tone-empty", text: client.t("No events in this period", "当前时间段暂无日程") }));
       return;
     }
     state.events.forEach(function (ev) {
+      var targetId = ev.event_id || ev.id;
       var startStr = ev.start_utc ? new Date(ev.start_utc).toLocaleString() : "";
       var endStr = ev.end_utc ? new Date(ev.end_utc).toLocaleTimeString() : "";
+      var metaParts = [startStr + (endStr ? " – " + endStr : "")];
+      if (ev.location) metaParts.push(ev.location);
+      if (ev.is_recurring || ev.rrule) metaParts.push(client.t("Recurring", "重复"));
+
+      var actions = [];
+      if (ev.is_recurring && ev.recurrence_id) {
+        actions.push(el("button", {
+          type: "button",
+          class: "tone-btn tone-btn-sm",
+          text: client.t("Skip Once", "删此条"),
+          onClick: function () {
+            client.api("DELETE", "/events/" + encodeURIComponent(targetId), {
+              query: { scope: "single", recurrence_id: ev.recurrence_id }
+            }).then(function () {
+              setStatus(client.t("Occurrence removed", "已移除该次重复日程"), "success");
+              loadEvents();
+            }).catch(function (err) { setStatus(err.message, "error"); });
+          }
+        }));
+      }
+      actions.push(el("button", {
+        type: "button",
+        class: "tone-btn tone-btn-sm tone-btn-danger",
+        text: client.t("Delete", "删除"),
+        onClick: function () {
+          client.api("DELETE", "/events/" + encodeURIComponent(targetId), { query: { scope: "series" } })
+            .then(function () {
+              setStatus(client.t("Event deleted", "已删除日程"), "success");
+              loadEvents();
+            })
+            .catch(function (err) { setStatus(err.message, "error"); });
+        }
+      }));
+
       var row = el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
           el("span", { class: "tone-item-title", text: ev.title }),
-          el("span", { class: "tone-item-meta", text: startStr + (endStr ? " – " + endStr : "") + (ev.location ? " · " + ev.location : "") }),
+          el("span", { class: "tone-item-meta", text: metaParts.join(" · ") }),
           ev.description ? el("span", { class: "tone-item-meta", text: ev.description }) : null
         ]),
-        el("button", {
-          type: "button",
-          class: "tone-btn tone-btn-sm tone-btn-danger",
-          text: client.t("Delete", "删除"),
-          onClick: function () {
-            client.api("DELETE", "/events/" + encodeURIComponent(ev.id))
-              .then(function () {
-                setStatus(client.t("Event deleted", "已删除日程"), "success");
-                loadEvents();
-              })
-              .catch(function (err) { setStatus(err.message, "error"); });
-          }
-        })
+        el("div", { class: "tone-inline" }, actions)
       ]);
       list.appendChild(row);
     });
@@ -175,7 +245,7 @@
     var spaceSlug = client.getContext().spaceSlug || "";
     return client.api("GET", "/calendars", { query: spaceSlug ? { space_slug: spaceSlug } : undefined })
       .then(function (res) {
-        state.calendars = (res.body && res.body.calendars) || [];
+        state.calendars = (res.body && (res.body.calendars || res.body.items)) || [];
         if (!state.selectedCalendarId && state.calendars.length > 0) {
           state.selectedCalendarId = state.calendars[0].id;
         }
@@ -186,13 +256,17 @@
   }
 
   function loadEvents() {
-    var query = {};
+    var bounds = currentWindowBounds();
+    var query = {
+      start: bounds.start.toISOString(),
+      end: bounds.end.toISOString()
+    };
     var spaceSlug = client.getContext().spaceSlug || "";
     if (spaceSlug) query.space_slug = spaceSlug;
     if (state.selectedCalendarId) query.calendar_id = state.selectedCalendarId;
     return client.api("GET", "/events", { query: query })
       .then(function (res) {
-        state.events = (res.body && res.body.events) || [];
+        state.events = (res.body && (res.body.events || res.body.items)) || [];
         renderScheduleGrid();
         renderEvents();
       })
@@ -204,27 +278,27 @@
       state.view = "week";
       $("tab-week").setAttribute("aria-selected", "true");
       $("tab-month").setAttribute("aria-selected", "false");
-      renderScheduleGrid();
+      loadEvents();
     });
     $("tab-month").addEventListener("click", function () {
       state.view = "month";
       $("tab-week").setAttribute("aria-selected", "false");
       $("tab-month").setAttribute("aria-selected", "true");
-      renderScheduleGrid();
+      loadEvents();
     });
     $("btn-prev").addEventListener("click", function () {
       if (state.view === "week") state.anchor.setDate(state.anchor.getDate() - 7);
       else state.anchor.setMonth(state.anchor.getMonth() - 1);
-      renderScheduleGrid();
+      loadEvents();
     });
     $("btn-next").addEventListener("click", function () {
       if (state.view === "week") state.anchor.setDate(state.anchor.getDate() + 7);
       else state.anchor.setMonth(state.anchor.getMonth() + 1);
-      renderScheduleGrid();
+      loadEvents();
     });
     $("btn-today").addEventListener("click", function () {
       state.anchor = new Date();
-      renderScheduleGrid();
+      loadEvents();
     });
     $("btn-toggle-cal-form").addEventListener("click", function () {
       $("cal-form").classList.toggle("tone-hidden");
@@ -240,7 +314,8 @@
         body: {
           space_slug: client.getContext().spaceSlug || "default",
           name: name,
-          timezone: $("cal-tz").value.trim() || "UTC"
+          timezone: $("cal-tz").value.trim() || "UTC",
+          visibility: $("cal-visibility").value || "shared"
         }
       }).then(function (res) {
         $("cal-name").value = "";
@@ -273,21 +348,86 @@
       client.api("POST", "/events", {
         body: {
           calendar_id: state.selectedCalendarId,
-          space_slug: client.getContext().spaceSlug || "default",
           title: title,
           location: $("ev-location").value.trim(),
+          conference_url: $("ev-conf").value.trim(),
           description: $("ev-desc").value.trim(),
+          rrule: $("ev-rrule").value.trim(),
           start_utc: new Date($("ev-start").value).toISOString(),
           end_utc: new Date($("ev-end").value).toISOString()
         }
       }).then(function () {
         $("ev-title").value = "";
         $("ev-location").value = "";
+        $("ev-conf").value = "";
         $("ev-desc").value = "";
+        $("ev-rrule").value = "";
         $("event-form").classList.add("tone-hidden");
         setStatus(client.t("Event created", "已创建日程"), "success");
         loadEvents();
       }).catch(function (err) { setStatus(err.message, "error"); });
+    });
+
+    $("btn-import-ics").addEventListener("click", function () {
+      $("import-ics-form").classList.toggle("tone-hidden");
+    });
+    $("btn-close-import").addEventListener("click", function () {
+      $("import-ics-form").classList.add("tone-hidden");
+    });
+    $("import-ics-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (!state.selectedCalendarId) {
+        setStatus(client.t("Select a calendar to import into", "请先选择要导入的日历"), "error");
+        return;
+      }
+      var raw = $("ics-import-input").value.trim();
+      if (!raw) return;
+      client.api("POST", "/calendars/" + encodeURIComponent(state.selectedCalendarId) + "/import-ics", {
+        body: { ics_content: raw }
+      }).then(function (res) {
+        var r = res.body || {};
+        $("ics-import-input").value = "";
+        $("import-ics-form").classList.add("tone-hidden");
+        setStatus(client.t("Imported " + (r.imported || 0) + " event(s)", "已导入 " + (r.imported || 0) + " 条日程"), "success");
+        loadEvents();
+      }).catch(function (err) { setStatus(err.message, "error"); });
+    });
+
+    $("btn-find-slots").addEventListener("click", function () {
+      $("slots-panel").classList.toggle("tone-hidden");
+    });
+    $("btn-close-slots").addEventListener("click", function () {
+      $("slots-panel").classList.add("tone-hidden");
+    });
+    $("slots-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      var bounds = currentWindowBounds();
+      var dur = parseInt($("slots-duration").value, 10) || 30;
+      var tz = $("slots-tz").value.trim() || "UTC";
+      var body = {
+        start: bounds.start.toISOString(),
+        end: bounds.end.toISOString(),
+        duration_minutes: dur,
+        timezone: tz,
+        max_results: 8
+      };
+      if (state.selectedCalendarId) body.calendar_ids = [state.selectedCalendarId];
+      client.api("POST", "/find-slots", { body: body })
+        .then(function (res) {
+          var slots = (res.body && res.body.slots) || [];
+          var list = $("slots-list");
+          clearNode(list);
+          if (!slots.length) {
+            list.appendChild(el("div", { class: "tone-empty", text: client.t("No free slots found", "未找到空闲时段") }));
+            return;
+          }
+          slots.forEach(function (sl) {
+            list.appendChild(el("div", { class: "tone-row" }, [
+              el("span", { class: "tone-item-meta", text: sl.weekday + " · " + sl.start_local + " → " + sl.end_local })
+            ]));
+          });
+        })
+        .catch(function (err) { setStatus(err.message, "error"); });
     });
 
     $("btn-export-ics").addEventListener("click", function () {
@@ -321,6 +461,8 @@
         $("event-form").classList.add("tone-hidden");
         $("cal-form").classList.add("tone-hidden");
         $("ics-panel").classList.add("tone-hidden");
+        $("import-ics-form").classList.add("tone-hidden");
+        $("slots-panel").classList.add("tone-hidden");
       }
     });
   }

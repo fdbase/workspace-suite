@@ -62,7 +62,11 @@
     ],
     "emits": [
       "resource.upserted",
-      "resource.deleted"
+      "resource.deleted",
+      "fdb.calendar.event.created",
+      "fdb.calendar.event.updated",
+      "fdb.calendar.event.deleted",
+      "fdb.calendar.event.upcoming"
     ]
   },
   "permissions": {

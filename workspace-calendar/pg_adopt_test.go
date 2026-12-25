@@ -197,7 +197,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_calendar TO
 		t.Fatalf("expected space_slug absent on adopted legacy tables")
 	}
 
-	cals, err := store.ListCalendars(ctx, "engineering")
+	cals, err := store.ListCalendars(ctx, CalendarFilter{SpaceSlug: "engineering"})
 	if err != nil || len(cals) != 1 || cals[0].ID != legacyCalID {
 		t.Fatalf("ListCalendars on adopted schema failed: err=%v cals=%+v", err, cals)
 	}
@@ -223,7 +223,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_calendar TO
 	if evs, err := store.ListEvents(ctx, EventFilter{SpaceSlug: "engineering", CalendarID: newCal.ID}); err != nil || len(evs) != 1 {
 		t.Fatalf("ListEvents on adopted schema failed: err=%v evs=%+v", err, evs)
 	}
-	if hits, err := store.SearchEvents(ctx, "Standup", []string{"engineering"}, 10); err != nil || len(hits) != 1 {
+	if hits, err := store.SearchEvents(ctx, SearchFilter{Query: "Standup", SpaceSlugs: []string{"engineering"}, Limit: 10}); err != nil || len(hits) != 1 {
 		t.Fatalf("SearchEvents on adopted schema failed: err=%v hits=%+v", err, hits)
 	}
 	if removed, err := store.DeleteBySpace(ctx, legacySpaceID, "engineering"); err != nil || removed != 2 {
@@ -248,7 +248,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_calendar TO
 	if _, err := freshStore.CreateCalendar(ctx, Calendar{SpaceSlug: "fin", Name: "Fin"}); err != nil {
 		t.Fatalf("CreateCalendar fresh 2: %v", err)
 	}
-	engCals, err := freshStore.ListCalendars(ctx, "eng")
+	engCals, err := freshStore.ListCalendars(ctx, CalendarFilter{SpaceSlug: "eng"})
 	if err != nil || len(engCals) != 1 || engCals[0].ID != c1.ID {
 		t.Fatalf("expected space_slug filtering on fresh schema, got err=%v cals=%+v", err, engCals)
 	}
