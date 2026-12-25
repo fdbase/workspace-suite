@@ -189,6 +189,25 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
         if d_err:
             errs.append(f"{rel}: {d_err}")
 
+    expected_endpoint_prefix = f"/api/v1/ext/routes/{slug}/"
+    for idx, slot in enumerate(data.get("uiSlots") or []):
+        if not isinstance(slot, dict):
+            continue
+        slot_props = slot.get("props") if isinstance(slot.get("props"), dict) else {}
+        if slot_props.get("render_tier") == "l2_iframe":
+            platforms = slot_props.get("platforms")
+            if platforms != ["web", "desktop"]:
+                errs.append(f"{rel}: uiSlots[{idx}] l2_iframe slot must declare props.platforms=['web', 'desktop']")
+            fb = slot_props.get("mobile_fallback")
+            if fb not in ("summary_card", "link", "hidden"):
+                errs.append(f"{rel}: uiSlots[{idx}] l2_iframe slot has invalid props.mobile_fallback {fb!r}")
+            ep = str(slot_props.get("tone_ir_endpoint") or "").strip()
+            if fb == "summary_card":
+                if not ep.startswith(expected_endpoint_prefix) or ".." in ep or "://" in ep or ep.startswith("//"):
+                    errs.append(
+                        f"{rel}: uiSlots[{idx}] summary_card slot tone_ir_endpoint {ep!r} must start with {expected_endpoint_prefix!r}"
+                    )
+
     return errs
 
 
