@@ -158,7 +158,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 		t.Fatalf("expected legacy metadata flags false: %+v", store)
 	}
 
-	mts, err := store.ListMeetings(ctx, "product", 10)
+	mts, err := store.ListMeetings(ctx, ListMeetingsFilter{OrgID: orgID, SpaceSlug: "product", Limit: 10})
 	if err != nil || len(mts) != 1 || mts[0].ID != legacyMeetingID {
 		t.Fatalf("ListMeetings adopted failed: err=%v mts=%+v", err, mts)
 	}
@@ -181,10 +181,10 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 	if _, err := store.CreateRule(ctx, MeetingRule{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "product", Kind: "template", Name: "Standup"}); err != nil {
 		t.Fatalf("CreateRule adopted failed: %v", err)
 	}
-	if rules, err := store.ListRules(ctx, "product"); err != nil || len(rules) != 1 {
+	if rules, err := store.ListRules(ctx, orgID, "product", ""); err != nil || len(rules) != 1 {
 		t.Fatalf("ListRules adopted failed: err=%v rules=%+v", err, rules)
 	}
-	if hits, err := store.SearchMeetings(ctx, "Legacy", []string{"product"}, 10); err != nil || len(hits) != 1 {
+	if hits, err := store.SearchMeetings(ctx, orgID, "Legacy", []string{"product"}, 10); err != nil || len(hits) != 1 {
 		t.Fatalf("SearchMeetings adopted failed: err=%v hits=%+v", err, hits)
 	}
 	if removed, err := store.DeleteBySpace(ctx, spaceID, "product"); err != nil || removed != 3 {
@@ -202,7 +202,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 	if !fresh.meetingsHasSpaceSlug || !fresh.rulesHasSpaceSlug || !fresh.attachmentsAllowAudio {
 		t.Fatalf("expected fresh meetings metadata flags true")
 	}
-	mt, err := fresh.CreateMeeting(ctx, Meeting{SpaceSlug: "eng", Title: "Fresh Audio Sync"})
+	mt, err := fresh.CreateMeeting(ctx, Meeting{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Title: "Fresh Audio Sync"})
 	if err != nil {
 		t.Fatalf("CreateMeeting fresh: %v", err)
 	}
