@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/workspace-suite/pkg/suitekit"
@@ -245,5 +246,209 @@ WHERE c.contype = 'f'
 	}
 	if _, err := store.GetConversation(ctx, ch.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected channel purged after DeleteBySpace, got %v", err)
+	}
+}
+
+func TestHubChatPGStoreSecurityPaginationSearchAndListenNotify(t *testing.T) {
+	dsn := requirePGTestDSN(t)
+	ctx := context.Background()
+
+	store1, err := NewPGStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPGStore 1: %v", err)
+	}
+	defer store1.Close()
+
+	store2, err := NewPGStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPGStore 2: %v", err)
+	}
+	defer store2.Close()
+
+	org1 := suitekit.NewUUID()
+	org2 := suitekit.NewUUID()
+	space1 := suitekit.NewUUID()
+	space2 := suitekit.NewUUID()
+	owner1 := suitekit.NewUUID()
+	member1 := suitekit.NewUUID()
+	slug1 := "pg-sec1-" + suitekit.NewUUID()[:8]
+	slug2 := "pg-sec2-" + suitekit.NewUUID()[:8]
+	t.Cleanup(func() {
+		_, _ = store1.DeleteBySpace(context.Background(), space1, slug1)
+		_, _ = store1.DeleteBySpace(context.Background(), space2, slug2)
+	})
+
+	// 1. GetAgentProfileBySlug strict org_id isolation (same slug across 2 orgs)
+	sharedSlug := "arch-" + suitekit.NewUUID()[:6]
+	p1, err := store1.UpsertAgentProfile(ctx, AgentProfile{
+		OrgID: org1, SpaceID: space1, SpaceSlug: slug1, Slug: sharedSlug, Name: "Org1 Arch", Engine: "pi",
+	})
+	if err != nil {
+		t.Fatalf("UpsertAgentProfile org1: %v", err)
+	}
+	p2, err := store1.UpsertAgentProfile(ctx, AgentProfile{
+		OrgID: org2, SpaceID: space2, SpaceSlug: slug2, Slug: sharedSlug, Name: "Org2 Arch", Engine: "pi",
+	})
+	if err != nil {
+		t.Fatalf("UpsertAgentProfile org2: %v", err)
+	}
+	if p1.ID == p2.ID {
+		t.Fatalf("expected distinct agent profile IDs across orgs")
+	}
+	got1, err := store1.GetAgentProfileBySlug(ctx, org1, sharedSlug)
+	if err != nil || got1.Name != "Org1 Arch" {
+		t.Fatalf("org1 lookup failed: err=%v got=%+v", err, got1)
+	}
+	got2, err := store1.GetAgentProfileBySlug(ctx, org2, sharedSlug)
+	if err != nil || got2.Name != "Org2 Arch" {
+		t.Fatalf("org2 lookup failed: err=%v got=%+v", err, got2)
+	}
+	if _, err := store1.GetAgentProfileBySlug(ctx, suitekit.NewUUID(), sharedSlug); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unrelated org, got %v", err)
+	}
+
+	// 2. AppendMessage persists SenderID (UUID + non-UUID slug) & ListMessages paginates latest 100 of 125
+	ch, err := store1.CreateConversation(ctx, Conversation{
+		OrgID: org1, SpaceID: space1, SpaceSlug: slug1,
+		Title: "#pg-pagination", Kind: "channel", Visibility: "space", OwnerID: owner1,
+	}, []Participant{{SubjectType: "user", SubjectID: member1, Role: "member"}})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	// Start PG LISTEN/NOTIFY listener on store2 before appending messages on store1
+	notifCh := make(chan PGNotifyPayload, 16)
+	listenCtx, listenCancel := context.WithCancel(ctx)
+	defer listenCancel()
+	go func() {
+		_ = store2.StartListener(listenCtx, func(n PGNotifyPayload) {
+			if n.ConversationID == ch.ID {
+				select {
+				case notifCh <- n:
+				default:
+				}
+			}
+		})
+	}()
+	// Give LISTEN a moment to attach
+	mFirst, err := store1.AppendMessage(ctx, Message{
+		ConversationID: ch.ID, SenderType: "user", SenderID: owner1, ContentMD: "Message 1 with token QUANTUM99",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage 1: %v", err)
+	}
+	if _, err := store1.AppendMessage(ctx, Message{
+		ConversationID: ch.ID, SenderType: "agent", SenderID: sharedSlug, ContentMD: "Agent reply 2",
+	}); err != nil {
+		t.Fatalf("AppendMessage 2: %v", err)
+	}
+	for i := 3; i <= 125; i++ {
+		if _, err := store1.AppendMessage(ctx, Message{
+			ConversationID: ch.ID, SenderType: "user", SenderID: member1, ContentMD: "Bulk message",
+		}); err != nil {
+			t.Fatalf("AppendMessage %d: %v", i, err)
+		}
+	}
+
+	// Verify latest 100 returns seq 26..125 AND persists SenderID
+	latest100, err := store1.ListMessages(ctx, ch.ID, 100)
+	if err != nil || len(latest100) != 100 || latest100[0].Seq != 26 || latest100[99].Seq != 125 {
+		t.Fatalf("expected latest 100 seq [26..125], got err=%v len=%d", err, len(latest100))
+	}
+	if latest100[99].SenderID != member1 {
+		t.Fatalf("PGStore.AppendMessage dropped SenderID: want %s got %q", member1, latest100[99].SenderID)
+	}
+	// Verify cursor pagination BeforeSeq=26 returns 1..25 with both UUID & agent slug SenderID preserved
+	older, err := store1.ListMessagesPage(ctx, ch.ID, MessageListFilter{BeforeSeq: 26, Limit: 50})
+	if err != nil || len(older) != 25 || older[0].Seq != 1 || older[0].SenderID != owner1 || older[1].SenderID != sharedSlug {
+		t.Fatalf("BeforeSeq pagination/SenderID failed: err=%v len=%d first=%+v second=%+v", err, len(older), older[0], older[1])
+	}
+
+	// Verify PG LISTEN/NOTIFY cross-instance notification arrived on store2
+	select {
+	case n := <-notifCh:
+		if n.ConversationID != ch.ID || n.EventType != "message.created" {
+			t.Fatalf("unexpected PG NOTIFY payload: %+v", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PG LISTEN/NOTIFY event")
+	}
+
+	// 3. SearchConversationsAuthorized: uses search_tokens AND filters authorization BEFORE LIMIT
+	// Create 3 newer private conversations belonging to owner1 that match QUANTUM99 (member1 is NOT a participant)
+	for i := 0; i < 3; i++ {
+		priv, err := store1.CreateConversation(ctx, Conversation{
+			OrgID: org1, SpaceID: space1, SpaceSlug: slug1,
+			Title: "Private QUANTUM99", Kind: "dm", Visibility: "private", OwnerID: owner1,
+		}, nil)
+		if err != nil {
+			t.Fatalf("CreateConversation priv %d: %v", i, err)
+		}
+		_, _ = store1.AppendMessage(ctx, Message{
+			ConversationID: priv.ID, SenderType: "user", SenderID: owner1, ContentMD: "Top secret QUANTUM99",
+		})
+	}
+	hits, err := store1.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
+		Query:      "QUANTUM99",
+		OrgID:      org1,
+		UserID:     member1,
+		SpaceSlugs: []string{slug1},
+		Limit:      1,
+	})
+	if err != nil || len(hits) != 1 || hits[0].ID != ch.ID {
+		t.Fatalf("PGStore SearchConversationsAuthorized failed (LIMIT before auth or search_tokens broken): err=%v hits=%+v", err, hits)
+	}
+
+	// 4. Edit, Reactions, Pin, Retract, UnreadSummary, DSAR Export + Erase on PG17
+	if edited, err := store1.EditMessage(ctx, ch.ID, mFirst.ID, "Edited QUANTUM99"); err != nil || edited.EditedAt == nil || edited.ContentMD != "Edited QUANTUM99" {
+		t.Fatalf("PGStore.EditMessage failed: err=%v edited=%+v", err, edited)
+	}
+	if reacted, err := store1.ToggleReaction(ctx, ch.ID, mFirst.ID, "+1", member1); err != nil || len(reacted.Reactions["+1"]) != 1 {
+		t.Fatalf("PGStore.ToggleReaction failed: err=%v reacted=%+v", err, reacted)
+	}
+	if pinned, err := store1.SetMessagePinned(ctx, ch.ID, mFirst.ID, true); err != nil || !pinned.Pinned {
+		t.Fatalf("PGStore.SetMessagePinned failed: err=%v pinned=%+v", err, pinned)
+	}
+	if summary, err := store1.UnreadSummary(ctx, org1, member1, slug1); err != nil || summary.TotalUnread == 0 {
+		t.Fatalf("PGStore.UnreadSummary failed: err=%v summary=%+v", err, summary)
+	}
+	if dsarExp, err := store1.ExportUserDSAR(ctx, org1, owner1); err != nil || len(dsarExp.Messages) == 0 {
+		t.Fatalf("PGStore.ExportUserDSAR failed: err=%v exp=%+v", err, dsarExp)
+	}
+	if dsarErase, err := store1.EraseUserDSAR(ctx, org1, owner1); err != nil || dsarErase.MessagesRedacted == 0 {
+		t.Fatalf("PGStore.EraseUserDSAR failed: err=%v res=%+v", err, dsarErase)
+	}
+	// After DSAR erase, QUANTUM99 search_tokens were cleared -> must no longer match!
+	afterEraseHits, err := store1.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
+		Query:      "QUANTUM99",
+		OrgID:      org1,
+		UserID:     member1,
+		SpaceSlugs: []string{slug1},
+		Limit:      10,
+	})
+	if err != nil || len(afterEraseHits) != 0 {
+		t.Fatalf("expected 0 hits after DSAR erase cleared search_tokens, got err=%v hits=%+v", err, afterEraseHits)
+	}
+
+	// 5. Blocker 4 PGStore regressions: empty/invalid OrgID fails closed & ILIKE wildcards are escaped!
+	if emptyAgents, err := store1.ListAgentProfiles(ctx, "", ""); err != nil || len(emptyAgents) != 0 {
+		t.Fatalf("BLOCKER 4: PGStore.ListAgentProfiles with empty orgID leaked rows: err=%v len=%d", err, len(emptyAgents))
+	}
+	if emptyUnread, err := store1.UnreadSummary(ctx, "", member1, ""); err != nil || len(emptyUnread.Conversations) != 0 {
+		t.Fatalf("BLOCKER 4: PGStore.UnreadSummary with empty orgID leaked rows: err=%v res=%+v", err, emptyUnread)
+	}
+	if emptySearch, err := store1.SearchConversationsAuthorized(ctx, ConversationSearchFilter{Query: "", OrgID: "", UserID: member1, Limit: 10}); err != nil || len(emptySearch) != 0 {
+		t.Fatalf("BLOCKER 4: PGStore.SearchConversationsAuthorized with empty orgID leaked rows: err=%v len=%d", err, len(emptySearch))
+	}
+	// Wildcard '%' in query MUST NOT act as wildcard matching unrelated conversations!
+	wildcardHits, err := store1.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
+		Query:      "%%%",
+		OrgID:      org1,
+		UserID:     member1,
+		SpaceSlugs: []string{slug1},
+		Limit:      10,
+	})
+	if err != nil || len(wildcardHits) != 0 {
+		t.Fatalf("BLOCKER 4: unescaped ILIKE wildcard matched %d conversations (err=%v)", len(wildcardHits), err)
 	}
 }

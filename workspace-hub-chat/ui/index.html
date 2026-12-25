@@ -12,20 +12,51 @@
       <div class="tone-title-group">
         <h1 class="tone-title" id="app-title">Hub Chat</h1>
         <span class="tone-subtitle" id="space-badge"></span>
+        <span class="tone-badge tone-badge-info" id="total-unread-badge">0 unread</span>
+        <span class="tone-badge" id="live-sync-badge">SSE idle</span>
       </div>
       <div class="tone-actions">
-        <button type="button" class="tone-btn" id="btn-mark-read">Mark Read</button>
-        <button type="button" class="tone-btn tone-btn-primary" id="btn-new-conv">New Channel / DM</button>
+        <form id="search-form" class="tone-inline" novalidate>
+          <input class="tone-input" id="search-input" type="search" placeholder="Search conversations...">
+          <button type="submit" class="tone-btn tone-btn-sm" id="btn-search">Search</button>
+        </form>
+        <button type="button" class="tone-btn tone-btn-sm" id="btn-import">Import</button>
+        <button type="button" class="tone-btn tone-btn-sm" id="btn-mark-read">Mark Read</button>
+        <button type="button" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-new-conv">New Channel / Room</button>
       </div>
     </header>
 
     <div class="tone-shell">
-      <aside class="tone-sidebar" aria-label="Channels and Direct Messages">
+      <aside class="tone-sidebar" aria-label="Channels, Groups and Agent Profiles">
+        <div class="tone-section-label">
+          <span id="lbl-groups">Groups</span>
+          <button type="button" class="tone-btn tone-btn-sm" id="btn-new-group">+ Group</button>
+        </div>
+        <form id="group-form" class="tone-stack tone-hidden" novalidate>
+          <input class="tone-input" id="group-name" type="text" required placeholder="Group name">
+          <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-submit-group">Add Group</button>
+        </form>
+        <div class="tone-list" id="group-list"></div>
+
+        <hr class="tone-divider">
         <div class="tone-section-label">
           <span id="lbl-convs">Channels &amp; DMs</span>
           <span class="tone-badge" id="conv-count">0</span>
         </div>
         <div class="tone-list" id="conv-list"></div>
+
+        <hr class="tone-divider">
+        <div class="tone-section-label">
+          <span id="lbl-agents-sidebar">Agent Profiles</span>
+          <button type="button" class="tone-btn tone-btn-sm" id="btn-new-agent">+ Agent</button>
+        </div>
+        <form id="agent-profile-form" class="tone-stack tone-hidden" novalidate>
+          <input class="tone-input" id="agent-prof-slug" type="text" required placeholder="slug (e.g. architect)">
+          <input class="tone-input" id="agent-prof-name" type="text" required placeholder="Display Name">
+          <input class="tone-input" id="agent-prof-persona" type="text" placeholder="Persona / role">
+          <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-submit-agent-prof">Save Agent</button>
+        </form>
+        <div class="tone-list" id="agent-list"></div>
       </aside>
 
       <main class="tone-main">
@@ -33,7 +64,7 @@
 
         <form id="conv-form" class="tone-panel tone-hidden" novalidate>
           <div class="tone-panel-header">
-            <h2 class="tone-panel-title" id="lbl-create-conv">Create Channel or DM</h2>
+            <h2 class="tone-panel-title" id="lbl-create-conv">Create Channel, DM or AgentRoom</h2>
             <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-conv">Close</button>
           </div>
           <div class="tone-form-grid">
@@ -45,9 +76,10 @@
               <label class="tone-label" for="conv-kind" id="lbl-conv-kind">Kind</label>
               <select class="tone-select" id="conv-kind">
                 <option value="channel">channel</option>
-                <option value="dm">dm</option>
                 <option value="war_room">war_room</option>
+                <option value="panel">panel</option>
                 <option value="group">group</option>
+                <option value="dm">dm</option>
               </select>
             </div>
             <div class="tone-field">
@@ -57,13 +89,69 @@
                 <option value="private">private</option>
               </select>
             </div>
+            <div class="tone-field">
+              <label class="tone-label" for="conv-mode" id="lbl-conv-mode">Room Mode</label>
+              <select class="tone-select" id="conv-mode">
+                <option value="direct">direct</option>
+                <option value="mention">mention</option>
+                <option value="round_robin">round_robin</option>
+                <option value="moderator">moderator</option>
+                <option value="parallel_synthesis">parallel_synthesis</option>
+                <option value="debate">debate</option>
+                <option value="relay">relay</option>
+              </select>
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="conv-policy" id="lbl-conv-policy">Posting Policy</label>
+              <select class="tone-select" id="conv-policy">
+                <option value="everyone">everyone</option>
+                <option value="moderators_only">moderators_only</option>
+              </select>
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="conv-group" id="lbl-conv-group">Group</label>
+              <select class="tone-select" id="conv-group"></select>
+            </div>
           </div>
           <div class="tone-inline">
             <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-conv">Create</button>
           </div>
         </form>
 
-        <div id="conv-empty" class="tone-empty">Select or create a channel or DM to view messages and trigger agent orchestration.</div>
+        <form id="import-form" class="tone-panel tone-hidden" novalidate>
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-import-title">Import Conversation History</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-import">Close</button>
+          </div>
+          <div class="tone-form-grid">
+            <div class="tone-field">
+              <label class="tone-label" for="import-title">Title</label>
+              <input class="tone-input" id="import-title" type="text" placeholder="Imported Thread">
+            </div>
+            <div class="tone-field">
+              <label class="tone-label" for="import-format">Format</label>
+              <select class="tone-select" id="import-format">
+                <option value="markdown">markdown</option>
+                <option value="json">json</option>
+                <option value="slack_json">slack_json</option>
+              </select>
+            </div>
+          </div>
+          <textarea class="tone-textarea" id="import-content" rows="4" placeholder="**Alice**: Let's ship v0.9&#10;**Bob**: Confirmed!"></textarea>
+          <div class="tone-inline">
+            <button type="submit" class="tone-btn tone-btn-primary" id="btn-submit-import">Import History</button>
+          </div>
+        </form>
+
+        <section id="search-results-panel" class="tone-panel tone-hidden" aria-label="Search Results">
+          <div class="tone-panel-header">
+            <h2 class="tone-panel-title" id="lbl-search-results">Search Results</h2>
+            <button type="button" class="tone-btn tone-btn-sm" id="btn-close-search">Close</button>
+          </div>
+          <div class="tone-list" id="search-results-list"></div>
+        </section>
+
+        <div id="conv-empty" class="tone-empty">Select or create a channel, DM, or AgentRoom to view messages and run multi-agent orchestration.</div>
 
         <div id="conv-detail" class="tone-stack tone-hidden">
           <section class="tone-panel" aria-label="Conversation Header">
@@ -72,14 +160,40 @@
                 <h2 class="tone-panel-title" id="detail-title"></h2>
                 <span class="tone-item-meta" id="detail-guard"></span>
               </div>
-              <div class="tone-inline">
+              <div class="tone-actions">
                 <span class="tone-badge tone-badge-info" id="unread-badge">0 unread</span>
                 <span class="tone-badge" id="vis-badge">space</span>
+                <span class="tone-badge" id="mode-badge">direct</span>
+                <span class="tone-badge" id="policy-badge">everyone</span>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-parts">Participants</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-promote-kb">Promote KB</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-compact">Compact</button>
+                <button type="button" class="tone-btn tone-btn-danger tone-btn-sm" id="btn-stop-room">Stop</button>
               </div>
+            </div>
+            <div id="participants-panel" class="tone-stack tone-hidden">
+              <hr class="tone-divider">
+              <div class="tone-list" id="participants-list"></div>
+              <form id="participant-form" class="tone-inline" novalidate>
+                <input class="tone-input" id="part-subject-id" type="text" placeholder="User or Agent UUID">
+                <select class="tone-select" id="part-role">
+                  <option value="member">member</option>
+                  <option value="moderator">moderator</option>
+                  <option value="observer">observer</option>
+                </select>
+                <button type="submit" class="tone-btn tone-btn-sm" id="btn-add-part">Add</button>
+              </form>
             </div>
           </section>
 
           <section class="tone-panel" aria-label="Message Stream">
+            <div class="tone-panel-header">
+              <h3 class="tone-panel-title" id="lbl-messages">Messages</h3>
+              <div class="tone-actions">
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-load-earlier">Load Earlier</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-filter-pinned">Pinned Only</button>
+              </div>
+            </div>
             <div class="tone-stack" id="message-list"></div>
             <hr class="tone-divider">
             <form id="msg-form" class="tone-inline" novalidate>
@@ -88,15 +202,43 @@
             </form>
           </section>
 
-          <section class="tone-panel" aria-label="Agent Orchestration">
+          <section id="thread-panel" class="tone-panel tone-hidden" aria-label="Thread Replies">
             <div class="tone-panel-header">
-              <h3 class="tone-panel-title" id="lbl-agent-run">Headless Agent Orchestration</h3>
+              <h3 class="tone-panel-title" id="thread-title">Thread</h3>
+              <button type="button" class="tone-btn tone-btn-sm" id="btn-close-thread">Close</button>
+            </div>
+            <div class="tone-stack" id="thread-list"></div>
+            <form id="thread-form" class="tone-inline" novalidate>
+              <input class="tone-input" id="thread-input" type="text" required placeholder="Reply in thread...">
+              <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-send-thread">Reply</button>
+            </form>
+          </section>
+
+          <section class="tone-panel" aria-label="AgentRoom Workbench">
+            <div class="tone-panel-header">
+              <h3 class="tone-panel-title" id="lbl-agent-run">AgentRoom 6-Mode Workbench &amp; Headless Runs</h3>
               <span class="tone-badge tone-badge-ai" id="agent-count">0 agents</span>
             </div>
             <form id="agent-run-form" class="tone-form-grid" novalidate>
               <select class="tone-select" id="agent-select" aria-label="Agent profile"></select>
-              <input class="tone-input" id="agent-prompt" type="text" required placeholder="Ask @Agent to summarize or analyze...">
-              <button type="submit" class="tone-btn tone-btn-primary" id="btn-trigger-agent">Trigger Agent</button>
+              <select class="tone-select" id="room-mode-select" aria-label="Orchestration mode">
+                <option value="mention">mention</option>
+                <option value="round_robin">round_robin</option>
+                <option value="moderator">moderator</option>
+                <option value="parallel_synthesis">parallel_synthesis</option>
+                <option value="debate">debate</option>
+                <option value="relay">relay</option>
+              </select>
+              <select class="tone-select" id="room-rounds-select" aria-label="Rounds">
+                <option value="1">1 round</option>
+                <option value="2">2 rounds</option>
+                <option value="3">3 rounds</option>
+              </select>
+              <input class="tone-input" id="agent-prompt" type="text" required placeholder="Ask @Agent or run multi-agent orchestration...">
+              <div class="tone-inline">
+                <button type="submit" class="tone-btn tone-btn-primary" id="btn-trigger-agent">Trigger Agent</button>
+                <button type="button" class="tone-btn" id="btn-room-turn">Run Room Turn</button>
+              </div>
             </form>
             <pre id="agent-run-output" class="tone-code-block tone-hidden"></pre>
           </section>

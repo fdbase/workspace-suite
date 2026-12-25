@@ -254,10 +254,10 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_hub_chat TO
 	if _, err := store.UpsertAgentProfile(ctx, AgentProfile{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Slug: "architect", Name: "Architect"}); err != nil {
 		t.Fatalf("UpsertAgentProfile adopted failed: %v", err)
 	}
-	if prof, err := store.GetAgentProfileBySlug(ctx, "architect"); err != nil || prof.Name != "Architect" {
+	if prof, err := store.GetAgentProfileBySlug(ctx, orgID, "architect"); err != nil || prof.Name != "Architect" {
 		t.Fatalf("GetAgentProfileBySlug adopted failed: err=%v prof=%+v", err, prof)
 	}
-	if profs, err := store.ListAgentProfiles(ctx, "eng"); err != nil || len(profs) != 1 {
+	if profs, err := store.ListAgentProfiles(ctx, orgID, "eng"); err != nil || len(profs) != 1 {
 		t.Fatalf("ListAgentProfiles adopted failed: err=%v profs=%+v", err, profs)
 	}
 	if hits, err := store.SearchConversations(ctx, "Legacy", []string{"eng"}, 10); err != nil || len(hits) != 1 {
