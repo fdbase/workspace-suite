@@ -618,8 +618,12 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return suitekit.ToolErr("invalid create_calendar payload: " + err.Error()), nil
 		}
-		if strings.TrimSpace(in.SpaceSlug) == "" {
-			in.SpaceSlug = inv.SpaceSlug
+		if strings.TrimSpace(in.SpaceSlug) == "" && strings.TrimSpace(in.SpaceID) == "" {
+			if strings.TrimSpace(inv.SpaceSlug) != "" {
+				in.SpaceSlug = inv.SpaceSlug
+			} else {
+				in.SpaceSlug = inv.Principal.SpaceSlug
+			}
 		}
 		if err := CheckSpaceAccess(inv.Principal, in.SpaceID, in.SpaceSlug, true); err != nil {
 			return suitekit.ToolErr(err.Error()), nil
@@ -1130,6 +1134,26 @@ func (p *Plugin) execToolUpdateEvent(ctx context.Context, inv extsdk.ToolInvocat
 		return suitekit.ToolErr(err.Error()), nil
 	}
 
+	effectiveScope := strings.ToLower(strings.TrimSpace(in.Scope))
+	if effectiveScope == "" {
+		if strings.TrimSpace(in.RecurrenceID) != "" && cur.RRule != "" {
+			effectiveScope = ScopeSingle
+		} else {
+			effectiveScope = ScopeSeries
+		}
+	}
+	var master *Event
+	if cur.MasterEventID != "" && (effectiveScope == ScopeSeries || effectiveScope == ScopeThisAndFollowing) {
+		mEv, mErr := p.store.GetEvent(ctx, cur.MasterEventID)
+		if mErr != nil {
+			return suitekit.ToolErr(mErr.Error()), nil
+		}
+		if _, err := CheckEventAccess(ctx, p.store, inv.Principal, mEv, true); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		master = mEv
+	}
+
 	var reasons []string
 	if cal.Visibility != VisibilityPrivate {
 		reasons = append(reasons, "shared/public calendar mutation")
@@ -1139,13 +1163,14 @@ func (p *Plugin) execToolUpdateEvent(ctx context.Context, inv extsdk.ToolInvocat
 	if cal.Provider != ProviderLocal {
 		reasons = append(reasons, "external provider mutation ("+cal.Provider+")")
 	}
-	if hasExternalAttendees(cur.Attendees) || (in.Attendees != nil && hasExternalAttendees(*in.Attendees)) {
+	if hasExternalAttendees(cur.Attendees) || (master != nil && hasExternalAttendees(master.Attendees)) || (in.Attendees != nil && hasExternalAttendees(*in.Attendees)) {
 		reasons = append(reasons, "external attendees affected")
 	}
-	if cur.RRule != "" && (in.Scope == "" || in.Scope == ScopeSeries || in.Scope == ScopeThisAndFollowing) {
+	isRecurringSeries := cur.RRule != "" || (master != nil && master.RRule != "")
+	if isRecurringSeries && (effectiveScope == ScopeSeries || effectiveScope == ScopeThisAndFollowing) {
 		reasons = append(reasons, "recurring series mutation")
 	}
-	if cur.RRule == "" && in.RRule != nil && strings.TrimSpace(*in.RRule) != "" {
+	if !isRecurringSeries && in.RRule != nil && strings.TrimSpace(*in.RRule) != "" {
 		reasons = append(reasons, "converting event into recurring series")
 	}
 	if len(reasons) > 0 {
@@ -1233,6 +1258,26 @@ func (p *Plugin) execToolDeleteEvent(ctx context.Context, inv extsdk.ToolInvocat
 		return suitekit.ToolErr(err.Error()), nil
 	}
 
+	effectiveScope := strings.ToLower(strings.TrimSpace(in.Scope))
+	if effectiveScope == "" {
+		if strings.TrimSpace(in.RecurrenceID) != "" && cur.RRule != "" {
+			effectiveScope = ScopeSingle
+		} else {
+			effectiveScope = ScopeSeries
+		}
+	}
+	var master *Event
+	if cur.MasterEventID != "" && (effectiveScope == ScopeSeries || effectiveScope == ScopeThisAndFollowing) {
+		mEv, mErr := p.store.GetEvent(ctx, cur.MasterEventID)
+		if mErr != nil {
+			return suitekit.ToolErr(mErr.Error()), nil
+		}
+		if _, err := CheckEventAccess(ctx, p.store, inv.Principal, mEv, true); err != nil {
+			return suitekit.ToolErr(err.Error()), nil
+		}
+		master = mEv
+	}
+
 	var reasons []string
 	risk := extsdk.RiskL2
 	if cal.Visibility != VisibilityPrivate {
@@ -1243,11 +1288,12 @@ func (p *Plugin) execToolDeleteEvent(ctx context.Context, inv extsdk.ToolInvocat
 	if cal.Provider != ProviderLocal {
 		reasons = append(reasons, "external provider deletion ("+cal.Provider+")")
 	}
-	if hasExternalAttendees(cur.Attendees) {
+	if hasExternalAttendees(cur.Attendees) || (master != nil && hasExternalAttendees(master.Attendees)) {
 		risk = extsdk.RiskL3
 		reasons = append(reasons, "cancelling multi-attendee / external meeting")
 	}
-	if cur.RRule != "" && (in.Scope == "" || in.Scope == ScopeSeries) {
+	isRecurringSeries := cur.RRule != "" || (master != nil && master.RRule != "")
+	if isRecurringSeries && (effectiveScope == ScopeSeries || effectiveScope == ScopeThisAndFollowing) {
 		reasons = append(reasons, "deleting entire recurring series")
 	}
 	if len(reasons) > 0 {
