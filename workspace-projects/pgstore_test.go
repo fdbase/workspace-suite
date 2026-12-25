@@ -215,13 +215,127 @@ WHERE c.contype = 'f'
 		t.Fatalf("expected 200 context-pack for Bob over PGStore, err=%v res=%+v", err, okRes)
 	}
 	var pack ContextPack
-	if err := json.Unmarshal(okRes.Body, &pack); err != nil || len(pack.Items) != 3 || pack.MemoryVersion != 2 {
+	if err := json.Unmarshal(okRes.Body, &pack); err != nil || len(pack.Items) != 3 || len(pack.Sections) != 7 || pack.MemoryVersion != 2 {
 		t.Fatalf("unexpected PGStore context pack: err=%v pack=%+v", err, pack)
 	}
 
+	// --- Security & Parity PG17 Regressions ---
+	alice := extsdk.Principal{UserID: aliceID, OrgID: orgID, Role: extsdk.RoleOwner}
+	viewerID := suitekit.NewUUID()
+	viewer := extsdk.Principal{UserID: viewerID, OrgID: orgID, Role: extsdk.RoleMember}
+	if _, err := store.UpsertMember(ctx, ProjectMember{ProjectID: proj.ID, UserID: viewerID, Role: MemberRoleViewer, AddedBy: aliceID}); err != nil {
+		t.Fatalf("UpsertMember viewer: %v", err)
+	}
+
+	// Viewer privilege escalation blocked on PGStore.
+	if escRes, _ := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: viewer,
+		Method:    http.MethodPost,
+		Path:      "/projects/" + proj.ID + "/members",
+		Body:      json.RawMessage(`{"user_id":"` + viewerID + `","role":"owner"}`),
+	}); escRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("PG17 viewer escalation returned %d, want 403", escRes.StatusCode)
+	}
+
+	// Self-approval & non-proposed approval blocked on PGStore.
+	memSelf, err := store.ProposeMemory(ctx, ProjectMemory{
+		ProjectID:  proj.ID,
+		Kind:       MemoryKindConstraint,
+		Title:      "PG Self Approval Test",
+		ContentMD:  "Must not self-approve in PG17.",
+		ProposedBy: bobID,
+	})
+	if err != nil {
+		t.Fatalf("ProposeMemory self: %v", err)
+	}
+	if _, err := store.ApproveMemory(ctx, proj.ID, memSelf.ID, bobID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("PG17 self-approval expected ErrForbidden, got %v", err)
+	}
+	if _, err := store.ApproveMemory(ctx, proj.ID, mem2.ID, aliceID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("PG17 re-approving active memory expected ErrInvalidState, got %v", err)
+	}
+	if rej, err := store.RejectMemory(ctx, proj.ID, memSelf.ID, aliceID); err != nil || rej.Status != MemoryStatusRejected {
+		t.Fatalf("PG17 RejectMemory failed: err=%v mem=%+v", err, rej)
+	}
+	if arch, err := store.ArchiveMemory(ctx, proj.ID, mem2.ID, aliceID); err != nil || arch.Status != MemoryStatusArchived {
+		t.Fatalf("PG17 ArchiveMemory failed: err=%v mem=%+v", err, arch)
+	}
+
+	// SQL-level auth BEFORE LIMIT + search_tokens FTS stemming test!
+	visProj, err := store.CreateProject(ctx, Project{
+		OrgID:      orgID,
+		SpaceID:    spaceID,
+		SpaceSlug:  spaceSlug,
+		Name:       "PG Visible Search Target",
+		Visibility: VisibilitySpace,
+		OwnerID:    aliceID,
+	})
+	if err != nil {
+		t.Fatalf("CreateProject visProj: %v", err)
+	}
+	ftsProp, err := store.ProposeMemory(ctx, ProjectMemory{
+		ProjectID:  visProj.ID,
+		Kind:       MemoryKindDecision,
+		Title:      "Isolated Architecture",
+		ContentMD:  "Running distributed orchestrators with NEBULA77 token.",
+		ProposedBy: bobID,
+	})
+	if err != nil {
+		t.Fatalf("ProposeMemory ftsProp: %v", err)
+	}
+	if _, err := store.ApproveMemory(ctx, visProj.ID, ftsProp.ID, aliceID); err != nil {
+		t.Fatalf("ApproveMemory ftsProp: %v", err)
+	}
+	// Create 2 newer PRIVATE projects owned by Alice (viewer/attacker NOT members) matching NEBULA77.
+	for i := 0; i < 2; i++ {
+		_, err := store.CreateProject(ctx, Project{
+			OrgID:      orgID,
+			SpaceID:    spaceID,
+			SpaceSlug:  spaceSlug,
+			Name:       "Newer Private NEBULA77",
+			Visibility: VisibilityPrivate,
+			OwnerID:    aliceID,
+		})
+		if err != nil {
+			t.Fatalf("CreateProject private blocker %d: %v", i, err)
+		}
+	}
+
+	// Attacker (same org, not member of private projects) searches with Limit=1 using stemmed English term "orchestrator" + NEBULA77!
+	srAuth, err := plug.Search(ctx, attacker, extsdk.SearchQuery{Query: "orchestrator", SpaceSlugs: []string{spaceSlug}, Limit: 1})
+	if err != nil || len(srAuth.Hits) != 1 || srAuth.Hits[0].URI != ProjectURI(spaceSlug, visProj.ID) {
+		t.Fatalf("PG17 SQL auth-before-LIMIT / search_tokens FTS failed: err=%v hits=%+v", err, srAuth)
+	}
+	srLimit, err := plug.Search(ctx, attacker, extsdk.SearchQuery{Query: "NEBULA77", SpaceSlugs: []string{spaceSlug}, Limit: 1})
+	if err != nil || len(srLimit.Hits) != 1 || srLimit.Hits[0].URI != ProjectURI(spaceSlug, visProj.ID) {
+		t.Fatalf("PG17 SQL auth-before-LIMIT false empty page bug: err=%v hits=%+v", err, srLimit)
+	}
+
+	// Cross-tenant search returns 0 hits in SQL.
+	crossOrg := extsdk.Principal{UserID: suitekit.NewUUID(), OrgID: suitekit.NewUUID(), Role: extsdk.RoleOwner}
+	if srCross, err := plug.Search(ctx, crossOrg, extsdk.SearchQuery{Query: "NEBULA77", SpaceSlugs: []string{spaceSlug}, Limit: 10}); err != nil || len(srCross.Hits) != 0 {
+		t.Fatalf("PG17 cross-tenant search leak: err=%v hits=%+v", err, srCross)
+	}
+
+	// Update/Delete project, link, and member CRUD in PG17.
+	newName := "PG Updated Name"
+	if upd, err := store.UpdateProject(ctx, visProj.ID, UpdateProjectInput{Name: &newName, ActorID: aliceID}); err != nil || upd.Name != newName {
+		t.Fatalf("PG17 UpdateProject failed: err=%v upd=%+v", err, upd)
+	}
+	if err := store.RemoveMember(ctx, proj.ID, viewerID); err != nil {
+		t.Fatalf("PG17 RemoveMember viewer failed: %v", err)
+	}
+	if err := store.RemoveMember(ctx, proj.ID, aliceID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("PG17 RemoveMember last owner expected ErrInvalidState, got %v", err)
+	}
+	if err := store.DeleteLink(ctx, proj.ID, links[0].ID); err != nil {
+		t.Fatalf("PG17 DeleteLink failed: %v", err)
+	}
+	_ = alice
+
 	// DeleteBySpace with non-UUID spaceID cleans up project and cascaded child rows.
 	removed, err := store.DeleteBySpace(ctx, "non-uuid-space", spaceSlug)
-	if err != nil || removed != 1 {
+	if err != nil || removed != 4 {
 		t.Fatalf("DeleteBySpace(non-uuid, slug) failed: removed=%d err=%v", removed, err)
 	}
 	if _, err := store.GetProject(ctx, proj.ID); !errors.Is(err, ErrNotFound) {

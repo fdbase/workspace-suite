@@ -56,6 +56,7 @@ func main() {
 		Endpoint:          rtCfg.Endpoint,
 		SocketPath:        rtCfg.SocketPath,
 		Token:             rtCfg.Token,
+		HostAPIURL:        suitekit.EnvHostAPIURL("FDBASE_PROJECTS_HOST_API_URL", ""),
 		HeartbeatInterval: rtCfg.HeartbeatInterval,
 		Store:             store,
 	})

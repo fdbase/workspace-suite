@@ -57,7 +57,7 @@
           </div>
         </form>
 
-        <div id="project-empty" class="tone-empty">Select or create a project to manage members, polymorphic fdb:// links, and governed project memory.</div>
+        <div id="project-empty" class="tone-empty">Select or create a project to manage members, polymorphic fdb:// links, governed project memory, and 7-section Context Packs.</div>
 
         <div id="project-detail" class="tone-stack tone-hidden">
           <section class="tone-panel">
@@ -66,14 +66,52 @@
                 <h2 class="tone-panel-title" id="detail-name"></h2>
                 <span class="tone-item-meta" id="detail-meta"></span>
               </div>
-              <div class="tone-tabs" role="tablist" aria-label="Project sections">
-                <button type="button" class="tone-tab" data-proj-tab="memory" role="tab" aria-selected="true">Memory Approval</button>
-                <button type="button" class="tone-tab" data-proj-tab="links" role="tab" aria-selected="false">Links</button>
-                <button type="button" class="tone-tab" data-proj-tab="members" role="tab" aria-selected="false">Members</button>
-                <button type="button" class="tone-tab" data-proj-tab="context" role="tab" aria-selected="false">Context Pack</button>
+              <div class="tone-inline">
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-edit-project">Edit</button>
+                <button type="button" class="tone-btn tone-btn-danger tone-btn-sm" id="btn-delete-project">Delete</button>
               </div>
             </div>
             <p class="tone-item-meta" id="detail-brief"></p>
+
+            <form id="project-edit-form" class="tone-stack tone-hidden" novalidate>
+              <hr class="tone-divider">
+              <div class="tone-form-grid">
+                <div class="tone-field">
+                  <label class="tone-label" for="edit-proj-name" id="lbl-edit-name">Name</label>
+                  <input class="tone-input" id="edit-proj-name" type="text" required>
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="edit-proj-status" id="lbl-edit-status">Status</label>
+                  <select class="tone-select" id="edit-proj-status">
+                    <option value="active">active</option>
+                    <option value="paused">paused</option>
+                    <option value="archived">archived</option>
+                  </select>
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="edit-proj-vis" id="lbl-edit-vis">Visibility</label>
+                  <select class="tone-select" id="edit-proj-vis">
+                    <option value="space">space</option>
+                    <option value="private">private</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tone-field">
+                <label class="tone-label" for="edit-proj-brief" id="lbl-edit-brief">Brief (Markdown)</label>
+                <textarea class="tone-textarea" id="edit-proj-brief"></textarea>
+              </div>
+              <div class="tone-inline">
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-save-project">Save Changes</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-cancel-edit">Cancel</button>
+              </div>
+            </form>
+
+            <div class="tone-tabs" role="tablist" aria-label="Project sections">
+              <button type="button" class="tone-tab" data-proj-tab="memory" role="tab" aria-selected="true">Memory Governance</button>
+              <button type="button" class="tone-tab" data-proj-tab="links" role="tab" aria-selected="false">Links</button>
+              <button type="button" class="tone-tab" data-proj-tab="members" role="tab" aria-selected="false">Members</button>
+              <button type="button" class="tone-tab" data-proj-tab="context" role="tab" aria-selected="false">7-Section Context Pack</button>
+            </div>
           </section>
 
           <section id="tab-memory" class="tone-panel" aria-label="Governed Project Memory">
@@ -81,6 +119,7 @@
               <h3 class="tone-panel-title" id="lbl-memory">Governed Memory &amp; Approvals</h3>
               <span class="tone-badge" id="memory-count">0</span>
             </div>
+
             <form id="memory-form" class="tone-stack" novalidate>
               <div class="tone-form-grid">
                 <div class="tone-field">
@@ -91,10 +130,35 @@
                   <label class="tone-label" for="mem-kind" id="lbl-mem-kind">Kind</label>
                   <select class="tone-select" id="mem-kind">
                     <option value="decision">decision</option>
-                    <option value="fact">fact</option>
                     <option value="constraint">constraint</option>
+                    <option value="fact">fact</option>
                     <option value="glossary">glossary</option>
+                    <option value="stakeholder">stakeholder</option>
+                    <option value="lesson">lesson</option>
+                    <option value="open_question">open_question</option>
                   </select>
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="mem-authority" id="lbl-mem-auth">Authority</label>
+                  <select class="tone-select" id="mem-authority">
+                    <option value="human">human</option>
+                    <option value="agent">agent</option>
+                    <option value="inferred">inferred</option>
+                  </select>
+                </div>
+              </div>
+              <div class="tone-form-grid">
+                <div class="tone-field">
+                  <label class="tone-label" for="mem-sources" id="lbl-mem-sources">Source URIs (comma-separated fdb://)</label>
+                  <input class="tone-input" id="mem-sources" type="text" placeholder="fdb://space/kb/doc/adr-0006">
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="mem-supersedes" id="lbl-mem-supersedes">Supersedes Memory ID (optional)</label>
+                  <input class="tone-input" id="mem-supersedes" type="text" placeholder="UUID of active memory">
+                </div>
+                <div class="tone-field">
+                  <label class="tone-label" for="mem-expires" id="lbl-mem-expires">Expires At (RFC3339, optional)</label>
+                  <input class="tone-input" id="mem-expires" type="text" placeholder="2027-01-01T00:00:00Z">
                 </div>
               </div>
               <div class="tone-field">
@@ -105,7 +169,38 @@
                 <button type="submit" class="tone-btn tone-btn-primary" id="btn-propose-mem">Propose Memory</button>
               </div>
             </form>
+
             <hr class="tone-divider">
+            <div class="tone-form-grid">
+              <select class="tone-select" id="mem-filter-status" aria-label="Filter memory status">
+                <option value="">All statuses</option>
+                <option value="proposed">proposed</option>
+                <option value="active">active</option>
+                <option value="superseded">superseded</option>
+                <option value="rejected">rejected</option>
+                <option value="archived">archived</option>
+              </select>
+              <select class="tone-select" id="mem-filter-kind" aria-label="Filter memory kind">
+                <option value="">All kinds</option>
+                <option value="decision">decision</option>
+                <option value="constraint">constraint</option>
+                <option value="fact">fact</option>
+                <option value="glossary">glossary</option>
+                <option value="stakeholder">stakeholder</option>
+                <option value="lesson">lesson</option>
+                <option value="open_question">open_question</option>
+              </select>
+              <input class="tone-input" id="mem-filter-query" type="search" placeholder="Search memory..." aria-label="Search memory">
+            </div>
+
+            <div id="memory-diff-panel" class="tone-panel tone-hidden" aria-label="Memory Diff">
+              <div class="tone-panel-header">
+                <h4 class="tone-panel-title" id="memory-diff-title">Memory Diff</h4>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-close-diff">Close</button>
+              </div>
+              <pre class="tone-code-block" id="memory-diff-output"></pre>
+            </div>
+
             <div class="tone-stack" id="memory-list"></div>
           </section>
 
@@ -116,7 +211,14 @@
             </div>
             <form id="link-form" class="tone-form-grid" novalidate>
               <input class="tone-input" id="link-uri" type="text" required placeholder="fdb://space/kb/doc/spec">
-              <input class="tone-input" id="link-rel" type="text" value="reference" placeholder="relation">
+              <select class="tone-select" id="link-rel" aria-label="Link relation">
+                <option value="source">source</option>
+                <option value="decision">decision</option>
+                <option value="deliverable">deliverable</option>
+                <option value="reference">reference</option>
+                <option value="task">task</option>
+                <option value="stakeholder">stakeholder</option>
+              </select>
               <input class="tone-input" id="link-note" type="text" placeholder="Note (optional)">
               <button type="submit" class="tone-btn tone-btn-primary" id="btn-add-link">Add Link</button>
             </form>
@@ -130,7 +232,7 @@
             </div>
             <form id="member-form" class="tone-form-grid" novalidate>
               <input class="tone-input" id="member-uid" type="text" required placeholder="User ID">
-              <select class="tone-select" id="member-role">
+              <select class="tone-select" id="member-role" aria-label="Member role">
                 <option value="editor">editor</option>
                 <option value="viewer">viewer</option>
                 <option value="owner">owner</option>
@@ -140,12 +242,21 @@
             <div class="tone-stack" id="member-list"></div>
           </section>
 
-          <section id="tab-context" class="tone-panel tone-hidden" aria-label="AI Context Pack">
+          <section id="tab-context" class="tone-panel tone-hidden" aria-label="7-Section AI Context Pack">
             <div class="tone-panel-header">
-              <h3 class="tone-panel-title" id="lbl-context">Token-Budgeted AI Context Pack</h3>
-              <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-context">Refresh</button>
+              <h3 class="tone-panel-title" id="lbl-context">7-Section Token-Budgeted AI Context Pack</h3>
+              <div class="tone-inline">
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-raw-context">Raw JSON</button>
+                <button type="button" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-refresh-context">Rebuild Pack</button>
+              </div>
             </div>
-            <pre class="tone-code-block" id="context-output"></pre>
+            <div class="tone-form-grid">
+              <input class="tone-input" id="ctx-query" type="text" placeholder="Context query (optional)" aria-label="Context query">
+              <input class="tone-input" id="ctx-budget" type="number" min="256" max="200000" value="32000" aria-label="Token budget">
+            </div>
+            <div class="tone-item-meta" id="context-manifest-meta"></div>
+            <div class="tone-stack" id="context-sections"></div>
+            <pre class="tone-code-block tone-hidden" id="context-output"></pre>
           </section>
         </div>
       </main>
