@@ -17,6 +17,6 @@
 CGO_ENABLED=0 go build -o bin/workspace-calendar ./workspace-calendar/cmd
 FDBASE_WIRE_ENDPOINT=ws://127.0.0.1:8080/api/v1/ext/wire/ws \
 FDBASE_PLUGIN_TOKEN=<token> \
-DATABASE_URL=postgres://fdbase_workspace:secret@127.0.0.1:5432/fdbase?sslmode=disable \
+DATABASE_URL=postgres://fdbase_workspace:<password>@127.0.0.1:5432/fdbase?sslmode=disable \
 ./bin/workspace-calendar -health-addr :18101
 ```

@@ -35,6 +35,76 @@ func TestMeetingsManifestAndSchemaIsolation(t *testing.T) {
 			t.Fatalf("migration contains forbidden cross-public FK %q", forbiddenFK)
 		}
 	}
+	if !strings.Contains(embeddedMigrationSQL, "'audio'") {
+		t.Fatalf("0001_init.sql meeting_attachments CHECK must allow 'audio' to match UI app.js")
+	}
+}
+
+func TestMeetingsAudioAttachmentKindAlignment(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewPlugin(Config{TicketSecret: "unit-test-ticket-secret"})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+
+	principal := extsdk.Principal{UserID: suitekit.NewUUID(), OrgID: suitekit.NewUUID(), Role: extsdk.RoleMember}
+	mt, err := p.Store().CreateMeeting(ctx, Meeting{
+		OrgID:     principal.OrgID,
+		SpaceID:   suitekit.NewUUID(),
+		SpaceSlug: "product",
+		Title:     "Audio Upload Sync",
+	})
+	if err != nil {
+		t.Fatalf("CreateMeeting: %v", err)
+	}
+
+	// Matches workspace-meetings/ui/app.js:304 payload
+	body, _ := json.Marshal(map[string]any{
+		"filename":   "standup.mp3",
+		"mime_type":  "audio/mpeg",
+		"size_bytes": 4096,
+		"kind":       "audio",
+	})
+	res, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: principal,
+		Method:    http.MethodPost,
+		Path:      "/meetings/" + mt.ID + "/attachments",
+		Body:      body,
+	})
+	if err != nil || res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST attachment kind=audio failed: err=%v res=%+v", err, res)
+	}
+	var created MeetingAttachment
+	if err := json.Unmarshal(res.Body, &created); err != nil {
+		t.Fatalf("unmarshal attachment: %v", err)
+	}
+	if created.Kind != "audio" {
+		t.Fatalf("expected kind=audio, got %q", created.Kind)
+	}
+
+	// Unsupported attachment kind must return 400 instead of leaking PG 23514.
+	badBody, _ := json.Marshal(map[string]any{
+		"filename": "payload.exe",
+		"kind":     "executable",
+	})
+	badRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: principal,
+		Method:    http.MethodPost,
+		Path:      "/meetings/" + mt.ID + "/attachments",
+		Body:      badBody,
+	})
+	if err != nil || badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid attachment kind, got err=%v res=%+v", err, badRes)
+	}
+
+	// Legacy adopted table CHECK constraint fallback: audio degrades cleanly to document.
+	if got, err := normalizeAttachmentKind("audio", false); err != nil || got != "document" {
+		t.Fatalf("expected adopted fallback audio->document, got %q err=%v", got, err)
+	}
+	if got, err := normalizeAttachmentKind("audio", true); err != nil || got != "audio" {
+		t.Fatalf("expected fresh audio->audio, got %q err=%v", got, err)
+	}
 }
 
 func TestMeetingsScopedTicketAudioContractAndNotes(t *testing.T) {

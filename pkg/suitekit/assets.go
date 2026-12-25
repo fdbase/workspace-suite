@@ -29,8 +29,9 @@ const (
 	// CapabilityUIAssets is the secondary capability tag recognized by fdbase L2-03 static asset proxy.
 	CapabilityUIAssets = "ui.assets"
 
-	// StaticAssetCSP mirrors fdbase's strict L2-03 Content-Security-Policy for sandboxed /apps/<slug>/* UIs.
-	StaticAssetCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts allow-forms"
+	// StaticAssetCSP mirrors fdbase's strict L2-03 Content-Security-Policy for sandboxed /apps/<slug>/* UIs,
+	// allowing local blob: media playback without relaxing script/connect/frame isolation.
+	StaticAssetCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts allow-forms"
 
 	// HeaderTransparentBodyEncoding marks transparent text/base64 http.invoke payloads for wire rewriting.
 	HeaderTransparentBodyEncoding = "X-Suite-Body-Encoding"

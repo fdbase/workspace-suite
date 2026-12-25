@@ -514,16 +514,38 @@ func slugify(s string) string {
 
 // PGStore persists workspace-projects strictly inside app_workspace_projects.*.
 type PGStore struct {
-	pool *pgxpool.Pool
+	pool                 *pgxpool.Pool
+	projectsHasSpaceSlug bool
 }
 
-// NewPGStore opens a pgxpool.Pool and applies app_workspace_projects migration SQL.
+// NewPGStore opens a pgxpool.Pool, applies app_workspace_projects migration SQL (safely
+// tolerating non-owner DDL on tables adopted via migrate-adopt-external), and inspects
+// actual column metadata to support both fresh and legacy adopted schemas.
 func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 	pool, err := suitekit.OpenPGPool(ctx, dsn, SchemaName, embeddedMigrationSQL)
 	if err != nil {
 		return nil, err
 	}
-	return &PGStore{pool: pool}, nil
+	cols, err := suitekit.InspectSchemaColumns(ctx, pool, SchemaName)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return newPGStoreWithColumns(pool, cols), nil
+}
+
+func newPGStoreWithColumns(pool *pgxpool.Pool, cols suitekit.SchemaColumns) *PGStore {
+	return &PGStore{
+		pool:                 pool,
+		projectsHasSpaceSlug: cols.Has("projects", "space_slug"),
+	}
+}
+
+func (s *PGStore) projectSpaceSlugExpr() string {
+	if s.projectsHasSpaceSlug {
+		return "space_slug"
+	}
+	return "''::text"
 }
 
 func (s *PGStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
@@ -557,15 +579,29 @@ func (s *PGStore) CreateProject(ctx context.Context, proj Project) (*Project, er
 	}
 	policyRaw, _ := json.Marshal(proj.ContextPolicy)
 
-	const q = `
+	var err error
+	if s.projectsHasSpaceSlug {
+		const q = `
 INSERT INTO app_workspace_projects.projects
   (id, org_id, space_id, space_slug, slug, name, brief_md, status, visibility, owner_id, context_policy)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,'')::uuid,$11)
 RETURNING created_at, updated_at`
-	if err := s.pool.QueryRow(ctx, q,
-		proj.ID, proj.OrgID, proj.SpaceID, proj.SpaceSlug, proj.Slug, proj.Name,
-		proj.BriefMD, proj.Status, proj.Visibility, proj.OwnerID, policyRaw,
-	).Scan(&proj.CreatedAt, &proj.UpdatedAt); err != nil {
+		err = s.pool.QueryRow(ctx, q,
+			proj.ID, proj.OrgID, proj.SpaceID, proj.SpaceSlug, proj.Slug, proj.Name,
+			proj.BriefMD, proj.Status, proj.Visibility, proj.OwnerID, policyRaw,
+		).Scan(&proj.CreatedAt, &proj.UpdatedAt)
+	} else {
+		const q = `
+INSERT INTO app_workspace_projects.projects
+  (id, org_id, space_id, slug, name, brief_md, status, visibility, owner_id, context_policy)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,'')::uuid,$10)
+RETURNING created_at, updated_at`
+		err = s.pool.QueryRow(ctx, q,
+			proj.ID, proj.OrgID, proj.SpaceID, proj.Slug, proj.Name,
+			proj.BriefMD, proj.Status, proj.Visibility, proj.OwnerID, policyRaw,
+		).Scan(&proj.CreatedAt, &proj.UpdatedAt)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("insert project: %w", err)
 	}
 	if proj.OwnerID != "" {
@@ -580,11 +616,11 @@ RETURNING created_at, updated_at`
 }
 
 func (s *PGStore) GetProject(ctx context.Context, id string) (*Project, error) {
-	const q = `
-SELECT id::text, org_id::text, space_id::text, space_slug, slug, name, brief_md,
+	q := fmt.Sprintf(`
+SELECT id::text, org_id::text, space_id::text, %s, slug, name, brief_md,
        status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
 FROM app_workspace_projects.projects
-WHERE id = $1::uuid`
+WHERE id = $1::uuid`, s.projectSpaceSlugExpr())
 	var p Project
 	var policyRaw []byte
 	err := s.pool.QueryRow(ctx, q, id).Scan(
@@ -602,13 +638,26 @@ WHERE id = $1::uuid`
 }
 
 func (s *PGStore) ListProjects(ctx context.Context, spaceSlug string) ([]Project, error) {
-	const q = `
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.projectsHasSpaceSlug {
+		const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, slug, name, brief_md,
        status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
 FROM app_workspace_projects.projects
 WHERE ($1 = '' OR space_slug = $1)
 ORDER BY updated_at DESC`
-	rows, err := s.pool.Query(ctx, q, spaceSlug)
+		rows, err = s.pool.Query(ctx, q, spaceSlug)
+	} else {
+		const q = `
+SELECT id::text, org_id::text, space_id::text, ''::text, slug, name, brief_md,
+       status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
+FROM app_workspace_projects.projects
+ORDER BY updated_at DESC`
+		rows, err = s.pool.Query(ctx, q)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -862,7 +911,12 @@ func (s *PGStore) SearchProjects(ctx context.Context, query string, spaceSlugs [
 	if limit <= 0 {
 		limit = 20
 	}
-	const q = `
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if s.projectsHasSpaceSlug {
+		const q = `
 SELECT id::text, org_id::text, space_id::text, space_slug, slug, name, brief_md,
        status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
 FROM app_workspace_projects.projects
@@ -870,7 +924,17 @@ WHERE (cardinality($1::text[]) = 0 OR space_slug = ANY($1::text[]))
   AND ($2 = '' OR name ILIKE '%' || $2 || '%' OR brief_md ILIKE '%' || $2 || '%')
 ORDER BY updated_at DESC
 LIMIT $3`
-	rows, err := s.pool.Query(ctx, q, spaceSlugs, query, limit)
+		rows, err = s.pool.Query(ctx, q, spaceSlugs, query, limit)
+	} else {
+		const q = `
+SELECT id::text, org_id::text, space_id::text, ''::text, slug, name, brief_md,
+       status, visibility, COALESCE(owner_id::text, ''), context_policy, memory_version, created_at, updated_at
+FROM app_workspace_projects.projects
+WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' OR brief_md ILIKE '%' || $1 || '%')
+ORDER BY updated_at DESC
+LIMIT $2`
+		rows, err = s.pool.Query(ctx, q, query, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -879,8 +943,19 @@ LIMIT $3`
 }
 
 func (s *PGStore) DeleteBySpace(ctx context.Context, spaceID, spaceSlug string) (int, error) {
-	const q = `DELETE FROM app_workspace_projects.projects WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`
-	ct, err := s.pool.Exec(ctx, q, spaceID, spaceSlug)
+	if s.projectsHasSpaceSlug {
+		const q = `DELETE FROM app_workspace_projects.projects WHERE ($1 <> '' AND space_id = NULLIF($1, '')::uuid) OR ($2 <> '' AND space_slug = $2)`
+		ct, err := s.pool.Exec(ctx, q, spaceID, spaceSlug)
+		if err != nil {
+			return 0, err
+		}
+		return int(ct.RowsAffected()), nil
+	}
+	if strings.TrimSpace(spaceID) == "" {
+		return 0, nil
+	}
+	const q = `DELETE FROM app_workspace_projects.projects WHERE space_id = $1::uuid`
+	ct, err := s.pool.Exec(ctx, q, spaceID)
 	if err != nil {
 		return 0, err
 	}

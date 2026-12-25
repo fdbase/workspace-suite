@@ -1,0 +1,11 @@
+{
+  "schema_version": "fdbase.fitout/v1",
+  "slug": "workspace-calendar",
+  "version": "0.9.0",
+  "name": {
+    "en": "Workspace Calendar",
+    "zh-CN": "协作日历"
+  },
+  "storage_isolation": "app_schema",
+  "schema_name": "app_workspace_calendar"
+}

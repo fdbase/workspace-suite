@@ -126,7 +126,7 @@ for rel, full in files:
 
 checksums_path = os.path.join(stage_dir, "checksums.json")
 with open(checksums_path, "w", encoding="utf-8") as f:
-    json.dump({"algorithm": "sha256", "files": checksums}, f, indent=2, sort_keys=True)
+    json.dump(checksums, f, indent=2, sort_keys=True)
     f.write("\n")
 
 all_entries = files + [("checksums.json", checksums_path)]
@@ -176,6 +176,7 @@ for target in "${TARGET_LIST[@]}"; do
     bin_path="$(build_binary_once "./${slug}/cmd" "${slug}" "${os}" "${arch}")"
     cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
     cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
+    cp "${REPO_ROOT}/${slug}/fitout.json" "${stage}/fitout.json"
 
     for req_asset in icon.svg README.md README.zh-CN.md ui/index.html ui/app.js; do
       if [[ ! -f "${REPO_ROOT}/${slug}/${req_asset}" ]]; then
