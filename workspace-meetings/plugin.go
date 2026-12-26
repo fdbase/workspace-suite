@@ -1,6 +1,7 @@
 package meetings
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"embed"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"path"
@@ -65,6 +67,7 @@ type Config struct {
 	Token             string
 	HeartbeatInterval time.Duration
 	VFSBaseURL        string
+	CASBaseURL        string
 	HostAPIToken      string
 	TicketTTL         time.Duration
 	ASRBaseURL        string
@@ -76,6 +79,7 @@ type Config struct {
 	LLMModel          string
 	Store             Store
 	TicketClient      HostScopedTicketClient
+	CASClient         *wireclient.CASClient
 	PushClient        HostPushClient
 	ApprovalClient    HostApprovalClient
 	ASRClient         ASRClient
@@ -94,6 +98,8 @@ type Plugin struct {
 	vfsBaseURL     string
 	ticketTTL      time.Duration
 	ticketClient   HostScopedTicketClient
+	casClient      *wireclient.CASClient
+	casExplicit    bool
 	pushClient     HostPushClient
 	approvalClient HostApprovalClient
 	asrClient      ASRClient
@@ -186,7 +192,34 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		asrModel = DefaultASRModel
 	}
 
+	var (
+		casClient   *wireclient.CASClient
+		casExplicit bool
+	)
+	if cfg.CASClient != nil {
+		casClient = cfg.CASClient
+		casExplicit = true
+	} else {
+		casBase := strings.TrimSpace(cfg.CASBaseURL)
+		if casBase != "" {
+			if _, err := suitekit.ValidateHTTPServiceURL(casBase, "cas_base_url"); err != nil {
+				return nil, err
+			}
+			casExplicit = true
+		} else {
+			casBase = vfsBase
+		}
+		if c, cErr := wireclient.NewCASClient(wireclient.CASClientConfig{
+			BaseURL:  casBase,
+			Token:    strings.TrimSpace(cfg.Token),
+			MaxBytes: DefaultMaxAudioBytes,
+		}); cErr == nil {
+			casClient = c
+		}
+	}
+
 	enhancer := cfg.Enhancer
+	var fallbackEnhancer Enhancer
 	if enhancer == nil && strings.TrimSpace(cfg.LLMBaseURL) != "" {
 		llmKey := cfg.LLMAPIKey
 		le, err := NewOpenAICompatibleLLMEnhancer(LLMConfig{
@@ -197,7 +230,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		if err != nil {
 			return nil, err
 		}
-		enhancer = le
+		fallbackEnhancer = le
 	}
 
 	nowFn := cfg.Now
@@ -214,6 +247,8 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		vfsBaseURL:     vfsBase,
 		ticketTTL:      ttl,
 		ticketClient:   ticketClient,
+		casClient:      casClient,
+		casExplicit:    casExplicit,
 		pushClient:     pushClient,
 		approvalClient: cfg.ApprovalClient,
 		asrClient:      asrClient,
@@ -266,6 +301,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		HandleEvent(p.HandleEvent).
 		HandleHTTP(p.HandleHTTP)
 
+	if p.enhancer == nil {
+		p.enhancer = NewWireLLMEnhancer(p.client, cfg.Token, cfg.LLMModel, fallbackEnhancer)
+	}
+
 	return p, nil
 }
 
@@ -277,6 +316,140 @@ func (p *Plugin) Store() Store { return p.store }
 
 // Client returns the wireclient.Client.
 func (p *Plugin) Client() *wireclient.Client { return p.client }
+
+// CASClient returns the origin-pinned L2-CAS-01 client.
+func (p *Plugin) CASClient() *wireclient.CASClient { return p.casClient }
+
+func (p *Plugin) isWireHostAttached() bool {
+	if p == nil || p.client == nil {
+		return false
+	}
+	select {
+	case <-p.client.Ready():
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Plugin) casActive() bool {
+	return p != nil && p.casClient != nil && (p.casExplicit || p.isWireHostAttached())
+}
+
+// CASMediaRef describes a meeting media blob stored in L2-CAS-01 via wireclient.CASClient.
+type CASMediaRef struct {
+	MeetingID    string `json:"meeting_id"`
+	OrgID        string `json:"org_id"`
+	SHA256       string `json:"sha256"`
+	SizeBytes    int64  `json:"size_bytes"`
+	MimeType     string `json:"mime_type"`
+	Filename     string `json:"filename"`
+	Deduplicated bool   `json:"deduplicated"`
+	CASURI       string `json:"cas_uri"`
+}
+
+func (p *Plugin) putCASObject(ctx context.Context, orgID, mimeType string, data []byte) (sumHex string, dedup bool, err error) {
+	if p.casClient == nil {
+		return "", false, fmt.Errorf("%w: CAS client is not configured", ErrHostTicketUnavailable)
+	}
+	sum := sha256.Sum256(data)
+	sumHex = hex.EncodeToString(sum[:])
+	if st, hErr := p.casClient.Head(ctx, orgID, sumHex); hErr == nil && st.Exists {
+		return sumHex, true, nil
+	}
+	if _, err := p.casClient.Put(ctx, orgID, sumHex, mimeType, bytes.NewReader(data)); err != nil {
+		return "", false, fmt.Errorf("%w: CAS upload failed: %v", ErrHostTicketUnavailable, err)
+	}
+	return sumHex, false, nil
+}
+
+func (p *Plugin) getCASObject(ctx context.Context, orgID, sha256Hex string, maxBytes int64) ([]byte, string, error) {
+	if p.casClient == nil {
+		return nil, "", fmt.Errorf("%w: CAS client is not configured", ErrHostTicketUnavailable)
+	}
+	cleanHash, err := normalizeSHA256Hex(sha256Hex)
+	if err != nil {
+		return nil, "", err
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxAudioBytes
+	}
+	rc, ct, err := p.casClient.Get(ctx, orgID, cleanHash)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: CAS download failed: %v", ErrHostTicketUnavailable, err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("read CAS stream: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", fmt.Errorf("%w: CAS payload exceeds maximum size %d bytes", ErrInvalidInput, maxBytes)
+	}
+	return data, strings.TrimSpace(ct), nil
+}
+
+// UploadMeetingMediaCAS streams meeting media bytes into host L2-CAS-01 via wireclient.CASClient,
+// deduplicating by SHA-256 and attaching `cas:<sha256>` to the meeting record.
+func (p *Plugin) UploadMeetingMediaCAS(ctx context.Context, principal extsdk.Principal, meetingID, filename, mimeType string, data []byte) (*CASMediaRef, error) {
+	mt, err := p.loadAuthorizedMeeting(ctx, principal, meetingID, accessWrite)
+	if err != nil {
+		return nil, err
+	}
+	if mt.RawPurgedAt != nil {
+		return nil, ErrRawPurged
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w: media payload is empty", ErrInvalidInput)
+	}
+	if int64(len(data)) > DefaultMaxAudioBytes {
+		return nil, fmt.Errorf("%w: media payload exceeds limit %d bytes", ErrInvalidInput, DefaultMaxAudioBytes)
+	}
+	cleanName := sanitizeAudioFilename(firstNonEmpty(filename, mt.AudioFilename, "audio.wav"))
+	effMime := firstNonEmpty(strings.TrimSpace(mimeType), mt.AudioMimeType, "audio/wav")
+	orgID := firstNonEmpty(mt.OrgID, principal.OrgID)
+
+	sumHex, dedup, err := p.putCASObject(ctx, orgID, effMime, data)
+	if err != nil {
+		return nil, err
+	}
+	durSec := mt.DurationSec
+	if wavDur := ProbeWAVDurationMS(data); wavDur > 0 {
+		durSec = int((wavDur + 500) / 1000)
+	}
+	if _, err := p.store.AttachAudio(ctx, mt.ID, "cas:"+sumHex, cleanName, effMime, int64(len(data)), durSec, StatusUploaded, "Audio stored in CAS"); err != nil {
+		return nil, err
+	}
+	return &CASMediaRef{
+		MeetingID:    mt.ID,
+		OrgID:        orgID,
+		SHA256:       sumHex,
+		SizeBytes:    int64(len(data)),
+		MimeType:     effMime,
+		Filename:     cleanName,
+		Deduplicated: dedup,
+		CASURI:       "cas://" + orgID + "/" + sumHex,
+	}, nil
+}
+
+// ReadMeetingMediaCAS streams a meeting's media bytes back from host L2-CAS-01 via wireclient.CASClient.
+func (p *Plugin) ReadMeetingMediaCAS(ctx context.Context, principal extsdk.Principal, meetingID, sha256Hex string, maxBytes int64) ([]byte, string, error) {
+	mt, err := p.loadAuthorizedMeeting(ctx, principal, meetingID, accessRead)
+	if err != nil {
+		return nil, "", err
+	}
+	if mt.RawPurgedAt != nil {
+		return nil, "", ErrRawPurged
+	}
+	targetHash := strings.TrimSpace(sha256Hex)
+	if targetHash == "" && strings.HasPrefix(mt.AudioFileID, "cas:") {
+		targetHash = strings.TrimPrefix(mt.AudioFileID, "cas:")
+	}
+	if targetHash == "" {
+		return nil, "", fmt.Errorf("%w: meeting has no CAS media digest", ErrNotFound)
+	}
+	return p.getCASObject(ctx, firstNonEmpty(mt.OrgID, principal.OrgID), targetHash, maxBytes)
+}
 
 // Run connects to fdbased over ext/wire v2 and blocks until ctx is canceled.
 func (p *Plugin) Run(ctx context.Context) error { return p.client.Run(ctx) }
@@ -439,6 +612,15 @@ func sanitizeAudioFilename(name string) string {
 		return "audio.webm"
 	}
 	return base
+}
+
+func headerGetFold(headers map[string]string, key string) string {
+	for k, v := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			return v
+		}
+	}
+	return ""
 }
 
 func (p *Plugin) loadAuthorizedMeeting(ctx context.Context, principal extsdk.Principal, meetingID string, level accessLevel) (*Meeting, error) {
@@ -681,6 +863,7 @@ func (p *Plugin) UpdateSegment(ctx context.Context, principal extsdk.Principal, 
 type TranscribeMeetingInput struct {
 	StreamURL   string   `json:"stream_url,omitempty"`
 	RelPath     string   `json:"rel_path,omitempty"`
+	CASSHA256   string   `json:"cas_sha256,omitempty"`
 	Filename    string   `json:"filename,omitempty"`
 	MimeType    string   `json:"mime_type,omitempty"`
 	AudioBase64 string   `json:"audio_base64,omitempty"`
@@ -788,7 +971,21 @@ func (p *Plugin) TranscribeMeeting(ctx context.Context, principal extsdk.Princip
 		}
 	}
 
+	audioFileID := mt.AudioFileID
 	switch {
+	case strings.TrimSpace(in.CASSHA256) != "":
+		raw, ct, cErr := p.getCASObject(ctx, mt.OrgID, in.CASSHA256, DefaultMaxAudioBytes)
+		if cErr != nil {
+			_, _ = p.store.UpdateTranscriptionState(ctx, mt.ID, StatusFailed, 0, "failed to download audio from CAS", cErr.Error())
+			return nil, cErr
+		}
+		audioBytes = raw
+		if ct != "" {
+			mimeType = ct
+		}
+		if cleanHash, hErr := normalizeSHA256Hex(in.CASSHA256); hErr == nil {
+			audioFileID = "cas:" + cleanHash
+		}
 	case strings.TrimSpace(in.StreamURL) != "":
 		raw, ct, dErr := p.ticketClient.DownloadVFSStream(ctx, in.StreamURL, DefaultMaxAudioBytes)
 		if dErr != nil {
@@ -822,8 +1019,23 @@ func (p *Plugin) TranscribeMeeting(ctx context.Context, principal extsdk.Princip
 			return nil, fmt.Errorf("%w: invalid audio_base64: %v", ErrInvalidInput, decErr)
 		}
 		audioBytes = raw
+		if p.casActive() && len(audioBytes) > 0 {
+			if sumHex, _, cErr := p.putCASObject(ctx, mt.OrgID, mimeType, audioBytes); cErr == nil {
+				audioFileID = "cas:" + sumHex
+			}
+		}
+	case strings.HasPrefix(mt.AudioFileID, "cas:") && p.casClient != nil:
+		raw, ct, cErr := p.getCASObject(ctx, mt.OrgID, strings.TrimPrefix(mt.AudioFileID, "cas:"), DefaultMaxAudioBytes)
+		if cErr != nil {
+			_, _ = p.store.UpdateTranscriptionState(ctx, mt.ID, StatusFailed, 0, "failed to download audio from CAS", cErr.Error())
+			return nil, cErr
+		}
+		audioBytes = raw
+		if ct != "" {
+			mimeType = ct
+		}
 	default:
-		return nil, fmt.Errorf("%w: stream_url, rel_path, or audio_base64 is required", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: cas_sha256, stream_url, rel_path, or audio_base64 is required", ErrInvalidInput)
 	}
 
 	if len(audioBytes) == 0 {
@@ -834,7 +1046,7 @@ func (p *Plugin) TranscribeMeeting(ctx context.Context, principal extsdk.Princip
 	if wavDur := ProbeWAVDurationMS(audioBytes); wavDur > 0 {
 		durSec = int((wavDur + 500) / 1000)
 	}
-	if _, err := p.store.AttachAudio(ctx, mt.ID, mt.AudioFileID, filename, mimeType, int64(len(audioBytes)), durSec, StatusUploaded, "Audio received"); err != nil {
+	if _, err := p.store.AttachAudio(ctx, mt.ID, audioFileID, filename, mimeType, int64(len(audioBytes)), durSec, StatusUploaded, "Audio received"); err != nil {
 		return nil, err
 	}
 
@@ -2421,6 +2633,51 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 		return wireclient.JSONResponse(http.StatusOK, issued), nil
 	}
 
+	// /meetings/{id}/media/cas (L2-CAS-01 content-addressed media upload/read via wireclient.CASClient)
+	if len(segs) == 4 && segs[0] == "meetings" && segs[2] == "media" && segs[3] == "cas" {
+		switch method {
+		case http.MethodPost:
+			var in struct {
+				Filename      string `json:"filename"`
+				MimeType      string `json:"mime_type"`
+				ContentBase64 string `json:"content_base64"`
+			}
+			var rawData []byte
+			ct := strings.ToLower(strings.TrimSpace(headerGetFold(req.Headers, "Content-Type")))
+			trimmedBody := bytes.TrimSpace(req.Body)
+			if strings.Contains(ct, "application/json") || (len(trimmedBody) > 0 && trimmedBody[0] == '{') {
+				if err := json.Unmarshal(req.Body, &in); err != nil {
+					return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
+				}
+				decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(in.ContentBase64))
+				if decErr != nil {
+					return suitekit.HTTPError(http.StatusBadRequest, "invalid_base64", decErr.Error()), nil
+				}
+				rawData = decoded
+			} else {
+				rawData = req.Body
+				in.Filename = suitekit.ParseQueryParam(req.Query, "filename")
+				in.MimeType = ct
+			}
+			ref, err := p.UploadMeetingMediaCAS(ctx, req.Principal, segs[1], in.Filename, in.MimeType, rawData)
+			if err != nil {
+				return mapMeetingErr(err), nil
+			}
+			return wireclient.JSONResponse(http.StatusCreated, ref), nil
+
+		case http.MethodGet:
+			shaParam := suitekit.ParseQueryParam(req.Query, "sha256")
+			data, ct, err := p.ReadMeetingMediaCAS(ctx, req.Principal, segs[1], shaParam, DefaultMaxAudioBytes)
+			if err != nil {
+				return mapMeetingErr(err), nil
+			}
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			return suitekit.BinaryResponse(http.StatusOK, ct, nil, data), nil
+		}
+	}
+
 	// /meetings/{id}/attachments
 	if len(segs) == 3 && segs[0] == "meetings" && segs[2] == "attachments" {
 		switch method {
@@ -2448,6 +2705,7 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 				ExtractedText   string `json:"extracted_text,omitempty"`
 				Content         string `json:"content,omitempty"`
 				ContentBase64   string `json:"content_base64,omitempty"`
+				CASSHA256       string `json:"cas_sha256,omitempty"`
 				StreamURL       string `json:"stream_url,omitempty"`
 				RelPath         string `json:"rel_path,omitempty"`
 				ApplyTranscript bool   `json:"apply_transcript,omitempty"`
@@ -2458,6 +2716,20 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 
 			var rawBytes []byte
 			switch {
+			case strings.TrimSpace(in.CASSHA256) != "":
+				b, ct, cErr := p.getCASObject(ctx, mt.OrgID, in.CASSHA256, maxAttachmentBytes)
+				if cErr != nil {
+					return mapMeetingErr(cErr), nil
+				}
+				rawBytes = b
+				if in.MimeType == "" && ct != "" {
+					in.MimeType = ct
+				}
+				if in.FileID == "" {
+					if cleanHash, hErr := normalizeSHA256Hex(in.CASSHA256); hErr == nil {
+						in.FileID = "cas:" + cleanHash
+					}
+				}
 			case strings.TrimSpace(in.StreamURL) != "":
 				b, ct, dErr := p.ticketClient.DownloadVFSStream(ctx, in.StreamURL, maxAttachmentBytes)
 				if dErr != nil {
@@ -2494,6 +2766,13 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 				rawBytes = b
 			case in.Content != "":
 				rawBytes = []byte(in.Content)
+			}
+
+			if len(rawBytes) > 0 && in.FileID == "" && p.casActive() {
+				effMime := firstNonEmpty(in.MimeType, "application/octet-stream")
+				if sumHex, _, cErr := p.putCASObject(ctx, mt.OrgID, effMime, rawBytes); cErr == nil {
+					in.FileID = "cas:" + sumHex
+				}
 			}
 
 			att := MeetingAttachment{

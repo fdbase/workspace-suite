@@ -17,6 +17,7 @@ const (
 
 	// Canonical Tier-2 PluginProcessSupervisor & L2-02 environment variable keys.
 	EnvAppSchemaDSN      = "FDBASE_APP_SCHEMA_DSN"
+	EnvAppStorageMode    = "FDBASE_APP_STORAGE_MODE"
 	EnvPluginDatabaseURL = "FDBASE_PLUGIN_DATABASE_URL"
 	EnvDatabaseURL       = "DATABASE_URL"
 	EnvPluginToken       = "FDBASE_PLUGIN_TOKEN"
@@ -29,6 +30,35 @@ const (
 	EnvHealthAddr        = "WORKSPACE_HEALTH_ADDR"
 )
 
+// StorageMode selects how a workspace-suite sidecar accesses its isolated schema.
+type StorageMode string
+
+const (
+	// StorageModeDirectPG connects directly to PostgreSQL 17 using a bounded TenantPool (MaxConns=3).
+	StorageModeDirectPG StorageMode = "direct-pg"
+	// StorageModeHostDB routes tenant-scoped SQL over Wire v2 UDS (`host.db.{query,exec,tx_batch}`)
+	// through the host's managed AppPlanePool with zero plugin DB credentials.
+	StorageModeHostDB StorageMode = "host-db"
+	// StorageModeMemory opts into an ephemeral in-memory store for tests or local previews.
+	StorageModeMemory StorageMode = "memory"
+)
+
+// ParseStorageMode normalizes a CLI/environment storage mode selector.
+func ParseStorageMode(raw string) (StorageMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "direct-pg", "direct_pg", "pg", "postgres":
+		return StorageModeDirectPG, nil
+	case "host-db", "host_db", "hostdb", "app-plane":
+		return StorageModeHostDB, nil
+	case "memory", "mem":
+		return StorageModeMemory, nil
+	default:
+		return "", fmt.Errorf("unsupported storage mode %q (expected direct-pg, host-db, or memory)", raw)
+	}
+}
+
 // RuntimeConfig holds the resolved CLI/environment runtime parameters for a workspace-suite sidecar.
 type RuntimeConfig struct {
 	HealthProbeURL    string
@@ -37,10 +67,16 @@ type RuntimeConfig struct {
 	SocketPath        string
 	Token             string
 	HeartbeatInterval time.Duration
+	StorageMode       StorageMode
 	DatabaseURL       string
-	DatabaseSource    string // "flag" | "FDBASE_PLUGIN_DATABASE_URL" | "DATABASE_URL" | "memory"
+	DatabaseSource    string // "flag" | "FDBASE_APP_SCHEMA_DSN" | "FDBASE_PLUGIN_DATABASE_URL" | "DATABASE_URL" | "host-db" | "memory"
 	UseMemoryStore    bool
 	HealthAddr        string
+}
+
+// IsHostDB reports whether the resolved storage mode uses the host AppPlanePool over Wire v2 host.db.*.
+func (c RuntimeConfig) IsHostDB() bool {
+	return c.StorageMode == StorageModeHostDB
 }
 
 // RuntimeFlags binds standard sidecar CLI flags onto a flag.FlagSet and resolves them
@@ -55,10 +91,11 @@ type RuntimeFlags struct {
 	endpoint       string
 	socket         string
 	token          string
-	heartbeat      time.Duration
-	databaseURL    string
-	memory         bool
-	healthAddr     string
+	heartbeat   time.Duration
+	storageMode string
+	databaseURL string
+	memory      bool
+	healthAddr  string
 }
 
 // RegisterRuntimeFlags registers standard workspace-suite sidecar flags on fs.
@@ -89,6 +126,7 @@ func registerRuntimeFlagsWithEnv(fs *flag.FlagSet, defaultTransport, schemaName 
 	fs.StringVar(&f.socket, "socket", preview.SocketPath, "host Unix Domain Socket path (env: FDBASE_WIRE_SOCKET)")
 	fs.StringVar(&f.token, "token", strings.TrimSpace(getenv(EnvPluginToken)), "X-FDBase-Plugin-Token bearer secret (env: FDBASE_PLUGIN_TOKEN)")
 	fs.DurationVar(&f.heartbeat, "heartbeat", envDurationWithLookup(getenv, EnvWireHeartbeat, DefaultHeartbeatInterval), "plugin.health heartbeat interval (env: FDBASE_WIRE_HEARTBEAT)")
+	fs.StringVar(&f.storageMode, "storage-mode", string(preview.StorageMode), "storage backend mode: direct-pg | host-db | memory (env: FDBASE_APP_STORAGE_MODE)")
 	fs.StringVar(&f.databaseURL, "database-url", preview.DatabaseURL, fmt.Sprintf("PostgreSQL DSN for %s (env: FDBASE_APP_SCHEMA_DSN, FDBASE_PLUGIN_DATABASE_URL, DATABASE_URL)", schemaName))
 	fs.BoolVar(&f.memory, "memory", false, "explicitly opt into ephemeral in-memory store when no PostgreSQL DSN is configured")
 	fs.StringVar(&f.healthAddr, "health-addr", strings.TrimSpace(getenv(EnvHealthAddr)), "optional local HTTP address serving /healthz (env: WORKSPACE_HEALTH_ADDR)")
@@ -120,6 +158,9 @@ func (f *RuntimeFlags) resolveWithEnv(getenv func(string) string) (RuntimeConfig
 		case "socket":
 			in.FlagSocket = f.socket
 			in.FlagSocketSet = true
+		case "storage-mode":
+			in.FlagStorageMode = f.storageMode
+			in.FlagStorageModeSet = true
 		case "database-url":
 			in.FlagDatabaseURL = f.databaseURL
 			in.FlagDatabaseURLSet = true
@@ -140,6 +181,8 @@ type ResolveRuntimeInput struct {
 	FlagEndpointSet    bool
 	FlagSocket         string
 	FlagSocketSet      bool
+	FlagStorageMode    string
+	FlagStorageModeSet bool
 	FlagDatabaseURL    string
 	FlagDatabaseURLSet bool
 	FlagMemory         bool
@@ -253,9 +296,29 @@ func ResolveRuntime(in ResolveRuntimeInput) (RuntimeConfig, error) {
 		endpoint = DefaultWireEndpoint
 	}
 
-	// 4. Database DSN & explicit --memory guard.
-	if in.FlagMemory && in.FlagDatabaseURLSet && strings.TrimSpace(in.FlagDatabaseURL) != "" {
-		return RuntimeConfig{}, errors.New("cannot combine --memory with explicit --database-url")
+	// 4. Storage mode, Database DSN & explicit --memory guard.
+	rawStorageMode := strings.TrimSpace(getenv(EnvAppStorageMode))
+	if in.FlagStorageModeSet {
+		rawStorageMode = strings.TrimSpace(in.FlagStorageMode)
+	}
+	storageMode, err := ParseStorageMode(rawStorageMode)
+	if err != nil {
+		return RuntimeConfig{}, err
+	}
+	if in.FlagMemory {
+		if in.FlagDatabaseURLSet && strings.TrimSpace(in.FlagDatabaseURL) != "" {
+			return RuntimeConfig{}, errors.New("cannot combine --memory with explicit --database-url")
+		}
+		if in.FlagStorageModeSet && storageMode != "" && storageMode != StorageModeMemory {
+			return RuntimeConfig{}, fmt.Errorf("cannot combine --memory with --storage-mode=%s", storageMode)
+		}
+		storageMode = StorageModeMemory
+	}
+	if storageMode == "" {
+		storageMode = StorageModeDirectPG
+	}
+	if storageMode == StorageModeHostDB && in.FlagDatabaseURLSet && strings.TrimSpace(in.FlagDatabaseURL) != "" {
+		return RuntimeConfig{}, errors.New("cannot combine --storage-mode=host-db with explicit --database-url")
 	}
 
 	var (
@@ -264,9 +327,11 @@ func ResolveRuntime(in ResolveRuntimeInput) (RuntimeConfig, error) {
 		useMemoryStore bool
 	)
 	switch {
-	case in.FlagMemory:
+	case storageMode == StorageModeMemory:
 		useMemoryStore = true
 		dbSource = "memory"
+	case storageMode == StorageModeHostDB:
+		dbSource = string(StorageModeHostDB)
 	case in.FlagDatabaseURLSet && strings.TrimSpace(in.FlagDatabaseURL) != "":
 		dbURL = strings.TrimSpace(in.FlagDatabaseURL)
 		dbSource = "flag"
@@ -282,7 +347,7 @@ func ResolveRuntime(in ResolveRuntimeInput) (RuntimeConfig, error) {
 	case in.AllowEmptyDSN:
 		// Preview mode before flag.Parse().
 	default:
-		return RuntimeConfig{}, errors.New("database DSN is required: set FDBASE_APP_SCHEMA_DSN (L2-02), FDBASE_PLUGIN_DATABASE_URL (Tier-2), DATABASE_URL (container), or --database-url; pass --memory explicitly for ephemeral in-memory mode")
+		return RuntimeConfig{}, errors.New("database DSN is required: set FDBASE_APP_SCHEMA_DSN (L2-02), FDBASE_PLUGIN_DATABASE_URL (Tier-2), DATABASE_URL (container), or --database-url; pass --storage-mode=host-db for Wire v2 AppPlanePool or --memory explicitly for ephemeral in-memory mode")
 	}
 
 	hb := in.Heartbeat
@@ -304,6 +369,7 @@ func ResolveRuntime(in ResolveRuntimeInput) (RuntimeConfig, error) {
 		SocketPath:        socketPath,
 		Token:             tok,
 		HeartbeatInterval: hb,
+		StorageMode:       storageMode,
 		DatabaseURL:       dbURL,
 		DatabaseSource:    dbSource,
 		UseMemoryStore:    useMemoryStore,

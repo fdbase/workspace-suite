@@ -10,7 +10,7 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
-// ToneIRDocument models a canonical L1 `tone.blocks/v1` declarative UI document
+// ToneIRDocument models a canonical L1 `tone.blocks/v1` or `tone.blocks/v2` declarative UI document
 // validated by extsdk.ValidateToneIRDocument and rendered natively on iOS/Android.
 type ToneIRDocument struct {
 	SchemaVersion string       `json:"schema_version"`
@@ -19,20 +19,22 @@ type ToneIRDocument struct {
 	Root          *ToneIRBlock `json:"root,omitempty"`
 }
 
-// ToneIRBlock models a single node in a `tone.blocks/v1` block tree.
+// ToneIRBlock models a single node in a `tone.blocks/v1` or `tone.blocks/v2` block tree.
 type ToneIRBlock struct {
-	ID          string           `json:"id"`
-	Type        string           `json:"type"`
-	Title       string           `json:"title,omitempty"`
-	Description string           `json:"description,omitempty"`
-	Binding     map[string]any   `json:"binding,omitempty"`
-	Items       []map[string]any `json:"items,omitempty"`
-	Columns     []ToneIRColumn   `json:"columns,omitempty"`
-	Rows        [][]any          `json:"rows,omitempty"`
-	Chart       *ToneIRChart     `json:"chart,omitempty"`
-	Action      map[string]any   `json:"action,omitempty"`
-	Props       map[string]any   `json:"props,omitempty"`
-	Children    []*ToneIRBlock   `json:"children,omitempty"`
+	ID           string                   `json:"id"`
+	Type         string                   `json:"type"`
+	Title        string                   `json:"title,omitempty"`
+	Description  string                   `json:"description,omitempty"`
+	Binding      map[string]any           `json:"binding,omitempty"`
+	DataQuery    *extsdk.ToneDataQuery    `json:"data_query,omitempty"`
+	ActionSubmit *extsdk.ToneActionSubmit `json:"action_submit,omitempty"`
+	Items        []map[string]any         `json:"items,omitempty"`
+	Columns      []ToneIRColumn           `json:"columns,omitempty"`
+	Rows         [][]any                  `json:"rows,omitempty"`
+	Chart        *ToneIRChart             `json:"chart,omitempty"`
+	Action       map[string]any           `json:"action,omitempty"`
+	Props        map[string]any           `json:"props,omitempty"`
+	Children     []*ToneIRBlock           `json:"children,omitempty"`
 }
 
 // ToneIRColumn declares a column in a DataGridBlock or lane in a KanbanBlock.
@@ -124,7 +126,19 @@ func IsMobileRoute(slug, rawPath, leaf string) bool {
 	return false
 }
 
-// ToneIRResponse wraps a `tone.blocks/v1` document as a JSON HTTPInvokeResult.
+// ResolveToneIRSchemaVersion inspects the `?schema=` query parameter and returns
+// `tone.blocks/v2` when v2 is explicitly requested (`v2`, `2`, `tone.blocks/v2`),
+// preserving `tone.blocks/v1` as the backwards-compatible default.
+func ResolveToneIRSchemaVersion(rawQuery string) string {
+	switch strings.ToLower(strings.TrimSpace(ParseQueryParam(rawQuery, "schema"))) {
+	case "v2", "2", extsdk.ToneBlocksSchemaVersionV2:
+		return extsdk.ToneBlocksSchemaVersionV2
+	default:
+		return extsdk.ToneBlocksSchemaVersionV1
+	}
+}
+
+// ToneIRResponse wraps a `tone.blocks/v1` or `tone.blocks/v2` document as a JSON HTTPInvokeResult.
 func ToneIRResponse(doc ToneIRDocument) wireclient.HTTPInvokeResult {
 	if doc.SchemaVersion == "" {
 		doc.SchemaVersion = extsdk.ToneBlocksSchemaVersionV1

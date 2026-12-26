@@ -93,21 +93,21 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Store = NewMemoryStore()
 	}
 	hostAPI := strings.TrimSpace(cfg.HostAPIURL)
+	hasExplicitHostAPI := hostAPI != "" && hostAPI != DefaultHostAPIURL
 	if hostAPI == "" {
 		hostAPI = DefaultHostAPIURL
 	}
 	if _, err := suitekit.ValidateHTTPServiceURL(hostAPI, "host_api_url"); err != nil {
 		return nil, err
 	}
-	hc := cfg.HeadlessClient
-	if hc == nil {
-		tok := strings.TrimSpace(cfg.HostAPIToken)
-		if tok == "" {
-			tok = strings.TrimSpace(cfg.Token)
-		}
-		hc = &HTTPHeadlessRunClient{
+	var fallbackHC HeadlessRunClient
+	if cfg.HeadlessClient != nil {
+		fallbackHC = cfg.HeadlessClient
+	} else if strings.TrimSpace(cfg.HostAPIToken) != "" || hasExplicitHostAPI {
+		// Explicit legacy HTTP fallback only; NEVER reuse ext:manage:* cfg.Token as an HTTP Bearer credential.
+		fallbackHC = &HTTPHeadlessRunClient{
 			BaseURL: hostAPI,
-			Token:   tok,
+			Token:   strings.TrimSpace(cfg.HostAPIToken),
 		}
 	}
 
@@ -117,7 +117,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg:            cfg,
 		manifest:       mCopy,
 		store:          cfg.Store,
-		headlessClient: hc,
+		headlessClient: cfg.HeadlessClient,
 		hub:            NewEventHub(),
 		rooms:          newRoomTracker(),
 	}
@@ -163,6 +163,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		HandleResource([]string{"ext:" + cfg.Slug}, p.ResolveResource).
 		HandleEvent(p.HandleEvent).
 		HandleHTTP(p.HandleHTTP)
+
+	if p.headlessClient == nil {
+		p.headlessClient = NewWireHeadlessRunClient(p.client, cfg.Token, fallbackHC)
+	}
 
 	return p, nil
 }
@@ -291,6 +295,10 @@ func (p *Plugin) TriggerAgentRun(ctx context.Context, principal extsdk.Principal
 	}
 
 	scope := BuildEffectiveVisibilityScope(conv, principal)
+	ontPrincipal := principal
+	if scope.ConversationVisibility == "space" {
+		ontPrincipal = extsdk.DerivePublicChannelPrincipal(principal, conv.SpaceSlug, nil)
+	}
 	runResp, err := p.headlessClient.StartRun(ctx, HeadlessRunRequest{
 		SpaceID:                conv.SpaceID,
 		SpaceSlug:              conv.SpaceSlug,
@@ -306,6 +314,7 @@ func (p *Plugin) TriggerAgentRun(ctx context.Context, principal extsdk.Principal
 		ConversationVisibility: scope.ConversationVisibility,
 		EffectivePrincipals:    scope.EffectivePrincipals,
 		GuardPolicy:            scope.GuardPolicy,
+		OntologyQuery:          extractOntologyQueryFromPrompt(prompt, conv.SpaceID, conv.SpaceSlug, ontPrincipal),
 	})
 	if err != nil {
 		return nil, err
@@ -345,6 +354,31 @@ func (p *Plugin) TriggerAgentRun(ctx context.Context, principal extsdk.Principal
 		Scope:   scope,
 		Message: msg,
 	}, nil
+}
+
+// QueryHostOntology invokes host `host.ontology.query` over Wire v2 with strict principal
+// and space read authorization (never trusting client-supplied principal fields).
+func (p *Plugin) QueryHostOntology(ctx context.Context, principal extsdk.Principal, req extsdk.OntologyQueryRequest) (*extsdk.OntologyQueryResponse, error) {
+	if err := requireAuthenticated(principal); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.SpaceSlug) == "" && strings.TrimSpace(req.SpaceID) == "" {
+		req.SpaceSlug = strings.TrimSpace(principal.SpaceSlug)
+	}
+	if err := authorizeSpace(principal, req.SpaceID, req.SpaceSlug, false); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.ResourceType) == "" {
+		req.ResourceType = req.ObjectType
+	}
+	req.Principal = principal
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if p.client == nil {
+		return nil, wireclient.ErrNotConnected
+	}
+	return p.client.HostOntologyQuery(ctx, req)
 }
 
 // ToolSpecs returns unified Agent + MCP tools exposed by workspace-hub-chat.
@@ -995,6 +1029,22 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 			Limit:      limit,
 		})
 		if err != nil {
+			return mapHubErr(err), nil
+		}
+		return wireclient.JSONResponse(http.StatusOK, res), nil
+	}
+
+	// --- Host Ontology Query over Wire v2 (`host.ontology.query`) ---
+	if len(segs) == 2 && segs[0] == "ontology" && segs[1] == "query" && method == http.MethodPost {
+		var in extsdk.OntologyQueryRequest
+		if err := json.Unmarshal(req.Body, &in); err != nil {
+			return suitekit.HTTPError(http.StatusBadRequest, "invalid_json", err.Error()), nil
+		}
+		res, err := p.QueryHostOntology(ctx, req.Principal, in)
+		if err != nil {
+			if errors.Is(err, wireclient.ErrNotConnected) {
+				return suitekit.HTTPError(http.StatusServiceUnavailable, "wire_not_connected", err.Error()), nil
+			}
 			return mapHubErr(err), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, res), nil

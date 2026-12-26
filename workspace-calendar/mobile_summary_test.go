@@ -208,4 +208,34 @@ func TestCalendarMobileSummaryAuthEmptyAndRBAC(t *testing.T) {
 	if doc["schema_version"] != extsdk.ToneBlocksSchemaVersionV1 {
 		t.Fatalf("unexpected schema_version: %v", doc["schema_version"])
 	}
+	if strings.Contains(bodyStr, `"data_query"`) || strings.Contains(bodyStr, `"action_submit"`) {
+		t.Fatalf("default v1 response must not emit v2 bindings: %s", bodyStr)
+	}
+
+	// 7. Tone IR v2 (?schema=v2) returns tone.blocks/v2 with declarative data_query + action_submit validated by extsdk.
+	v2Res, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodGet,
+		Path:      "/mobile/summary",
+		Query:     "schema=v2&space_slug=eng&timezone=UTC",
+		Principal: alice,
+	})
+	if err != nil || v2Res.StatusCode != http.StatusOK {
+		t.Fatalf("HandleHTTP v2 summary failed: status=%d err=%v body=%s", v2Res.StatusCode, err, string(v2Res.Body))
+	}
+	if _, err := extsdk.ValidateToneIRDocument(v2Res.Body); err != nil {
+		t.Fatalf("Tone IR v2 document invalid: %v\nbody=%s", err, string(v2Res.Body))
+	}
+	var docV2 map[string]any
+	if err := json.Unmarshal(v2Res.Body, &docV2); err != nil {
+		t.Fatalf("unmarshal v2: %v", err)
+	}
+	if docV2["schema_version"] != extsdk.ToneBlocksSchemaVersionV2 {
+		t.Fatalf("expected tone.blocks/v2, got %v", docV2["schema_version"])
+	}
+	v2Str := string(v2Res.Body)
+	for _, want := range []string{`"data_query"`, `"action_submit"`, `"/api/v1/ext/routes/workspace-calendar/events"`} {
+		if !strings.Contains(v2Str, want) {
+			t.Fatalf("expected Tone IR v2 to contain %s, got %s", want, v2Str)
+		}
+	}
 }

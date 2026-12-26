@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 	"github.com/fdbase/workspace-suite/pkg/suitekit"
 )
 
@@ -89,32 +92,13 @@ func (e *OpenAICompatibleLLMEnhancer) Enhance(ctx context.Context, req EnhanceRe
 	if e == nil {
 		return nil, nil
 	}
-	sysPrompt := "You are an expert meeting notes synthesizer. Return strict JSON with keys: enhanced_md (string), summary ({overview, key_points, decisions, risks, speakers}), chapters ([{title, summary, start_ms, end_ms}]), keywords ([{term, count}]), action_items ([{title, owner, due_date, priority, timestamp}])."
-	var userSB strings.Builder
-	fmt.Fprintf(&userSB, "Meeting Title: %s\nTemplate: %s\n", req.Meeting.Title, req.TemplateKey)
-	if req.Template != nil && strings.TrimSpace(req.Template.PromptTemplate) != "" {
-		fmt.Fprintf(&userSB, "Custom Template Prompt:\n%s\n\n", req.Template.PromptTemplate)
-	}
-	if strings.TrimSpace(req.Meeting.UserNotesMD) != "" {
-		fmt.Fprintf(&userSB, "User Handwritten Anchors:\n%s\n\n", req.Meeting.UserNotesMD)
-	}
-	if strings.TrimSpace(req.Meeting.TranscriptMD) != "" {
-		fmt.Fprintf(&userSB, "Transcript:\n%s\n\n", clipRunesSimple(req.Meeting.TranscriptMD, 24000))
-	}
-	if req.IncludeAttachments && len(req.Attachments) > 0 {
-		userSB.WriteString("Attachments:\n")
-		for _, a := range req.Attachments {
-			if strings.TrimSpace(a.ExtractedText) != "" {
-				fmt.Fprintf(&userSB, "- %s: %s\n", a.Filename, clipRunesSimple(a.ExtractedText, 2000))
-			}
-		}
-	}
+	sysPrompt, userPrompt := buildEnhancePrompts(req)
 
 	payload, err := json.Marshal(map[string]any{
 		"model": e.model,
 		"messages": []map[string]string{
 			{"role": "system", "content": sysPrompt},
-			{"role": "user", "content": userSB.String()},
+			{"role": "user", "content": userPrompt},
 		},
 		"temperature": 0.2,
 	})
@@ -153,7 +137,89 @@ func (e *OpenAICompatibleLLMEnhancer) Enhance(ctx context.Context, req EnhanceRe
 	if err := json.Unmarshal(raw, &chatResp); err != nil || len(chatResp.Choices) == 0 {
 		return nil, fmt.Errorf("invalid LLM response")
 	}
-	content := strings.TrimSpace(chatResp.Choices[0].Message.Content)
+	return parseEnhanceLLMContent(chatResp.Choices[0].Message.Content, req.TemplateKey)
+}
+
+// WireLLMEnhancer routes meeting note synthesis through Wire v2 `host.llm.invoke` when a live
+// Wire host is attached, keeping legacy direct LLMAPIKey endpoints strictly as an optional fallback.
+type WireLLMEnhancer struct {
+	wire      *wireclient.Client
+	runToken  string
+	modelHint string
+	fallback  Enhancer
+}
+
+var _ Enhancer = (*WireLLMEnhancer)(nil)
+
+// NewWireLLMEnhancer builds a Wire v2 host.llm.invoke enhancer with an optional explicit fallback.
+func NewWireLLMEnhancer(wire *wireclient.Client, runToken, modelHint string, fallback Enhancer) *WireLLMEnhancer {
+	return &WireLLMEnhancer{
+		wire:      wire,
+		runToken:  strings.TrimSpace(runToken),
+		modelHint: strings.TrimSpace(modelHint),
+		fallback:  fallback,
+	}
+}
+
+// Enhance invokes `host.llm.invoke` over Wire v2 when connected, falling back to an optional
+// explicit OpenAI-compatible enhancer only when the Wire session is not attached.
+func (e *WireLLMEnhancer) Enhance(ctx context.Context, req EnhanceRequest) (*EnhanceOutput, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if e.wire != nil {
+		sysPrompt, userPrompt := buildEnhancePrompts(req)
+		temp := 0.2
+		res, err := e.wire.HostLLMInvoke(ctx, extsdk.WireHostLLMInvokeParams{
+			RunToken:  e.runToken,
+			ModelHint: e.modelHint,
+			Messages: []extsdk.WireHostLLMMessage{
+				{Role: "system", Content: sysPrompt},
+				{Role: "user", Content: userPrompt},
+			},
+			JSONMode:    true,
+			Temperature: &temp,
+		})
+		if err == nil {
+			return parseEnhanceLLMContent(res.Content, req.TemplateKey)
+		}
+		if errors.Is(err, wireclient.ErrNotConnected) && e.fallback != nil {
+			return e.fallback.Enhance(ctx, req)
+		}
+		return nil, fmt.Errorf("wire host.llm.invoke: %w", err)
+	}
+	if e.fallback != nil {
+		return e.fallback.Enhance(ctx, req)
+	}
+	return nil, wireclient.ErrNotConnected
+}
+
+func buildEnhancePrompts(req EnhanceRequest) (string, string) {
+	sysPrompt := "You are an expert meeting notes synthesizer. Return strict JSON with keys: enhanced_md (string), summary ({overview, key_points, decisions, risks, speakers}), chapters ([{title, summary, start_ms, end_ms}]), keywords ([{term, count}]), action_items ([{title, owner, due_date, priority, timestamp}])."
+	var userSB strings.Builder
+	fmt.Fprintf(&userSB, "Meeting Title: %s\nTemplate: %s\n", req.Meeting.Title, req.TemplateKey)
+	if req.Template != nil && strings.TrimSpace(req.Template.PromptTemplate) != "" {
+		fmt.Fprintf(&userSB, "Custom Template Prompt:\n%s\n\n", req.Template.PromptTemplate)
+	}
+	if strings.TrimSpace(req.Meeting.UserNotesMD) != "" {
+		fmt.Fprintf(&userSB, "User Handwritten Anchors:\n%s\n\n", req.Meeting.UserNotesMD)
+	}
+	if strings.TrimSpace(req.Meeting.TranscriptMD) != "" {
+		fmt.Fprintf(&userSB, "Transcript:\n%s\n\n", clipRunesSimple(req.Meeting.TranscriptMD, 24000))
+	}
+	if req.IncludeAttachments && len(req.Attachments) > 0 {
+		userSB.WriteString("Attachments:\n")
+		for _, a := range req.Attachments {
+			if strings.TrimSpace(a.ExtractedText) != "" {
+				fmt.Fprintf(&userSB, "- %s: %s\n", a.Filename, clipRunesSimple(a.ExtractedText, 2000))
+			}
+		}
+	}
+	return sysPrompt, userSB.String()
+}
+
+func parseEnhanceLLMContent(rawContent, templateKey string) (*EnhanceOutput, error) {
+	content := strings.TrimSpace(rawContent)
 	if content == "" {
 		return nil, fmt.Errorf("empty LLM content")
 	}
@@ -170,7 +236,7 @@ func (e *OpenAICompatibleLLMEnhancer) Enhance(ctx context.Context, req EnhanceRe
 	// If LLM returned clean markdown instead of JSON, still use it and merge with deterministic baseline.
 	return &EnhanceOutput{
 		EnhancedMD:  content,
-		TemplateKey: req.TemplateKey,
+		TemplateKey: templateKey,
 		UsedLLM:     true,
 	}, nil
 }
