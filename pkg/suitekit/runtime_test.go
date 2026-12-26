@@ -160,6 +160,73 @@ func TestResolveRuntimeDatabaseFallbackAndFailFast(t *testing.T) {
 	}
 }
 
+func TestResolveRuntimeStorageModeHostDB(t *testing.T) {
+	// 1. FDBASE_APP_STORAGE_MODE=host-db requires zero DATABASE_URL and ignores ambient DATABASE_URL.
+	envHostDB := map[string]string{
+		EnvAppStorageMode: "host-db",
+		EnvDatabaseURL:    "postgres://should_be_ignored@pg:5432/fdbase",
+		EnvWireSocket:     "/var/run/fdbase/wire.sock",
+		EnvPluginToken:    "tok-hostdb",
+	}
+	cfg, err := ResolveRuntime(ResolveRuntimeInput{
+		DefaultTransport: string(extsdk.TransportUnixSocket),
+		Getenv:           func(k string) string { return envHostDB[k] },
+	})
+	if err != nil {
+		t.Fatalf("resolve host-db env: %v", err)
+	}
+	if cfg.StorageMode != StorageModeHostDB || !cfg.IsHostDB() {
+		t.Fatalf("expected StorageModeHostDB, got %+v", cfg)
+	}
+	if cfg.DatabaseURL != "" || cfg.DatabaseSource != "host-db" || cfg.UseMemoryStore {
+		t.Fatalf("expected zero raw DSN in host-db mode, got %+v", cfg)
+	}
+
+	// 2. CLI --storage-mode=host-db via RegisterRuntimeFlags.
+	fs := flag.NewFlagSet("hostdb-flag", flag.ContinueOnError)
+	lookupEmpty := func(string) string { return "" }
+	rf := registerRuntimeFlagsWithEnv(fs, string(extsdk.TransportUnixSocket), "app_workspace_calendar", lookupEmpty)
+	if err := fs.Parse([]string{"-storage-mode", "host-db", "-socket", "/tmp/w.sock"}); err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	flagCfg, err := rf.resolveWithEnv(lookupEmpty)
+	if err != nil {
+		t.Fatalf("resolve flag host-db: %v", err)
+	}
+	if !flagCfg.IsHostDB() || flagCfg.DatabaseSource != "host-db" || flagCfg.SocketPath != "/tmp/w.sock" {
+		t.Fatalf("unexpected host-db flag config: %+v", flagCfg)
+	}
+
+	// 3. Reject conflicting --memory + --storage-mode=host-db and --database-url + --storage-mode=host-db.
+	if _, err := ResolveRuntime(ResolveRuntimeInput{
+		FlagMemory:         true,
+		FlagMemorySet:      true,
+		FlagStorageMode:    "host-db",
+		FlagStorageModeSet: true,
+		Getenv:             lookupEmpty,
+	}); err == nil {
+		t.Fatal("expected error when combining --memory with --storage-mode=host-db")
+	}
+	if _, err := ResolveRuntime(ResolveRuntimeInput{
+		FlagStorageMode:    "host-db",
+		FlagStorageModeSet: true,
+		FlagDatabaseURL:    "postgres://x@localhost/db",
+		FlagDatabaseURLSet: true,
+		Getenv:             lookupEmpty,
+	}); err == nil {
+		t.Fatal("expected error when combining --storage-mode=host-db with explicit --database-url")
+	}
+
+	// 4. Reject unknown storage mode fail-closed.
+	if _, err := ResolveRuntime(ResolveRuntimeInput{
+		FlagStorageMode:    "sqlite-hack",
+		FlagStorageModeSet: true,
+		Getenv:             lookupEmpty,
+	}); err == nil {
+		t.Fatal("expected unknown storage mode to fail closed")
+	}
+}
+
 func TestResolveRuntimeTransportInferenceAndManifestValidation(t *testing.T) {
 	// Bare socket path in FDBASE_WIRE_ENDPOINT infers unix_socket and clears invalid non-URI manifest endpoint
 	cfg, err := ResolveRuntime(ResolveRuntimeInput{

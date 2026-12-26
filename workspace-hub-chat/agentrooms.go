@@ -678,6 +678,10 @@ func (p *Plugin) RunRoomTurn(ctx context.Context, principal extsdk.Principal, co
 			return RoomAgentOutput{}, ErrRoomStopped
 		}
 		prompt := buildOrchestrationStepPrompt(plan.Mode, step.Round, step.StepRole, ag, req.Content, priorOutputs)
+		ontPrincipal := principal
+		if scope.ConversationVisibility == "space" {
+			ontPrincipal = extsdk.DerivePublicChannelPrincipal(principal, conv.SpaceSlug, nil)
+		}
 		runResp, runErr := p.headlessClient.StartRun(runCtx, HeadlessRunRequest{
 			SpaceID:                conv.SpaceID,
 			SpaceSlug:              conv.SpaceSlug,
@@ -695,6 +699,7 @@ func (p *Plugin) RunRoomTurn(ctx context.Context, principal extsdk.Principal, co
 			ConversationVisibility: scope.ConversationVisibility,
 			EffectivePrincipals:    scope.EffectivePrincipals,
 			GuardPolicy:            scope.GuardPolicy,
+			OntologyQuery:          extractOntologyQueryFromPrompt(req.Content, conv.SpaceID, conv.SpaceSlug, ontPrincipal),
 		})
 		if runErr != nil {
 			if rec.stopped.Load() || errors.Is(runErr, context.Canceled) {

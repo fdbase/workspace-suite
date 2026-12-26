@@ -87,25 +87,43 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 		}
 	}
 
-	children := []*suitekit.ToneIRBlock{
-		{
-			ID:    "projects_metrics",
-			Type:  "MetricStrip",
-			Title: "协作项目概览",
-			Binding: map[string]any{
-				"metrics": []map[string]any{
-					{"field_key": "fld_active_projects", "aggregate": "count", "label": "活跃项目"},
-					{"field_key": "fld_total_projects", "aggregate": "count", "label": "可见项目"},
-					{"field_key": "fld_pending_memories", "aggregate": "sum", "label": "待审记忆"},
-				},
-			},
-			Items: []map[string]any{
-				{"field_key": "fld_active_projects", "label": "活跃项目", "value": strconv.Itoa(activeCount)},
-				{"field_key": "fld_total_projects", "label": "可见项目", "value": strconv.Itoa(len(visible))},
-				{"field_key": "fld_pending_memories", "label": "待审记忆", "value": strconv.Itoa(pendingMemories)},
+	schemaVersion := suitekit.ResolveToneIRSchemaVersion(req.Query)
+	isV2 := schemaVersion == extsdk.ToneBlocksSchemaVersionV2
+	safeSpaceSlug := suitekit.SanitizeToneIRText(spaceSlug, 64)
+	routeBase := fmt.Sprintf("/api/v1/ext/routes/%s", p.cfg.Slug)
+
+	metricsBlock := &suitekit.ToneIRBlock{
+		ID:    "projects_metrics",
+		Type:  "MetricStrip",
+		Title: "协作项目概览",
+		Binding: map[string]any{
+			"metrics": []map[string]any{
+				{"field_key": "fld_active_projects", "aggregate": "count", "label": "活跃项目"},
+				{"field_key": "fld_total_projects", "aggregate": "count", "label": "可见项目"},
+				{"field_key": "fld_pending_memories", "aggregate": "sum", "label": "待审记忆"},
 			},
 		},
+		Items: []map[string]any{
+			{"field_key": "fld_active_projects", "label": "活跃项目", "value": strconv.Itoa(activeCount)},
+			{"field_key": "fld_total_projects", "label": "可见项目", "value": strconv.Itoa(len(visible))},
+			{"field_key": "fld_pending_memories", "label": "待审记忆", "value": strconv.Itoa(pendingMemories)},
+		},
 	}
+	if isV2 {
+		metricsBlock.DataQuery = &extsdk.ToneDataQuery{
+			Source: routeBase + "/mobile/summary",
+			Method: "GET",
+			Params: map[string]any{
+				"schema":     "v2",
+				"space_slug": safeSpaceSlug,
+			},
+			FieldKeys:      []string{"fld_active_projects", "fld_total_projects", "fld_pending_memories"},
+			RefreshSeconds: 60,
+			CacheKey:       "workspace_projects_summary",
+		}
+	}
+
+	children := []*suitekit.ToneIRBlock{metricsBlock}
 
 	if len(visible) == 0 {
 		children = append(children, &suitekit.ToneIRBlock{
@@ -139,7 +157,7 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 				memSummary,
 			})
 		}
-		children = append(children, &suitekit.ToneIRBlock{
+		gridBlock := &suitekit.ToneIRBlock{
 			ID:    "projects_active_grid",
 			Type:  "DataGridBlock",
 			Title: "活跃项目进度",
@@ -153,25 +171,50 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 				{FieldKey: "fld_memory_summary", Label: "受控记忆"},
 			},
 			Rows: rows,
-		})
+		}
+		if isV2 {
+			gridBlock.DataQuery = &extsdk.ToneDataQuery{
+				Source: routeBase + "/projects",
+				Method: "GET",
+				Params: map[string]any{
+					"space_slug": safeSpaceSlug,
+				},
+				FieldKeys:      []string{"fld_project_name", "fld_project_status", "fld_project_visibility", "fld_memory_summary"},
+				RefreshSeconds: 60,
+				CacheKey:       "workspace_projects_list",
+			}
+		}
+		children = append(children, gridBlock)
 	}
 
-	refreshTarget := fmt.Sprintf("/api/v1/ext/routes/%s/mobile/summary", p.cfg.Slug)
-	children = append(children, &suitekit.ToneIRBlock{
+	refreshTarget := routeBase + "/mobile/summary"
+	actionBlock := &suitekit.ToneIRBlock{
 		ID:    "projects_refresh_action",
 		Type:  "RunAgentButton",
 		Title: "刷新项目摘要",
 		Action: map[string]any{
 			"target": refreshTarget,
 			"params": map[string]any{
-				"space_slug": suitekit.SanitizeToneIRText(spaceSlug, 64),
+				"space_slug": safeSpaceSlug,
 			},
 		},
-	})
+	}
+	if isV2 {
+		actionBlock.ActionSubmit = &extsdk.ToneActionSubmit{
+			Target:        routeBase + "/projects",
+			Method:        "POST",
+			PayloadFields: []string{"fld_project_name", "fld_project_status"},
+			StaticPayload: map[string]any{
+				"space_slug": safeSpaceSlug,
+			},
+			RefreshQueries: []string{"workspace_projects_summary", "workspace_projects_list"},
+		}
+	}
+	children = append(children, actionBlock)
 
 	desc := "展示当前权限范围内活跃协作项目、受控项目记忆与待审状态。"
 	return suitekit.ToneIRResponse(suitekit.ToneIRDocument{
-		SchemaVersion: extsdk.ToneBlocksSchemaVersionV1,
+		SchemaVersion: schemaVersion,
 		Title:         "协作项目",
 		Description:   desc,
 		Root: &suitekit.ToneIRBlock{

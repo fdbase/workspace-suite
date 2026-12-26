@@ -83,30 +83,51 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 		}
 	}
 
+	schemaVersion := suitekit.ResolveToneIRSchemaVersion(req.Query)
+	isV2 := schemaVersion == extsdk.ToneBlocksSchemaVersionV2
+
 	calNameByID := make(map[string]string, len(cals))
 	for _, c := range cals {
 		calNameByID[c.ID] = suitekit.SanitizeToneIRText(c.Name, 48)
 	}
 
-	children := []*suitekit.ToneIRBlock{
-		{
-			ID:    "calendar_metrics",
-			Type:  "MetricStrip",
-			Title: "日程概览",
-			Binding: map[string]any{
-				"metrics": []map[string]any{
-					{"field_key": "fld_today_events", "aggregate": "count", "label": "今日日程"},
-					{"field_key": "fld_upcoming_events", "aggregate": "count", "label": "未来 7 天"},
-					{"field_key": "fld_calendar_count", "aggregate": "count", "label": "可见日历"},
-				},
-			},
-			Items: []map[string]any{
-				{"field_key": "fld_today_events", "label": "今日日程", "value": strconv.Itoa(todayCount)},
-				{"field_key": "fld_upcoming_events", "label": "未来 7 天", "value": strconv.Itoa(len(occs))},
-				{"field_key": "fld_calendar_count", "label": "可见日历", "value": strconv.Itoa(len(cals))},
+	safeSpaceSlug := suitekit.SanitizeToneIRText(spaceSlug, 64)
+	safeTZ := suitekit.SanitizeToneIRText(tzName, 64)
+	routeBase := fmt.Sprintf("/api/v1/ext/routes/%s", p.cfg.Slug)
+
+	metricsBlock := &suitekit.ToneIRBlock{
+		ID:    "calendar_metrics",
+		Type:  "MetricStrip",
+		Title: "日程概览",
+		Binding: map[string]any{
+			"metrics": []map[string]any{
+				{"field_key": "fld_today_events", "aggregate": "count", "label": "今日日程"},
+				{"field_key": "fld_upcoming_events", "aggregate": "count", "label": "未来 7 天"},
+				{"field_key": "fld_calendar_count", "aggregate": "count", "label": "可见日历"},
 			},
 		},
+		Items: []map[string]any{
+			{"field_key": "fld_today_events", "label": "今日日程", "value": strconv.Itoa(todayCount)},
+			{"field_key": "fld_upcoming_events", "label": "未来 7 天", "value": strconv.Itoa(len(occs))},
+			{"field_key": "fld_calendar_count", "label": "可见日历", "value": strconv.Itoa(len(cals))},
+		},
 	}
+	if isV2 {
+		metricsBlock.DataQuery = &extsdk.ToneDataQuery{
+			Source: routeBase + "/mobile/summary",
+			Method: "GET",
+			Params: map[string]any{
+				"schema":     "v2",
+				"space_slug": safeSpaceSlug,
+				"timezone":   safeTZ,
+			},
+			FieldKeys:      []string{"fld_today_events", "fld_upcoming_events", "fld_calendar_count"},
+			RefreshSeconds: 60,
+			CacheKey:       "workspace_calendar_summary",
+		}
+	}
+
+	children := []*suitekit.ToneIRBlock{metricsBlock}
 
 	if len(occs) == 0 {
 		children = append(children, &suitekit.ToneIRBlock{
@@ -115,7 +136,7 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 			Title: "未来 7 天暂无日程安排",
 			Items: []map[string]any{
 				{"field_key": "fld_empty_hint", "label": "当前状态", "value": "所选空间内近期没有待参加的日程事件"},
-				{"field_key": "fld_timezone", "label": "当前时区", "value": suitekit.SanitizeToneIRText(tzName, 64)},
+				{"field_key": "fld_timezone", "label": "当前时区", "value": safeTZ},
 				{"field_key": "fld_desktop_tip", "label": "完整操作", "value": "可在 Web 端或桌面端创建日程、管理循环事件与导出 ICS"},
 			},
 		})
@@ -142,7 +163,7 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 			statusLabel := translateCalendarStatus(occ.Status)
 			rows = append(rows, []any{title, timeLabel, locText, statusLabel})
 		}
-		children = append(children, &suitekit.ToneIRBlock{
+		gridBlock := &suitekit.ToneIRBlock{
 			ID:    "calendar_upcoming_grid",
 			Type:  "DataGridBlock",
 			Title: "今日与近期日程",
@@ -156,26 +177,53 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 				{FieldKey: "fld_event_status", Label: "状态"},
 			},
 			Rows: rows,
-		})
+		}
+		if isV2 {
+			gridBlock.DataQuery = &extsdk.ToneDataQuery{
+				Source: routeBase + "/events",
+				Method: "GET",
+				Params: map[string]any{
+					"space_slug": safeSpaceSlug,
+					"timezone":   safeTZ,
+				},
+				FieldKeys:      []string{"fld_event_title", "fld_event_time", "fld_event_location", "fld_event_status"},
+				RefreshSeconds: 60,
+				CacheKey:       "workspace_calendar_events",
+			}
+		}
+		children = append(children, gridBlock)
 	}
 
-	refreshTarget := fmt.Sprintf("/api/v1/ext/routes/%s/mobile/summary", p.cfg.Slug)
-	children = append(children, &suitekit.ToneIRBlock{
+	refreshTarget := routeBase + "/mobile/summary"
+	actionBlock := &suitekit.ToneIRBlock{
 		ID:    "calendar_refresh_action",
 		Type:  "RunAgentButton",
 		Title: "刷新日程摘要",
 		Action: map[string]any{
 			"target": refreshTarget,
 			"params": map[string]any{
-				"space_slug": suitekit.SanitizeToneIRText(spaceSlug, 64),
-				"timezone":   suitekit.SanitizeToneIRText(tzName, 64),
+				"space_slug": safeSpaceSlug,
+				"timezone":   safeTZ,
 			},
 		},
-	})
+	}
+	if isV2 {
+		actionBlock.ActionSubmit = &extsdk.ToneActionSubmit{
+			Target:        routeBase + "/events",
+			Method:        "POST",
+			PayloadFields: []string{"fld_event_title", "fld_event_time", "fld_event_location"},
+			StaticPayload: map[string]any{
+				"space_slug": safeSpaceSlug,
+				"timezone":   safeTZ,
+			},
+			RefreshQueries: []string{"workspace_calendar_summary", "workspace_calendar_events"},
+		}
+	}
+	children = append(children, actionBlock)
 
-	desc := fmt.Sprintf("展示当前权限范围内今日与未来 7 天日程（时区：%s）。", suitekit.SanitizeToneIRText(tzName, 64))
+	desc := fmt.Sprintf("展示当前权限范围内今日与未来 7 天日程（时区：%s）。", safeTZ)
 	return suitekit.ToneIRResponse(suitekit.ToneIRDocument{
-		SchemaVersion: extsdk.ToneBlocksSchemaVersionV1,
+		SchemaVersion: schemaVersion,
 		Title:         "协作日历",
 		Description:   desc,
 		Root: &suitekit.ToneIRBlock{

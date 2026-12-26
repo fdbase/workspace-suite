@@ -65,25 +65,43 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 		}
 	}
 
-	children := []*suitekit.ToneIRBlock{
-		{
-			ID:    "meetings_metrics",
-			Type:  "MetricStrip",
-			Title: "会议与纪要概览",
-			Binding: map[string]any{
-				"metrics": []map[string]any{
-					{"field_key": "fld_meeting_count", "aggregate": "count", "label": "近期会议"},
-					{"field_key": "fld_pending_notes", "aggregate": "count", "label": "待处理纪要"},
-					{"field_key": "fld_open_actions", "aggregate": "sum", "label": "待办行动项"},
-				},
-			},
-			Items: []map[string]any{
-				{"field_key": "fld_meeting_count", "label": "近期会议", "value": strconv.Itoa(len(readable))},
-				{"field_key": "fld_pending_notes", "label": "待处理纪要", "value": strconv.Itoa(pendingNotes)},
-				{"field_key": "fld_open_actions", "label": "待办行动项", "value": strconv.Itoa(openActions)},
+	schemaVersion := suitekit.ResolveToneIRSchemaVersion(req.Query)
+	isV2 := schemaVersion == extsdk.ToneBlocksSchemaVersionV2
+	safeSpaceSlug := suitekit.SanitizeToneIRText(spaceSlug, 64)
+	routeBase := fmt.Sprintf("/api/v1/ext/routes/%s", p.cfg.Slug)
+
+	metricsBlock := &suitekit.ToneIRBlock{
+		ID:    "meetings_metrics",
+		Type:  "MetricStrip",
+		Title: "会议与纪要概览",
+		Binding: map[string]any{
+			"metrics": []map[string]any{
+				{"field_key": "fld_meeting_count", "aggregate": "count", "label": "近期会议"},
+				{"field_key": "fld_pending_notes", "aggregate": "count", "label": "待处理纪要"},
+				{"field_key": "fld_open_actions", "aggregate": "sum", "label": "待办行动项"},
 			},
 		},
+		Items: []map[string]any{
+			{"field_key": "fld_meeting_count", "label": "近期会议", "value": strconv.Itoa(len(readable))},
+			{"field_key": "fld_pending_notes", "label": "待处理纪要", "value": strconv.Itoa(pendingNotes)},
+			{"field_key": "fld_open_actions", "label": "待办行动项", "value": strconv.Itoa(openActions)},
+		},
 	}
+	if isV2 {
+		metricsBlock.DataQuery = &extsdk.ToneDataQuery{
+			Source: routeBase + "/mobile/summary",
+			Method: "GET",
+			Params: map[string]any{
+				"schema":     "v2",
+				"space_slug": safeSpaceSlug,
+			},
+			FieldKeys:      []string{"fld_meeting_count", "fld_pending_notes", "fld_open_actions"},
+			RefreshSeconds: 60,
+			CacheKey:       "workspace_meetings_summary",
+		}
+	}
+
+	children := []*suitekit.ToneIRBlock{metricsBlock}
 
 	if len(readable) == 0 {
 		children = append(children, &suitekit.ToneIRBlock{
@@ -123,7 +141,7 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 				m.UpdatedAt.UTC().Format("01-02 15:04"),
 			})
 		}
-		children = append(children, &suitekit.ToneIRBlock{
+		gridBlock := &suitekit.ToneIRBlock{
 			ID:    "meetings_recent_grid",
 			Type:  "DataGridBlock",
 			Title: "最近会议与待处理纪要",
@@ -137,25 +155,50 @@ func (p *Plugin) handleHTTPMobileSummary(ctx context.Context, req wireclient.HTT
 				{FieldKey: "fld_meeting_time", Label: "更新时间 (UTC)"},
 			},
 			Rows: rows,
-		})
+		}
+		if isV2 {
+			gridBlock.DataQuery = &extsdk.ToneDataQuery{
+				Source: routeBase + "/meetings",
+				Method: "GET",
+				Params: map[string]any{
+					"space_slug": safeSpaceSlug,
+				},
+				FieldKeys:      []string{"fld_meeting_title", "fld_meeting_status", "fld_open_actions", "fld_meeting_time"},
+				RefreshSeconds: 60,
+				CacheKey:       "workspace_meetings_list",
+			}
+		}
+		children = append(children, gridBlock)
 	}
 
-	refreshTarget := fmt.Sprintf("/api/v1/ext/routes/%s/mobile/summary", p.cfg.Slug)
-	children = append(children, &suitekit.ToneIRBlock{
+	refreshTarget := routeBase + "/mobile/summary"
+	actionBlock := &suitekit.ToneIRBlock{
 		ID:    "meetings_refresh_action",
 		Type:  "RunAgentButton",
 		Title: "刷新会议摘要",
 		Action: map[string]any{
 			"target": refreshTarget,
 			"params": map[string]any{
-				"space_slug": suitekit.SanitizeToneIRText(spaceSlug, 64),
+				"space_slug": safeSpaceSlug,
 			},
 		},
-	})
+	}
+	if isV2 {
+		actionBlock.ActionSubmit = &extsdk.ToneActionSubmit{
+			Target:        routeBase + "/meetings",
+			Method:        "POST",
+			PayloadFields: []string{"fld_meeting_title"},
+			StaticPayload: map[string]any{
+				"space_slug": safeSpaceSlug,
+			},
+			RefreshQueries: []string{"workspace_meetings_summary", "workspace_meetings_list"},
+		}
+	}
+	children = append(children, actionBlock)
 
 	desc := "展示当前权限范围内最近会议、待处理纪要与待办行动项汇总。"
 	return suitekit.ToneIRResponse(suitekit.ToneIRDocument{
-		SchemaVersion: extsdk.ToneBlocksSchemaVersionV1,
+		SchemaVersion: schemaVersion,
 		Title:         "协作会议",
 		Description:   desc,
 		Root: &suitekit.ToneIRBlock{

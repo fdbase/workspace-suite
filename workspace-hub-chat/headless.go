@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 	"github.com/fdbase/workspace-suite/pkg/suitekit"
 )
@@ -34,9 +36,10 @@ type HeadlessRunRequest struct {
 	Wait                   bool     `json:"wait,omitempty"`
 	TimeoutSeconds         int      `json:"timeout_seconds,omitempty"`
 	TriggeredByUserID      string   `json:"triggered_by_user_id,omitempty"`
-	ConversationVisibility string   `json:"conversation_visibility"`
-	EffectivePrincipals    []string `json:"effective_principals"`
-	GuardPolicy            string   `json:"guard_policy"`
+	ConversationVisibility string                       `json:"conversation_visibility"`
+	EffectivePrincipals    []string                     `json:"effective_principals"`
+	GuardPolicy            string                       `json:"guard_policy"`
+	OntologyQuery          *extsdk.OntologyQueryRequest `json:"ontology_query,omitempty"`
 }
 
 // HeadlessRunResponse is returned by fdbased Headless Agent Run API.
@@ -70,12 +73,165 @@ type HeadlessRunClient interface {
 }
 
 // HeadlessRunController is an optional extended interface implemented by HTTPHeadlessRunClient
-// for querying and canceling host `/api/v1/agent/runs/{run_id}` runs.
+// and WireHeadlessRunClient for querying and canceling host `/api/v1/agent/runs/{run_id}` runs.
 type HeadlessRunController interface {
 	HeadlessRunClient
 	GetRun(ctx context.Context, runID string) (*HeadlessRunResponse, error)
 	CancelRun(ctx context.Context, runID, reason string) error
 	ListRuns(ctx context.Context, spaceID, spaceSlug, conversationID string) ([]HeadlessRunSummary, error)
+}
+
+// WireHeadlessRunClient routes workspace-hub-chat LLM & ontology grounding calls through
+// Wire v2 Host-RPCs (`host.llm.invoke` and `host.ontology.query`) when a live Wire client
+// is connected, eliminating reliance on raw HTTP calls reusing `ext:manage:*` plugin tokens.
+// When the Wire client is not connected (e.g. offline/standalone tests), it optionally delegates
+// to an explicit Fallback client configured with a dedicated HostAPIToken.
+type WireHeadlessRunClient struct {
+	Wire     *wireclient.Client
+	RunToken string
+	Fallback HeadlessRunClient
+}
+
+var (
+	_ HeadlessRunClient     = (*WireHeadlessRunClient)(nil)
+	_ HeadlessRunController = (*WireHeadlessRunClient)(nil)
+)
+
+// NewWireHeadlessRunClient constructs a Wire v2-first HeadlessRunClient with optional explicit fallback.
+func NewWireHeadlessRunClient(wire *wireclient.Client, runToken string, fallback HeadlessRunClient) *WireHeadlessRunClient {
+	return &WireHeadlessRunClient{
+		Wire:     wire,
+		RunToken: strings.TrimSpace(runToken),
+		Fallback: fallback,
+	}
+}
+
+// StartRun invokes host `host.llm.invoke` (and optional `host.ontology.query` grounding) over Wire v2.
+func (c *WireHeadlessRunClient) StartRun(ctx context.Context, req HeadlessRunRequest) (*HeadlessRunResponse, error) {
+	if c == nil {
+		return nil, wireclient.ErrNotConnected
+	}
+	if c.Wire != nil {
+		var sysParts []string
+		sysParts = append(sysParts, "You are an FDBase Workspace Hub Chat assistant operating under strict workspace RBAC.")
+		if v := strings.TrimSpace(req.AgentSlug); v != "" {
+			sysParts = append(sysParts, "Agent profile: "+v)
+		}
+		if v := strings.TrimSpace(req.ConversationVisibility); v != "" {
+			sysParts = append(sysParts, "Conversation visibility: "+v)
+		}
+		if v := strings.TrimSpace(req.GuardPolicy); v != "" {
+			sysParts = append(sysParts, "Guard policy: "+v)
+		}
+		if len(req.EffectivePrincipals) > 0 {
+			sysParts = append(sysParts, "Effective principals: "+strings.Join(req.EffectivePrincipals, ","))
+		}
+
+		if req.OntologyQuery != nil {
+			ontRes, ontErr := c.Wire.HostOntologyQuery(ctx, *req.OntologyQuery)
+			if errors.Is(ontErr, wireclient.ErrNotConnected) && c.Fallback != nil {
+				return c.Fallback.StartRun(ctx, req)
+			}
+			if ontErr == nil && ontRes != nil && len(ontRes.Records) > 0 {
+				if rawOnt, mErr := json.Marshal(ontRes.Records); mErr == nil {
+					sysParts = append(sysParts, "Read-only Ontology Grounding Context ("+req.OntologyQuery.Namespace+"/"+req.OntologyQuery.ObjectType+"): "+string(rawOnt))
+				}
+			}
+		}
+
+		modelHint := strings.TrimSpace(req.ModelAlias)
+		if strings.EqualFold(modelHint, "default") {
+			modelHint = ""
+		}
+		llmRes, err := c.Wire.HostLLMInvoke(ctx, extsdk.WireHostLLMInvokeParams{
+			RunToken:  c.RunToken,
+			ModelHint: modelHint,
+			Messages: []extsdk.WireHostLLMMessage{
+				{Role: "system", Content: strings.Join(sysParts, "\n")},
+				{Role: "user", Content: req.Prompt},
+			},
+		})
+		if err == nil {
+			content := strings.TrimSpace(llmRes.Content)
+			return &HeadlessRunResponse{
+				RunID:   suitekit.NewUUID(),
+				Status:  "completed",
+				Summary: content,
+				Output:  content,
+			}, nil
+		}
+		if errors.Is(err, wireclient.ErrNotConnected) && c.Fallback != nil {
+			return c.Fallback.StartRun(ctx, req)
+		}
+		return nil, fmt.Errorf("wire host.llm.invoke: %w", err)
+	}
+	if c.Fallback != nil {
+		return c.Fallback.StartRun(ctx, req)
+	}
+	return nil, wireclient.ErrNotConnected
+}
+
+// GetRun delegates to the optional fallback controller when present.
+func (c *WireHeadlessRunClient) GetRun(ctx context.Context, runID string) (*HeadlessRunResponse, error) {
+	if c != nil {
+		if ctrl, ok := c.Fallback.(HeadlessRunController); ok && ctrl != nil {
+			return ctrl.GetRun(ctx, runID)
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// CancelRun delegates to the optional fallback controller when present.
+func (c *WireHeadlessRunClient) CancelRun(ctx context.Context, runID, reason string) error {
+	if c != nil {
+		if ctrl, ok := c.Fallback.(HeadlessRunController); ok && ctrl != nil {
+			return ctrl.CancelRun(ctx, runID, reason)
+		}
+	}
+	return nil
+}
+
+// ListRuns delegates to the optional fallback controller when present.
+func (c *WireHeadlessRunClient) ListRuns(ctx context.Context, spaceID, spaceSlug, conversationID string) ([]HeadlessRunSummary, error) {
+	if c != nil {
+		if ctrl, ok := c.Fallback.(HeadlessRunController); ok && ctrl != nil {
+			return ctrl.ListRuns(ctx, spaceID, spaceSlug, conversationID)
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// extractOntologyQueryFromPrompt scans prompt text for canonical `ontology://<ns>/<object_type>`
+// references and builds a validated, principal-scoped OntologyQueryRequest for Wire v2 grounding.
+func extractOntologyQueryFromPrompt(prompt, spaceID, spaceSlug string, principal extsdk.Principal) *extsdk.OntologyQueryRequest {
+	spaceID = strings.TrimSpace(spaceID)
+	spaceSlug = strings.TrimSpace(spaceSlug)
+	if spaceID == "" && spaceSlug == "" {
+		return nil
+	}
+	for _, field := range strings.Fields(prompt) {
+		cand := strings.Trim(field, "()[]{}<>\"'`,.;:!?")
+		if !strings.HasPrefix(strings.ToLower(cand), extsdk.OntologyURIScheme) {
+			continue
+		}
+		parsed, err := extsdk.ParseOntologyURI(cand)
+		if err != nil {
+			continue
+		}
+		req := extsdk.OntologyQueryRequest{
+			SpaceID:      spaceID,
+			SpaceSlug:    spaceSlug,
+			Namespace:    parsed.Namespace,
+			ObjectType:   parsed.ObjectType,
+			ResourceType: parsed.ObjectType,
+			Principal:    principal,
+			Limit:        10,
+		}
+		if req.Validate() == nil {
+			return &req
+		}
+	}
+	return nil
 }
 
 // HTTPHeadlessRunClient calls core fdbased `/api/v1/agent/runs` endpoints over HTTP.

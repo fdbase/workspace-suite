@@ -46,3 +46,53 @@ func TestIsMobileRoute(t *testing.T) {
 		t.Fatal("mismatched leaf must not match")
 	}
 }
+
+func TestResolveToneIRSchemaVersionAndV2Document(t *testing.T) {
+	if got := ResolveToneIRSchemaVersion(""); got != extsdk.ToneBlocksSchemaVersionV1 {
+		t.Fatalf("empty query must default to v1, got %q", got)
+	}
+	if got := ResolveToneIRSchemaVersion("schema=v1"); got != extsdk.ToneBlocksSchemaVersionV1 {
+		t.Fatalf("schema=v1 mismatch: %q", got)
+	}
+	if got := ResolveToneIRSchemaVersion("space_slug=eng&schema=v2"); got != extsdk.ToneBlocksSchemaVersionV2 {
+		t.Fatalf("schema=v2 mismatch: %q", got)
+	}
+	if got := ResolveToneIRSchemaVersion("schema=tone.blocks/v2"); got != extsdk.ToneBlocksSchemaVersionV2 {
+		t.Fatalf("schema=tone.blocks/v2 mismatch: %q", got)
+	}
+
+	res := ToneIRResponse(ToneIRDocument{
+		SchemaVersion: extsdk.ToneBlocksSchemaVersionV2,
+		Title:         "v2 Test",
+		Root: &ToneIRBlock{
+			ID:   "root",
+			Type: "AppPage",
+			Children: []*ToneIRBlock{
+				{
+					ID:   "grid",
+					Type: "DataGridBlock",
+					DataQuery: &extsdk.ToneDataQuery{
+						Source:         "/api/v1/ext/routes/workspace-calendar/events",
+						Method:         "GET",
+						FieldKeys:      []string{"fld_event_title"},
+						RefreshSeconds: 60,
+						CacheKey:       "cal_events",
+					},
+				},
+				{
+					ID:   "action",
+					Type: "RunAgentButton",
+					ActionSubmit: &extsdk.ToneActionSubmit{
+						Target:         "/api/v1/ext/routes/workspace-calendar/events",
+						Method:         "POST",
+						PayloadFields:  []string{"fld_event_title"},
+						RefreshQueries: []string{"cal_events"},
+					},
+				},
+			},
+		},
+	})
+	if _, err := extsdk.ValidateToneIRDocument(res.Body); err != nil {
+		t.Fatalf("Tone IR v2 document failed extsdk validation: %v\nbody=%s", err, string(res.Body))
+	}
+}
