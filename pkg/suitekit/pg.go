@@ -388,6 +388,38 @@ func isCreateSchemaStatement(stmt, schemaName string) bool {
 	return re.MatchString(strings.TrimSuffix(strings.TrimSpace(core), ";"))
 }
 
+func hasOptionalAdoptedColumnsDirective(stmt string) bool {
+	s := strings.TrimSpace(stmt)
+	for {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "--") {
+			line := s
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				line = s[:idx]
+				s = s[idx+1:]
+			} else {
+				s = ""
+			}
+			if strings.Contains(strings.ToLower(line), "fdbase:optional-adopted-columns") {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(s, "/*") {
+			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
+				block := s[2 : 2+idx]
+				if strings.Contains(strings.ToLower(block), "fdbase:optional-adopted-columns") {
+					return true
+				}
+				s = s[2+idx+2:]
+				continue
+			}
+			return false
+		}
+		return false
+	}
+}
+
 func parseAdoptedSafeAddColumnTargets(stmt, defaultSchema string) (schema string, table string, columns []string, ok bool) {
 	core := stripLeadingSQLComments(stmt)
 	m := alterTableAddColRe.FindStringSubmatch(core)
@@ -540,6 +572,16 @@ func ApplyMigrationSQL(ctx context.Context, exec PGMigrationExecutor, schemaName
 					}
 					if allColsExist {
 						continue
+					}
+					if hasOptionalAdoptedColumnsDirective(stmt) {
+						var tableExists bool
+						qErr := exec.QueryRow(ctx,
+							`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
+							targetSchema, targetTable,
+						).Scan(&tableExists)
+						if qErr == nil && tableExists {
+							continue
+						}
 					}
 				} else if targetSchema, targetTable, ok := parseAdoptedSafeDDLTargetTable(stmt, schemaName); ok && targetSchema == strings.ToLower(schemaName) {
 					var tableExists bool

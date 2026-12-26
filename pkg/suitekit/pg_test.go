@@ -384,6 +384,37 @@ ALTER TABLE app_workspace_calendar.calendars
 	if err == nil || !IsPGInsufficientPrivilege(err) {
 		t.Fatalf("expected 42501 error when second ADD COLUMN target is missing, got: %v", err)
 	}
+
+	// 5. Explicitly annotated optional adopted columns (with runtime column probes) may skip on 42501 when table exists,
+	//    while still failing closed when the table itself does not exist.
+	err = ApplyMigrationSQL(context.Background(), execPartialCols, "app_workspace_calendar", `
+-- fdbase:optional-adopted-columns
+ALTER TABLE app_workspace_calendar.calendars
+    ADD COLUMN IF NOT EXISTS space_slug TEXT,
+    ADD COLUMN IF NOT EXISTS missing_second_col TEXT;
+`)
+	if err != nil {
+		t.Fatalf("expected annotated optional-adopted-columns ADD COLUMN to skip when table exists, got: %v", err)
+	}
+	execMissingTable := &fakeAdoptedPGExec{
+		schemaExists:    true,
+		existingTables:  map[string]bool{},
+		existingColumns: map[string]map[string]bool{},
+		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "ALTER TABLE") || strings.Contains(stmt, "schema_migrations") {
+				return newPermErr()
+			}
+			return nil
+		},
+	}
+	err = ApplyMigrationSQL(context.Background(), execMissingTable, "app_workspace_calendar", `
+-- fdbase:optional-adopted-columns
+ALTER TABLE app_workspace_calendar.calendars
+    ADD COLUMN IF NOT EXISTS missing_second_col TEXT;
+`)
+	if err == nil || !IsPGInsufficientPrivilege(err) {
+		t.Fatalf("expected annotated optional-adopted-columns to fail closed when table is missing, got: %v", err)
+	}
 }
 
 func TestSchemaColumnsAndCheckConstraintHelpers(t *testing.T) {
