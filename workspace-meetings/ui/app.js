@@ -95,6 +95,7 @@
     $("lbl-evolution").textContent = client.t("Evolution Candidates Review Queue", "纠错演进候选审批队列");
     $("lbl-capture-sessions").textContent = client.t("Cross-Device Capture Sessions", "跨设备采集会话");
     $("btn-create-capture").textContent = client.t("Start Capture Session", "新建采集会话");
+    $("lbl-seg-seq").textContent = client.t("Segment Order", "分段序号");
     $("btn-add-segment").textContent = client.t("Register Segment", "登记音频分段");
     $("lbl-promote").textContent = client.t("Cross-Space Promotion", "跨空间分享晋升");
     $("btn-promote-meeting").textContent = client.t("Promote Meeting", "晋升至目标空间");
@@ -1197,14 +1198,19 @@
           if (finalRelPath) {
             $("audio-rel-path").value = finalRelPath;
           }
+          var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          var candidateFileId = (uploadRes && (uploadRes.file_id || (uploadRes.body && (uploadRes.body.file_id || uploadRes.body.id)))) || "";
+          var attachmentBody = {
+            filename: file.name,
+            mime_type: mimeType,
+            size_bytes: file.size,
+            kind: "audio"
+          };
+          if (typeof candidateFileId === "string" && uuidRe.test(candidateFileId.trim())) {
+            attachmentBody.file_id = candidateFileId.trim();
+          }
           return client.api("POST", "/meetings/" + encodeURIComponent(state.selectedId) + "/attachments", {
-            body: {
-              file_id: (uploadRes && uploadRes.file_id) || finalRelPath,
-              filename: file.name,
-              mime_type: mimeType,
-              size_bytes: file.size,
-              kind: "audio"
-            }
+            body: attachmentBody
           });
         })
         .then(function () {

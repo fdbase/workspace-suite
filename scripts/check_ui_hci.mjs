@@ -56,7 +56,8 @@ const FORBIDDEN_L0_PATTERNS = [
   { re: /\bVP:\s/, label: "cryptic abbreviation 'VP:' in UI" },
   { re: /\bSSE\s*#|\bSSE\s+idle\b/, label: "protocol jargon 'SSE #/idle' in UI" },
   { re: /\bRoot\s*#/, label: "internal 'Root #' in UI" },
-  { re: /["'`]seq\s/, label: "internal 'seq ' label in UI" },
+  { re: /["'`]seq\s/i, label: "internal 'seq ' label in UI" },
+  { re: /\bseq(?:\s+no\.?|\s*#)/i, label: "internal 'Seq No' / 'Seq #' label in UI" },
   { re: /\bRFC\s*5545\b/, label: "protocol jargon 'RFC 5545' in UI" },
   { re: /\bpack_hash=/, label: "internal key 'pack_hash=' in UI" },
   { re: /\bproposed_by=/, label: "internal key 'proposed_by=' in UI" },
@@ -141,20 +142,22 @@ async function runBridgeTests() {
       });
     } else if (msg.method === "vfs_stream_upload") {
       const byteLen = msg.params?.data instanceof ArrayBuffer ? msg.params.data.byteLength : 0;
-      uploadedTransfers.push({ url: msg.params?.stream_url, size: byteLen, contentType: msg.params?.contentType });
+      const streamUrl = String(msg.params?.stream_url || "");
+      uploadedTransfers.push({ url: streamUrl, size: byteLen, contentType: msg.params?.contentType });
+      let resultPayload;
+      if (streamUrl.includes("case-no-id")) {
+        resultPayload = { ok: true, status: 200, size: byteLen, contentType: msg.params?.contentType, transport: "bridge", body: {} };
+      } else if (streamUrl.includes("case-non-uuid")) {
+        resultPayload = { ok: true, status: 200, file_id: "vfs-file-001", body: { file_id: "meetings/mtg-1/audio.wav" }, size: byteLen, contentType: msg.params?.contentType, transport: "bridge" };
+      } else {
+        resultPayload = { ok: true, status: 200, body: { file_id: "11111111-2222-3333-4444-555555555555" }, size: byteLen, contentType: msg.params?.contentType, transport: "bridge" };
+      }
       hostPort.postMessage({
         channel: "fdbase.shell.rpc",
         version: 1,
         id: msg.id,
         ok: true,
-        result: {
-          ok: true,
-          status: 200,
-          file_id: "vfs-file-001",
-          size: byteLen,
-          contentType: msg.params?.contentType,
-          transport: "bridge",
-        },
+        result: resultPayload,
       });
     } else if (msg.method === "vfs_stream_blob") {
       const buf = new Uint8Array([82, 73, 70, 70]).buffer;
@@ -333,21 +336,241 @@ async function runBridgeTests() {
     "presentError 403 L0 summary must not leak internal code");
   assert.ok(presented403.details.includes("403"), "presentError L2 details must retain HTTP status");
 
-  // Test vfsStreamUpload & vfsStreamBlob
-  const upRes = await client.vfsStreamUpload(
-    "/api/v1/vfs/upload/tkt-123",
+  // Guard self-check: HTML label >Seq No< must be caught by FORBIDDEN_L0_PATTERNS
+  assert.ok(
+    FORBIDDEN_L0_PATTERNS.some(({ re }) => re.test('<label class="tone-label" for="seg-seq">Seq No</label>')),
+    "FORBIDDEN_L0_PATTERNS must catch HTML '>Seq No<' label"
+  );
+
+  // Test vfsStreamUpload (MessagePort bridge) across valid UUID, non-UUID, and missing file_id
+  const validUUID = "11111111-2222-3333-4444-555555555555";
+  const upResValid = await client.vfsStreamUpload(
+    "/api/v1/vfs/upload/tkt-valid-uuid",
     new Uint8Array([1, 2, 3, 4, 5]),
     { contentType: "audio/wav", filename: "audio.wav" }
   );
-  assert.equal(upRes.file_id, "vfs-file-001");
-  assert.equal(upRes.size, 5);
-  assert.equal(uploadedTransfers.length, 1);
+  assert.equal(upResValid.file_id, validUUID, "bridge upload must promote valid UUID body.file_id to top-level file_id");
+  assert.equal(upResValid.size, 5);
+
+  const upResNonUUID = await client.vfsStreamUpload(
+    "/api/v1/vfs/upload/tkt-case-non-uuid",
+    new Uint8Array([1, 2, 3, 4, 5]),
+    { contentType: "audio/wav", filename: "audio.wav" }
+  );
+  assert.equal(upResNonUUID.file_id, "", "bridge upload must strip non-UUID file_id to empty string");
+
+  const upResNoID = await client.vfsStreamUpload(
+    "/api/v1/vfs/upload/tkt-case-no-id",
+    new Uint8Array([1, 2, 3, 4, 5]),
+    { contentType: "audio/wav", filename: "audio.wav" }
+  );
+  assert.equal(upResNoID.file_id, "", "bridge upload with no file_id must return empty string");
+  assert.equal(uploadedTransfers.length, 3);
   assert.equal(uploadedTransfers[0].size, 5);
+
+  // Test vfsStreamUpload fetchFallback normalization across missing, non-UUID, and valid UUID responses
+  const fetchResponses = [
+    { label: "missing", body: {}, expected: "" },
+    { label: "non-uuid", body: { file_id: "meetings/mtg-1/audio.wav" }, expected: "" },
+    { label: "valid-uuid-file-id", body: { file_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }, expected: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" },
+    { label: "valid-uuid-id", body: { id: "bbbbbbbb-cccc-dddd-eeee-ffffffffffff" }, expected: "bbbbbbbb-cccc-dddd-eeee-ffffffffffff" },
+  ];
+  for (const tc of fetchResponses) {
+    const fetchSandbox = {
+      window: null,
+      navigator: { language: "en-US" },
+      document: sandbox.document,
+      Blob,
+      URL: sandbox.URL,
+      Uint8Array,
+      ArrayBuffer,
+      Promise,
+      Error,
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    fetchSandbox.window = {
+      location: { search: "", pathname: "/" },
+      addEventListener() {},
+      removeEventListener() {},
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(tc.body),
+      }),
+    };
+    fetchSandbox.self = fetchSandbox.window;
+    vm.createContext(fetchSandbox);
+    vm.runInContext(bridgeCode, fetchSandbox);
+    const fallbackClient = fetchSandbox.window.FDBaseSuite.createClient("workspace-meetings");
+    const res = await fallbackClient.vfsStreamUpload(
+      "/api/v1/vfs/upload/fallback-" + tc.label,
+      new Uint8Array([9, 8, 7]),
+      { contentType: "audio/wav", filename: "audio.wav" }
+    );
+    assert.equal(res.transport, "fetch");
+    assert.equal(res.file_id, tc.expected, `fetchFallback (${tc.label}) must normalize file_id`);
+  }
+
+  // Test workspace-meetings/ui/app.js audio upload -> /attachments binding never puts rel_path into file_id
+  await runMeetingsAttachmentBindingTests();
 
   const dlRes = await client.vfsStreamBlob("/api/v1/vfs/download/tkt-456", "audio/wav");
   assert.equal(dlRes.objectUrl, "blob:mock-audio-url");
   assert.equal(dlRes.contentType, "audio/wav");
   assert.equal(dlRes.size, 4);
+}
+
+async function runMeetingsAttachmentBindingTests() {
+  const appCode = fs.readFileSync(path.join(ROOT, "workspace-meetings/ui/app.js"), "utf8");
+  const validUUID = "22222222-3333-4444-5555-666666666666";
+  const cases = [
+    {
+      name: "no-file-id",
+      uploadRes: { ok: true, status: 200, transport: "fetch", file_id: "", body: {} },
+      expectFileId: undefined,
+    },
+    {
+      name: "non-uuid-body-file-id",
+      uploadRes: { ok: true, status: 200, transport: "fetch", file_id: "", body: { file_id: "meetings/mtg-1/demo.wav" } },
+      expectFileId: undefined,
+    },
+    {
+      name: "valid-uuid-body-file-id",
+      uploadRes: { ok: true, status: 200, transport: "fetch", body: { file_id: validUUID } },
+      expectFileId: validUUID,
+    },
+  ];
+
+  for (const tc of cases) {
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) {
+        const listeners = new Map();
+        elements.set(id, {
+          id,
+          value: "",
+          textContent: "",
+          src: "",
+          checked: false,
+          placeholder: "",
+          className: "",
+          firstChild: null,
+          classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+          setAttribute() {},
+          getAttribute() { return ""; },
+          appendChild() {},
+          removeChild() {},
+          focus() {},
+          addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push(fn);
+          },
+          _emit(type, ev) {
+            for (const fn of listeners.get(type) || []) fn(ev);
+          },
+        });
+      }
+      return elements.get(id);
+    };
+
+    const postedAttachments = [];
+    let readyCb = null;
+    const fakeClient = {
+      getContext: () => ({ locale: "en", spaceSlug: "alpha", routeTargetId: "mtg-1", routeSubTarget: "" }),
+      t: (en) => en,
+      renderStatus() {},
+      onLocaleChange() {},
+      onRouteChange() {},
+      onReady(fn) { readyCb = fn; },
+      vfsStreamUpload: async () => tc.uploadRes,
+      vfsStreamBlob: async () => ({ objectUrl: "blob:mock" }),
+      api: async (method, subPath, opts) => {
+        if (method === "GET" && subPath === "/meetings") {
+          return { ok: true, status: 200, body: { meetings: [{ id: "mtg-1", title: "Demo" }] } };
+        }
+        if (method === "GET" && subPath === "/meetings/mtg-1") {
+          return { ok: true, status: 200, body: { id: "mtg-1", title: "Demo" } };
+        }
+        if (method === "GET" && subPath === "/meetings/mtg-1/attachments") {
+          return { ok: true, status: 200, body: { attachments: [] } };
+        }
+        if (method === "GET" && subPath === "/asr/status") {
+          return { ok: true, status: 200, body: { configured: false } };
+        }
+        if (method === "GET" && subPath === "/voiceprints/policy") {
+          return { ok: true, status: 200, body: { policy: "disabled" } };
+        }
+        if (method === "POST" && subPath === "/meetings/mtg-1/audio/ticket") {
+          return {
+            ok: true,
+            status: 200,
+            body: {
+              operation: "audio_upload",
+              mode: "write",
+              rel_path: "meetings/mtg-1/demo.wav",
+              stream_url: "/api/v1/ext/vfs-stream/tkt-1",
+            },
+          };
+        }
+        if (method === "POST" && subPath === "/meetings/mtg-1/attachments") {
+          postedAttachments.push(opts.body);
+          return { ok: true, status: 201, body: { id: "att-1", ...opts.body } };
+        }
+        return { ok: true, status: 200, body: {} };
+      },
+    };
+
+    const appSandbox = {
+      window: {
+        FDBaseSuite: {
+          createClient: () => fakeClient,
+          el: (tag, attrs) => ({ tagName: tag, ...(attrs || {}) }),
+          clearNode() {},
+        },
+      },
+      document: {
+        getElementById: getEl,
+        querySelectorAll: () => [],
+        addEventListener() {},
+      },
+      URL: { createObjectURL: () => "blob:local-audio", revokeObjectURL() {} },
+      Promise,
+      Error,
+      Number,
+      String,
+      Boolean,
+      Object,
+      Array,
+      JSON,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    vm.createContext(appSandbox);
+    vm.runInContext(appCode, appSandbox);
+    assert.ok(typeof readyCb === "function", "app.js must register onReady");
+    readyCb({ locale: "en", spaceSlug: "alpha", routeTargetId: "mtg-1" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const audioInput = getEl("audio-file");
+    audioInput._emit("change", {
+      target: {
+        files: [{ name: "demo.wav", type: "audio/wav", size: 1234 }],
+        value: "C:\\fakepath\\demo.wav",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(postedAttachments.length, 1, `case ${tc.name}: expected 1 POST /attachments`);
+    const payload = postedAttachments[0];
+    assert.equal(payload.filename, "demo.wav");
+    assert.equal(payload.kind, "audio");
+    assert.notEqual(payload.file_id, "meetings/mtg-1/demo.wav", `case ${tc.name}: must never put rel_path in file_id`);
+    assert.equal(payload.file_id, tc.expectFileId, `case ${tc.name}: unexpected file_id in /attachments payload`);
+  }
 }
 
 runBridgeTests()

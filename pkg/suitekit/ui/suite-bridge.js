@@ -289,6 +289,28 @@
     return bytes;
   }
 
+  var CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function isCanonicalUUID(val) {
+    return typeof val === "string" && CANONICAL_UUID_RE.test(val.trim());
+  }
+
+  function extractValidUUIDFileId(obj) {
+    if (!obj || typeof obj !== "object") return "";
+    var candidates = [
+      obj.file_id,
+      obj.id,
+      obj.body && obj.body.file_id,
+      obj.body && obj.body.id
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      if (isCanonicalUUID(candidates[i])) {
+        return candidates[i].trim();
+      }
+    }
+    return "";
+  }
+
   function vfsStreamUpload(streamUrl, fileOrBlob, opts) {
     opts = opts || {};
     var url = String(streamUrl || "").trim();
@@ -331,6 +353,7 @@
             size: buf.byteLength,
             contentType: contentType,
             transport: "fetch",
+            file_id: extractValidUUIDFileId(parsed),
             body: parsed
           };
         });
@@ -365,7 +388,11 @@
           err.response = res;
           throw err;
         }
-        return res || { ok: true, status: 200, size: buf.byteLength, contentType: contentType, transport: "bridge" };
+        var normalized = res && typeof res === "object"
+          ? Object.assign({}, res)
+          : { ok: true, status: 200, size: buf.byteLength, contentType: contentType, transport: "bridge" };
+        normalized.file_id = extractValidUUIDFileId(normalized);
+        return normalized;
       }).catch(function (err) {
         if (err && (err.code === "METHOD_NOT_FOUND" || err.code === "UNSUPPORTED_METHOD") && typeof global.fetch === "function") {
           return fetchFallback(buf);
