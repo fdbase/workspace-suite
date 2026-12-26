@@ -432,6 +432,46 @@ func (p *Plugin) UploadMeetingMediaCAS(ctx context.Context, principal extsdk.Pri
 	}, nil
 }
 
+func (p *Plugin) meetingOwnsCASDigest(ctx context.Context, mt *Meeting, cleanHash string) (bool, error) {
+	if mt == nil || cleanHash == "" {
+		return false, nil
+	}
+	wantID := "cas:" + cleanHash
+	if strings.EqualFold(strings.TrimSpace(mt.AudioFileID), wantID) {
+		return true, nil
+	}
+	for _, att := range mt.Attachments {
+		if strings.EqualFold(strings.TrimSpace(att.FileID), wantID) {
+			return true, nil
+		}
+	}
+	atts, err := p.store.ListAttachments(ctx, mt.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, att := range atts {
+		if strings.EqualFold(strings.TrimSpace(att.FileID), wantID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (p *Plugin) verifyMeetingCASDigest(ctx context.Context, mt *Meeting, rawSHA256 string) (string, error) {
+	cleanHash, err := normalizeSHA256Hex(rawSHA256)
+	if err != nil {
+		return "", err
+	}
+	owned, err := p.meetingOwnsCASDigest(ctx, mt, cleanHash)
+	if err != nil {
+		return "", err
+	}
+	if !owned {
+		return "", fmt.Errorf("%w: CAS digest is not bound to meeting %s", ErrForbidden, mt.ID)
+	}
+	return cleanHash, nil
+}
+
 // ReadMeetingMediaCAS streams a meeting's media bytes back from host L2-CAS-01 via wireclient.CASClient.
 func (p *Plugin) ReadMeetingMediaCAS(ctx context.Context, principal extsdk.Principal, meetingID, sha256Hex string, maxBytes int64) ([]byte, string, error) {
 	mt, err := p.loadAuthorizedMeeting(ctx, principal, meetingID, accessRead)
@@ -448,7 +488,11 @@ func (p *Plugin) ReadMeetingMediaCAS(ctx context.Context, principal extsdk.Princ
 	if targetHash == "" {
 		return nil, "", fmt.Errorf("%w: meeting has no CAS media digest", ErrNotFound)
 	}
-	return p.getCASObject(ctx, firstNonEmpty(mt.OrgID, principal.OrgID), targetHash, maxBytes)
+	cleanHash, err := p.verifyMeetingCASDigest(ctx, mt, targetHash)
+	if err != nil {
+		return nil, "", err
+	}
+	return p.getCASObject(ctx, firstNonEmpty(mt.OrgID, principal.OrgID), cleanHash, maxBytes)
 }
 
 // Run connects to fdbased over ext/wire v2 and blocks until ctx is canceled.
@@ -974,7 +1018,11 @@ func (p *Plugin) TranscribeMeeting(ctx context.Context, principal extsdk.Princip
 	audioFileID := mt.AudioFileID
 	switch {
 	case strings.TrimSpace(in.CASSHA256) != "":
-		raw, ct, cErr := p.getCASObject(ctx, mt.OrgID, in.CASSHA256, DefaultMaxAudioBytes)
+		cleanHash, vErr := p.verifyMeetingCASDigest(ctx, mt, in.CASSHA256)
+		if vErr != nil {
+			return nil, vErr
+		}
+		raw, ct, cErr := p.getCASObject(ctx, mt.OrgID, cleanHash, DefaultMaxAudioBytes)
 		if cErr != nil {
 			_, _ = p.store.UpdateTranscriptionState(ctx, mt.ID, StatusFailed, 0, "failed to download audio from CAS", cErr.Error())
 			return nil, cErr
@@ -983,9 +1031,7 @@ func (p *Plugin) TranscribeMeeting(ctx context.Context, principal extsdk.Princip
 		if ct != "" {
 			mimeType = ct
 		}
-		if cleanHash, hErr := normalizeSHA256Hex(in.CASSHA256); hErr == nil {
-			audioFileID = "cas:" + cleanHash
-		}
+		audioFileID = "cas:" + cleanHash
 	case strings.TrimSpace(in.StreamURL) != "":
 		raw, ct, dErr := p.ticketClient.DownloadVFSStream(ctx, in.StreamURL, DefaultMaxAudioBytes)
 		if dErr != nil {
@@ -2717,7 +2763,11 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 			var rawBytes []byte
 			switch {
 			case strings.TrimSpace(in.CASSHA256) != "":
-				b, ct, cErr := p.getCASObject(ctx, mt.OrgID, in.CASSHA256, maxAttachmentBytes)
+				cleanHash, vErr := p.verifyMeetingCASDigest(ctx, mt, in.CASSHA256)
+				if vErr != nil {
+					return mapMeetingErr(vErr), nil
+				}
+				b, ct, cErr := p.getCASObject(ctx, mt.OrgID, cleanHash, maxAttachmentBytes)
 				if cErr != nil {
 					return mapMeetingErr(cErr), nil
 				}
@@ -2726,9 +2776,7 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 					in.MimeType = ct
 				}
 				if in.FileID == "" {
-					if cleanHash, hErr := normalizeSHA256Hex(in.CASSHA256); hErr == nil {
-						in.FileID = "cas:" + cleanHash
-					}
+					in.FileID = "cas:" + cleanHash
 				}
 			case strings.TrimSpace(in.StreamURL) != "":
 				b, ct, dErr := p.ticketClient.DownloadVFSStream(ctx, in.StreamURL, maxAttachmentBytes)

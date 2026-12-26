@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -310,6 +311,126 @@ func TestMeetings_WireV2HostLLMAndCASClientMediaFlow(t *testing.T) {
 	}
 	if casGets.Load() < 2 {
 		t.Fatalf("expected at least 2 CAS GETs (HTTP read + transcribe), got %d", casGets.Load())
+	}
+
+	// 7. Regression: Same-org cross-meeting / cross-space CAS IDOR MUST fail closed with 0 unauthorized CAS GETs.
+	ceo := extsdk.Principal{
+		UserID:     "user-ceo",
+		OrgID:      "org-1",
+		Role:       extsdk.RoleMember,
+		SpaceSlug:  "exec",
+		SpaceRoles: map[string]string{"exec": "write"},
+		Scopes:     []string{"space:read", "space:write"},
+	}
+	bob := extsdk.Principal{
+		UserID:     "user-bob",
+		OrgID:      "org-1",
+		Role:       extsdk.RoleMember,
+		SpaceSlug:  "eng",
+		SpaceRoles: map[string]string{"eng": "write"},
+		Scopes:     []string{"space:read", "space:write"},
+	}
+	mtCEO, err := p.store.CreateMeeting(ctx, Meeting{
+		OrgID:     "org-1",
+		SpaceID:   "space-exec",
+		SpaceSlug: "exec",
+		Title:     "CEO Board M&A",
+		Source:    SourceUpload,
+		Status:    StatusUploaded,
+		CreatedBy: "user-ceo",
+	})
+	if err != nil {
+		t.Fatalf("CreateMeeting mtCEO: %v", err)
+	}
+	ceoAudio := []byte("CONFIDENTIAL_CEO_BOARD_AUDIO_BYTES")
+	ceoRef, err := p.UploadMeetingMediaCAS(ctx, ceo, mtCEO.ID, "board.wav", "audio/wav", ceoAudio)
+	if err != nil {
+		t.Fatalf("UploadMeetingMediaCAS mtCEO: %v", err)
+	}
+	ceoAttBody, _ := json.Marshal(map[string]any{
+		"filename":  "board-deck.txt",
+		"mime_type": "text/plain",
+		"content":   "SECRET_ACQUISITION_TERMS",
+	})
+	ceoAttRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodPost,
+		Path:      "/meetings/" + mtCEO.ID + "/attachments",
+		Principal: ceo,
+		Body:      ceoAttBody,
+	})
+	if err != nil || ceoAttRes.StatusCode != http.StatusCreated {
+		t.Fatalf("CEO attachment upload failed: status=%d err=%v", ceoAttRes.StatusCode, err)
+	}
+	var ceoAtt MeetingAttachment
+	_ = json.Unmarshal(ceoAttRes.Body, &ceoAtt)
+	ceoAttHash := strings.TrimPrefix(ceoAtt.FileID, "cas:")
+
+	mtBob, err := p.store.CreateMeeting(ctx, Meeting{
+		OrgID:     "org-1",
+		SpaceID:   "space-eng",
+		SpaceSlug: "eng",
+		Title:     "Bob Team Sync",
+		Source:    SourceUpload,
+		Status:    StatusUploaded,
+		CreatedBy: "user-bob",
+	})
+	if err != nil {
+		t.Fatalf("CreateMeeting mtBob: %v", err)
+	}
+
+	getsBeforeAttack := casGets.Load()
+
+	// Attack vector A: GET /meetings/{mt-bob}/media/cas?sha256=<ceoAudioHash>
+	idorMediaRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodGet,
+		Path:      "/meetings/" + mtBob.ID + "/media/cas",
+		Query:     "sha256=" + ceoRef.SHA256,
+		Principal: bob,
+	})
+	if err != nil || idorMediaRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("CAS IDOR vector A must return 403, got status=%d err=%v body=%s", idorMediaRes.StatusCode, err, string(idorMediaRes.Body))
+	}
+
+	// Attack vector B: TranscribeMeeting on mtBob with CEO's cas_sha256
+	if _, err := p.TranscribeMeeting(ctx, bob, mtBob.ID, TranscribeMeetingInput{
+		CASSHA256:  ceoRef.SHA256,
+		ConsentAck: true,
+	}, nil); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("CAS IDOR vector B (TranscribeMeeting) must fail with ErrForbidden, got %v", err)
+	}
+
+	// Attack vector C: POST /meetings/{mt-bob}/attachments with CEO's attachment cas_sha256
+	idorAttBody, _ := json.Marshal(map[string]any{
+		"filename":   "stolen.txt",
+		"cas_sha256": ceoAttHash,
+	})
+	idorAttRes, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodPost,
+		Path:      "/meetings/" + mtBob.ID + "/attachments",
+		Principal: bob,
+		Body:      idorAttBody,
+	})
+	if err != nil || idorAttRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("CAS IDOR vector C (attachments) must return 403, got status=%d err=%v body=%s", idorAttRes.StatusCode, err, string(idorAttRes.Body))
+	}
+
+	if casGets.Load() != getsBeforeAttack {
+		t.Fatalf("CAS IDOR violation: expected 0 unauthorized CAS GETs during attacks, got %d", casGets.Load()-getsBeforeAttack)
+	}
+
+	// Legitimate owner CEO reading their own bound attachment digest via GET /media/cas?sha256=<ceoAttHash> succeeds.
+	ceoAttRead, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodGet,
+		Path:      "/meetings/" + mtCEO.ID + "/media/cas",
+		Query:     "sha256=" + ceoAttHash,
+		Principal: ceo,
+	})
+	if err != nil || ceoAttRead.StatusCode != http.StatusOK {
+		t.Fatalf("CEO bound attachment CAS read failed: status=%d err=%v", ceoAttRead.StatusCode, err)
+	}
+	ceoAttBytes, err := suitekit.DecodeTransparentBody(ceoAttRead)
+	if err != nil || string(ceoAttBytes) != "SECRET_ACQUISITION_TERMS" {
+		t.Fatalf("CEO bound attachment CAS payload mismatch: %q err=%v", string(ceoAttBytes), err)
 	}
 
 	casMu.Lock()
