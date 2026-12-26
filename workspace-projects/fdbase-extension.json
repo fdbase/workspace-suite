@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.workspace-projects",
   "slug": "workspace-projects",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "name": {
     "en": "Workspace Projects",
     "zh-CN": "协作项目"

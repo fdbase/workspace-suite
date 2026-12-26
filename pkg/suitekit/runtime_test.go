@@ -183,7 +183,7 @@ func TestResolveRuntimeTransportInferenceAndManifestValidation(t *testing.T) {
 		SchemaVersion: extsdk.SchemaVersionV2,
 		ID:            "fdbase.test-sidecar",
 		Slug:          "test-sidecar",
-		Version:       "0.9.0",
+		Version:       "0.9.1",
 		Name:          map[string]string{"en": "Test", "zh-CN": "测试"},
 		Description:   map[string]string{"en": "Test", "zh-CN": "测试"},
 		License:       "Apache-2.0",
@@ -265,7 +265,7 @@ func TestWireClientRealUnixSocketHandshake(t *testing.T) {
 	NormalizePluginTransport(&tr, &ep, &sock, extsdk.TransportUnixSocket)
 	client := wireclient.New(wireclient.Config{
 		Slug:       "workspace-uds-test",
-		Version:    "0.9.0",
+		Version:    "0.9.1",
 		Transport:  tr,
 		Endpoint:   ep,
 		SocketPath: sock,

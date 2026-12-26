@@ -26,5 +26,5 @@ GOPROXY=https://proxy.golang.org,direct CGO_ENABLED=0 go vet ./...
 GOPROXY=https://proxy.golang.org,direct go test -race -count=1 ./...
 python3 scripts/validate_manifests.py
 for m in workspace-*/fdbase-extension.json; do fdbase-conformance manifest "$m"; done
-bash scripts/pack-all.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.9.0
+bash scripts/pack-all.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.9.1
 ```

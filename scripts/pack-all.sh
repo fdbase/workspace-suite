@@ -7,7 +7,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/dist"
-VERSION="0.9.0"
+VERSION="0.9.1"
 TARGETS="linux/amd64,linux/arm64,darwin/arm64"
 PLUGINS="all"
 MAX_TIER2_BYTES=$((50 * 1024 * 1024))
@@ -24,7 +24,7 @@ Usage: $(basename "$0") [options]
                           Supported: workspace-calendar, workspace-meetings,
                           workspace-projects, workspace-hub-chat
   --targets <csv>         OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
-  --version <semver>      Package version without leading v (default: 0.9.0)
+  --version <semver>      Package version without leading v (default: 0.9.1)
   --out-dir <path>        Output directory (default: ./dist)
   --sign-key <path>       Ed25519 private key file (PKCS#8 PEM or base64; env: FDBASE_SIGNING_KEY_FILE)
   --sign-key-b64 <b64>    Ed25519 private key base64 (env: FDBASE_SIGNING_KEY_B64)
