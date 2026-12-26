@@ -543,7 +543,7 @@ func SerializeICSAt(cal Calendar, events []Event, now time.Time) string {
 	lines = append(lines,
 		"BEGIN:VCALENDAR",
 		"VERSION:2.0",
-		"PRODID:-//FDBase//Workspace Calendar 0.9.0//EN",
+		"PRODID:-//FDBase//Workspace Calendar 0.9.1//EN",
 		"CALSCALE:GREGORIAN",
 		"X-WR-CALNAME:"+escapeICSText(cal.Name),
 	)

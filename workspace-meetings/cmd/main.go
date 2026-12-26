@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at build time via -ldflags "-X main.Version=...".
-var Version = "0.9.0"
+var Version = "0.9.1"
 
 func main() {
 	rtFlags := suitekit.RegisterRuntimeFlags(flag.CommandLine, string(extsdk.TransportUnixSocket), meetings.SchemaName)

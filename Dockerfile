@@ -18,7 +18,7 @@ COPY . .
 FROM builder-base AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.9.1
 ARG PLUGIN_PKG=./workspace-calendar/cmd
 ARG PLUGIN_BIN=workspace-calendar
 
@@ -46,7 +46,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-workspace-calendar
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.9.1
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -66,7 +66,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-workspace-meetings
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.9.1
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -86,7 +86,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-workspace-projects
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.9.1
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -106,7 +106,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-workspace-hub-chat
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.9.1
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \

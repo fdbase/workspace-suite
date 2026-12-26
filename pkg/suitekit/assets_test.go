@@ -178,7 +178,7 @@ func TestServeStaticAssetSecurityAndCaching(t *testing.T) {
 func TestTransparentResponsesSerializeNativeBodyTextAndBodyBase64(t *testing.T) {
 	pngBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
 
-	c := wireclient.New(wireclient.Config{Slug: "workspace-calendar", Version: "0.9.0"})
+	c := wireclient.New(wireclient.Config{Slug: "workspace-calendar", Version: "0.9.1"})
 	c.HandleHTTP(func(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 		switch req.Path {
 		case "/apps/workspace-calendar/index.html":

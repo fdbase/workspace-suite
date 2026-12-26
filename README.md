@@ -73,7 +73,7 @@ GOPROXY=https://proxy.golang.org,direct go test -race -count=1 ./...
 python3 scripts/validate_manifests.py
 
 # Build deterministic Tier 2 .fdbpkg archives into dist/
-bash scripts/pack-all.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.9.0
+bash scripts/pack-all.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.9.1
 ```
 
 ## License
