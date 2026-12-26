@@ -855,6 +855,9 @@ func (p *Plugin) ToolSpecs() []extsdk.ToolSpec {
 
 // ExecuteTool dispatches tool invocations with strict RBAC & tenant isolation.
 func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	if strings.TrimSpace(inv.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, inv.Principal.OrgID, "")
+	}
 	switch inv.ToolName {
 	case ToolListProjects:
 		var in struct {
@@ -1261,6 +1264,9 @@ func (p *Plugin) DiffMemory(ctx context.Context, principal extsdk.Principal, pro
 // Search implements the SearchProvider handler over authorized projects and active memories,
 // enforcing tenant, space, and private membership filters in SQL before LIMIT.
 func (p *Plugin) Search(ctx context.Context, principal extsdk.Principal, q extsdk.SearchQuery) (*extsdk.SearchResponse, error) {
+	if strings.TrimSpace(principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, principal.OrgID, "")
+	}
 	projs, err := p.store.SearchProjectsAuthorized(ctx, principal, q.Query, q.SpaceSlugs, q.Limit)
 	if err != nil {
 		return nil, err
@@ -1293,6 +1299,9 @@ func (p *Plugin) Search(ctx context.Context, principal extsdk.Principal, q extsd
 
 // ResolveResource resolves fdb://<space>/workspace-projects/{project|memory}/<id> URIs.
 func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal, rawURI string) (*extsdk.ResolvedResource, error) {
+	if strings.TrimSpace(principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, principal.OrgID, "")
+	}
 	parsed, err := extsdk.ParseURI(rawURI)
 	if err != nil {
 		return nil, err
@@ -1373,6 +1382,9 @@ func (p *Plugin) HandleEvent(ctx context.Context, evt *extsdk.DomainEvent) error
 	if evt == nil {
 		return nil
 	}
+	if orgID := suitekit.ExtractOrgIDFromEvent(evt); orgID != "" {
+		ctx = suitekit.WithTenantContext(ctx, orgID, "")
+	}
 	switch evt.Type {
 	case extsdk.EventSpaceDeleted:
 		spaceID, spaceSlug := suitekit.ExtractSpaceKeysFromEvent(evt)
@@ -1402,6 +1414,9 @@ func (p *Plugin) HandleEvent(ctx context.Context, evt *extsdk.DomainEvent) error
 func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	if res, ok := suitekit.ServeStaticAsset(p.cfg.Slug, embeddedUIAssets, req); ok {
 		return res, nil
+	}
+	if strings.TrimSpace(req.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, req.Principal.OrgID, "")
 	}
 	segs := suitekit.PathSegments(req.Path)
 	method := strings.ToUpper(strings.TrimSpace(req.Method))

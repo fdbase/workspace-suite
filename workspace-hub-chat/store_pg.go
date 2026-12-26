@@ -15,7 +15,7 @@ import (
 
 // PGStore persists workspace-hub-chat strictly inside app_workspace_hub_chat.*.
 type PGStore struct {
-	pool                        *pgxpool.Pool
+	pool                        *suitekit.TenantPool
 	nodeID                      string
 	groupsHasSpaceSlug          bool
 	conversationsHasSpaceSlug   bool
@@ -41,7 +41,7 @@ func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 
 func newPGStoreWithColumns(pool *pgxpool.Pool, cols suitekit.SchemaColumns) *PGStore {
 	return &PGStore{
-		pool:                        pool,
+		pool:                        suitekit.NewTenantPool(pool),
 		nodeID:                      suitekit.NewUUID(),
 		groupsHasSpaceSlug:          cols.Has("conversation_groups", "space_slug"),
 		conversationsHasSpaceSlug:   cols.Has("conversations", "space_slug"),
@@ -109,7 +109,7 @@ func (s *PGStore) StartListener(ctx context.Context, onNotify func(PGNotifyPaylo
 }
 
 func (s *PGStore) listenOnce(ctx context.Context, onNotify func(PGNotifyPayload)) error {
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := s.pool.RawPool().Acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -1320,6 +1320,7 @@ WHERE c.id = $1::uuid`
 }
 
 func (s *PGStore) UnreadSummary(ctx context.Context, orgID, userID, spaceSlug string) (*UnreadSummary, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	orgID = strings.TrimSpace(orgID)
 	userID = strings.TrimSpace(userID)
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(userID) {
@@ -1365,6 +1366,7 @@ ORDER BY unread_count DESC, c.updated_at DESC`, spaceSlugExpr, spaceFilter)
 // --- Agent Profiles (strictly org-scoped) ---
 
 func (s *PGStore) UpsertAgentProfile(ctx context.Context, prof AgentProfile) (*AgentProfile, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, prof.OrgID, "")
 	prof.Slug = strings.TrimSpace(prof.Slug)
 	prof.Name = strings.TrimSpace(prof.Name)
 	if prof.Slug == "" || prof.Name == "" {
@@ -1481,6 +1483,7 @@ func scanAgentProfileRow(scanner interface{ Scan(dest ...any) error }) (AgentPro
 }
 
 func (s *PGStore) GetAgentProfileByID(ctx context.Context, orgID, id string) (*AgentProfile, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(id) {
 		return nil, ErrNotFound
 	}
@@ -1503,6 +1506,7 @@ WHERE org_id = $1::uuid AND id = $2::uuid`, s.agentProfileSpaceSlugExpr(), s.age
 
 // GetAgentProfileBySlug strictly enforces org_id tenant scoping to prevent cross-tenant leakage/collision.
 func (s *PGStore) GetAgentProfileBySlug(ctx context.Context, orgID, slug string) (*AgentProfile, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	orgID = strings.TrimSpace(orgID)
 	slug = strings.TrimSpace(slug)
 	if !suitekit.IsUUID(orgID) || slug == "" {
@@ -1527,6 +1531,7 @@ LIMIT 1`, s.agentProfileSpaceSlugExpr(), s.agentProfileBillingModeExpr())
 }
 
 func (s *PGStore) ListAgentProfiles(ctx context.Context, orgID, spaceSlug string) ([]AgentProfile, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	orgID = strings.TrimSpace(orgID)
 	if !suitekit.IsUUID(orgID) {
 		return []AgentProfile{}, nil
@@ -1573,6 +1578,7 @@ ORDER BY slug ASC`, s.agentProfileBillingModeExpr())
 }
 
 func (s *PGStore) DeleteAgentProfile(ctx context.Context, orgID, id string) error {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(id) {
 		return ErrNotFound
 	}
@@ -1721,6 +1727,7 @@ LIMIT $%d`, s.selectConversationCols("c"), strings.Join(conds, " AND "), argN)
 // --- DSAR ---
 
 func (s *PGStore) ExportUserDSAR(ctx context.Context, orgID, userID string) (*DSARExportData, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(userID) {
 		return nil, fmt.Errorf("%w: valid org_id and user_id UUIDs are required", ErrInvalidInput)
 	}
@@ -1776,6 +1783,7 @@ ORDER BY m.sent_at ASC, m.seq ASC`, selectMessageCols)
 }
 
 func (s *PGStore) EraseUserDSAR(ctx context.Context, orgID, userID string) (*DSAREraseResult, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(userID) {
 		return nil, fmt.Errorf("%w: valid org_id and user_id UUIDs are required", ErrInvalidInput)
 	}

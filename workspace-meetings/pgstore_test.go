@@ -53,7 +53,7 @@ func TestMeetingsPGStoreEndToEnd(t *testing.T) {
 
 	// Verify zero cross-public FKs in app_workspace_meetings.
 	var badFKCount int
-	if err := store.pool.QueryRow(ctx, `
+	if err := store.pool.RawPool().QueryRow(ctx, `
 SELECT count(*)
 FROM pg_constraint c
 JOIN pg_class src ON src.oid = c.conrelid
@@ -74,8 +74,9 @@ WHERE c.contype = 'f'
 	spaceID := suitekit.NewUUID()
 	ownerID := suitekit.NewUUID()
 	spaceSlug := "pg-mtg-" + suitekit.NewUUID()[:8]
+	ctx = suitekit.WithTenantContext(ctx, orgID, "")
 	t.Cleanup(func() {
-		_, _ = store.DeleteBySpace(context.Background(), spaceID, spaceSlug)
+		_, _ = store.DeleteBySpace(suitekit.WithTenantContext(context.Background(), orgID, ""), spaceID, spaceSlug)
 	})
 
 	// PGStore MUST reject missing/invalid OrgID or SpaceID (zero random UUID fabrication).
@@ -169,7 +170,7 @@ WHERE c.contype = 'f'
 		t.Fatalf("ListRules: err=%v rules=%+v", err, rules)
 	}
 	// Cross-org ListRules must return 0.
-	otherRules, err := store.ListRules(ctx, otherOrgID, spaceSlug, "")
+	otherRules, err := store.ListRules(suitekit.WithTenantContext(ctx, otherOrgID, ""), otherOrgID, spaceSlug, "")
 	if err != nil || len(otherRules) != 0 {
 		t.Fatalf("cross-org ListRules leaked rows: err=%v len=%d", err, len(otherRules))
 	}
@@ -191,7 +192,7 @@ WHERE c.contype = 'f'
 	if err != nil || len(scopedHits) != 1 || scopedHits[0].ID != mt.ID {
 		t.Fatalf("SearchMeetings(scoped) failed: err=%v hits=%+v", err, scopedHits)
 	}
-	otherHits, err := store.SearchMeetings(ctx, otherOrgID, "PG17", []string{spaceSlug}, 10)
+	otherHits, err := store.SearchMeetings(suitekit.WithTenantContext(ctx, otherOrgID, ""), otherOrgID, "PG17", []string{spaceSlug}, 10)
 	if err != nil || len(otherHits) != 0 {
 		t.Fatalf("cross-org SearchMeetings leaked hits: err=%v hits=%+v", err, otherHits)
 	}
@@ -233,9 +234,9 @@ WHERE c.contype = 'f'
 		Role:   extsdk.RoleOwner,
 	}
 
-	// Negative cross-tenant IDOR over PGStore.
-	if deny, _ := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: otherPrincipal, Method: http.MethodGet, Path: "/meetings/" + mt.ID}); deny.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 cross-tenant GET over PGStore, got %d", deny.StatusCode)
+	// Negative cross-tenant IDOR over PGStore (fail-closed PG17 RLS hides cross-org rows as 404 or ACL returns 403).
+	if deny, _ := plug.HandleHTTP(ctx, wireclient.HTTPInvokeParams{Principal: otherPrincipal, Method: http.MethodGet, Path: "/meetings/" + mt.ID}); deny.StatusCode != http.StatusForbidden && deny.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 403/404 cross-tenant GET over PGStore, got %d", deny.StatusCode)
 	}
 
 	// DECISIONS #26 host scoped audio ticket over PGStore.
@@ -279,5 +280,12 @@ WHERE c.contype = 'f'
 	}
 	if _, err := store.GetMeeting(ctx, mt.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected meeting removed after DeleteBySpace, got %v", err)
+	}
+}
+
+func TestMeetingsPGStoreFailsClosedWithoutTenantContext(t *testing.T) {
+	store := &PGStore{pool: suitekit.NewTenantPool(nil)}
+	if _, err := store.GetMeeting(context.Background(), suitekit.NewUUID()); !errors.Is(err, suitekit.ErrMissingTenantOrgID) {
+		t.Fatalf("expected ErrMissingTenantOrgID without tenant context, got %v", err)
 	}
 }

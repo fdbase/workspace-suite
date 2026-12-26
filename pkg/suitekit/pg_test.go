@@ -197,6 +197,39 @@ func TestApplyMigrationSQLSkipsWhenLedgerMatchesChecksum(t *testing.T) {
 	}
 }
 
+func TestWithTenantTxAndTenantPoolFailClosedWithoutOrgID(t *testing.T) {
+	if err := WithTenantTx(context.Background(), nil, "", "space-1", func(pgx.Tx) error { return nil }); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected WithTenantTx to reject blank orgID with ErrMissingTenantOrgID, got %v", err)
+	}
+
+	tp := NewTenantPool(nil)
+	if _, err := tp.Exec(context.Background(), "SELECT 1"); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.Exec without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+	if _, err := tp.Query(context.Background(), "SELECT 1"); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.Query without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+	var dummy int
+	if err := tp.QueryRow(context.Background(), "SELECT 1").Scan(&dummy); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.QueryRow without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+	if _, err := tp.Begin(context.Background()); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.Begin without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+
+	ctx := WithTenantContext(context.Background(), "org-123", "space-456")
+	orgID, spaceID, ok := TenantFromContext(ctx)
+	if !ok || orgID != "org-123" || spaceID != "space-456" {
+		t.Fatalf("unexpected TenantFromContext: ok=%v org=%q space=%q", ok, orgID, spaceID)
+	}
+	// WithTenantContextIfMissing must never overwrite an already-bound orgID.
+	ctx2 := WithTenantContextIfMissing(ctx, "org-attacker", "space-evil")
+	orgID2, _, _ := TenantFromContext(ctx2)
+	if orgID2 != "org-123" {
+		t.Fatalf("WithTenantContextIfMissing must preserve existing orgID, got %q", orgID2)
+	}
+}
+
 func TestApplyMigrationSQLFailsClosedOnMissingTableOrSyntaxError(t *testing.T) {
 	// 1. 42501 on a non-existent table MUST fail closed.
 	execMissing := &fakeAdoptedPGExec{

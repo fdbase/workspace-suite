@@ -226,44 +226,45 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_hub_chat TO
 		t.Fatalf("expected space_slug absent on adopted legacy hub-chat tables")
 	}
 
-	convs, err := store.ListConversations(ctx, "eng")
+	tenantCtx := suitekit.WithTenantContext(ctx, orgID, "")
+	convs, err := store.ListConversations(tenantCtx, "eng")
 	if err != nil || len(convs) != 1 || convs[0].ID != legacyConvID {
 		t.Fatalf("ListConversations adopted failed: err=%v convs=%+v", err, convs)
 	}
 
-	grp, err := store.CreateGroup(ctx, ConversationGroup{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Name: "Core"})
+	grp, err := store.CreateGroup(tenantCtx, ConversationGroup{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Name: "Core"})
 	if err != nil {
 		t.Fatalf("CreateGroup adopted failed: %v", err)
 	}
-	if grps, err := store.ListGroups(ctx, "eng"); err != nil || len(grps) != 1 {
+	if grps, err := store.ListGroups(tenantCtx, "eng"); err != nil || len(grps) != 1 {
 		t.Fatalf("ListGroups adopted failed: err=%v grps=%+v", err, grps)
 	}
-	conv, err := store.CreateConversation(ctx, Conversation{
+	conv, err := store.CreateConversation(tenantCtx, Conversation{
 		OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", GroupID: grp.ID, Title: "War Room", Kind: "channel", OwnerID: userID,
 	}, nil)
 	if err != nil {
 		t.Fatalf("CreateConversation adopted failed: %v", err)
 	}
-	msg, err := store.AppendMessage(ctx, Message{ConversationID: conv.ID, SenderType: "user", ContentMD: "hello adopted world"})
+	msg, err := store.AppendMessage(tenantCtx, Message{ConversationID: conv.ID, SenderType: "user", ContentMD: "hello adopted world"})
 	if err != nil || msg.ID == 0 {
 		t.Fatalf("AppendMessage adopted failed: err=%v msg=%+v", err, msg)
 	}
-	if _, err := store.MarkRead(ctx, conv.ID, userID, msg.Seq, msg.ID); err != nil {
+	if _, err := store.MarkRead(tenantCtx, conv.ID, userID, msg.Seq, msg.ID); err != nil {
 		t.Fatalf("MarkRead adopted failed: %v", err)
 	}
-	if _, err := store.UpsertAgentProfile(ctx, AgentProfile{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Slug: "architect", Name: "Architect"}); err != nil {
+	if _, err := store.UpsertAgentProfile(tenantCtx, AgentProfile{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Slug: "architect", Name: "Architect"}); err != nil {
 		t.Fatalf("UpsertAgentProfile adopted failed: %v", err)
 	}
-	if prof, err := store.GetAgentProfileBySlug(ctx, orgID, "architect"); err != nil || prof.Name != "Architect" {
+	if prof, err := store.GetAgentProfileBySlug(tenantCtx, orgID, "architect"); err != nil || prof.Name != "Architect" {
 		t.Fatalf("GetAgentProfileBySlug adopted failed: err=%v prof=%+v", err, prof)
 	}
-	if profs, err := store.ListAgentProfiles(ctx, orgID, "eng"); err != nil || len(profs) != 1 {
+	if profs, err := store.ListAgentProfiles(tenantCtx, orgID, "eng"); err != nil || len(profs) != 1 {
 		t.Fatalf("ListAgentProfiles adopted failed: err=%v profs=%+v", err, profs)
 	}
-	if hits, err := store.SearchConversations(ctx, "Legacy", []string{"eng"}, 10); err != nil || len(hits) != 1 {
+	if hits, err := store.SearchConversations(tenantCtx, "Legacy", []string{"eng"}, 10); err != nil || len(hits) != 1 {
 		t.Fatalf("SearchConversations adopted failed: err=%v hits=%+v", err, hits)
 	}
-	if removed, err := store.DeleteBySpace(ctx, spaceID, "eng"); err != nil || removed != 4 {
+	if removed, err := store.DeleteBySpace(tenantCtx, spaceID, "eng"); err != nil || removed != 4 {
 		t.Fatalf("DeleteBySpace adopted failed: err=%v removed=%d", err, removed)
 	}
 	store.Close()
@@ -278,13 +279,13 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_hub_chat TO
 	if !fresh.groupsHasSpaceSlug || !fresh.conversationsHasSpaceSlug || !fresh.agentProfilesHasSpaceSlug {
 		t.Fatalf("expected space_slug enabled on fresh hub-chat schema")
 	}
-	if _, err := fresh.CreateConversation(ctx, Conversation{SpaceSlug: "eng", Title: "Eng Room", Kind: "channel"}, nil); err != nil {
+	if _, err := fresh.CreateConversation(tenantCtx, Conversation{OrgID: orgID, SpaceSlug: "eng", Title: "Eng Room", Kind: "channel"}, nil); err != nil {
 		t.Fatalf("CreateConversation fresh: %v", err)
 	}
-	if _, err := fresh.CreateConversation(ctx, Conversation{SpaceSlug: "fin", Title: "Fin Room", Kind: "channel"}, nil); err != nil {
+	if _, err := fresh.CreateConversation(tenantCtx, Conversation{OrgID: orgID, SpaceSlug: "fin", Title: "Fin Room", Kind: "channel"}, nil); err != nil {
 		t.Fatalf("CreateConversation fresh 2: %v", err)
 	}
-	if list, err := fresh.ListConversations(ctx, "eng"); err != nil || len(list) != 1 {
+	if list, err := fresh.ListConversations(tenantCtx, "eng"); err != nil || len(list) != 1 {
 		t.Fatalf("expected space_slug filter on fresh hub-chat, got err=%v len=%d", err, len(list))
 	}
 }

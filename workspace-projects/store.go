@@ -1020,7 +1020,7 @@ func slugify(s string) string {
 
 // PGStore persists workspace-projects strictly inside app_workspace_projects.*.
 type PGStore struct {
-	pool                 *pgxpool.Pool
+	pool                 *suitekit.TenantPool
 	projectsHasSpaceSlug bool
 }
 
@@ -1042,7 +1042,7 @@ func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 
 func newPGStoreWithColumns(pool *pgxpool.Pool, cols suitekit.SchemaColumns) *PGStore {
 	return &PGStore{
-		pool:                 pool,
+		pool:                 suitekit.NewTenantPool(pool),
 		projectsHasSpaceSlug: cols.Has("projects", "space_slug"),
 	}
 }
@@ -1058,6 +1058,7 @@ func (s *PGStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 func (s *PGStore) Close()                         { s.pool.Close() }
 
 func (s *PGStore) CreateProject(ctx context.Context, proj Project) (*Project, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, proj.OrgID, "")
 	proj.Name = strings.TrimSpace(proj.Name)
 	if proj.Name == "" {
 		return nil, fmt.Errorf("%w: project name is required", ErrInvalidInput)
@@ -1481,6 +1482,7 @@ WHERE project_id = $1::uuid AND user_id = $2::uuid`, projectID, uid).Scan(&role)
 }
 
 func (s *PGStore) AddLink(ctx context.Context, link ProjectLink) (*ProjectLink, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, link.OrgID, "")
 	if err := validateProjectLink(&link); err != nil {
 		return nil, err
 	}
@@ -1611,6 +1613,7 @@ ORDER BY pinned DESC, weight DESC, target_uri ASC, created_at ASC`
 }
 
 func (s *PGStore) ProposeMemory(ctx context.Context, mem ProjectMemory) (*ProjectMemory, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, mem.OrgID, "")
 	if err := validateProjectMemory(&mem); err != nil {
 		return nil, err
 	}

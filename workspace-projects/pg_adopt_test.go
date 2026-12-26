@@ -143,28 +143,29 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_projects TO
 		t.Fatalf("expected projectsHasSpaceSlug=false on adopted legacy schema")
 	}
 
-	projs, err := store.ListProjects(ctx, "eng")
+	tenantCtx := suitekit.WithTenantContext(ctx, orgID, "")
+	projs, err := store.ListProjects(tenantCtx, "eng")
 	if err != nil || len(projs) != 1 || projs[0].ID != legacyProjID {
 		t.Fatalf("ListProjects adopted failed: err=%v projs=%+v", err, projs)
 	}
-	created, err := store.CreateProject(ctx, Project{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Name: "Adopted New Project", OwnerID: suitekit.NewUUID()})
+	created, err := store.CreateProject(tenantCtx, Project{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Name: "Adopted New Project", OwnerID: suitekit.NewUUID()})
 	if err != nil {
 		t.Fatalf("CreateProject adopted failed: %v", err)
 	}
-	if _, err := store.AddLink(ctx, ProjectLink{ProjectID: created.ID, TargetURI: "fdb://eng/workspace-projects/project/" + created.ID}); err != nil {
+	if _, err := store.AddLink(tenantCtx, ProjectLink{ProjectID: created.ID, TargetURI: "fdb://eng/workspace-projects/project/" + created.ID}); err != nil {
 		t.Fatalf("AddLink adopted failed: %v", err)
 	}
-	mem, err := store.ProposeMemory(ctx, ProjectMemory{ProjectID: created.ID, Title: "Decision 1", ContentMD: "Keep isolated schema"})
+	mem, err := store.ProposeMemory(tenantCtx, ProjectMemory{ProjectID: created.ID, Title: "Decision 1", ContentMD: "Keep isolated schema"})
 	if err != nil {
 		t.Fatalf("ProposeMemory adopted failed: %v", err)
 	}
-	if _, err := store.ApproveMemory(ctx, created.ID, mem.ID, suitekit.NewUUID()); err != nil {
+	if _, err := store.ApproveMemory(tenantCtx, created.ID, mem.ID, suitekit.NewUUID()); err != nil {
 		t.Fatalf("ApproveMemory adopted failed: %v", err)
 	}
-	if hits, err := store.SearchProjects(ctx, "Legacy", []string{"eng"}, 10); err != nil || len(hits) != 1 {
+	if hits, err := store.SearchProjects(tenantCtx, "Legacy", []string{"eng"}, 10); err != nil || len(hits) != 1 {
 		t.Fatalf("SearchProjects adopted failed: err=%v hits=%+v", err, hits)
 	}
-	if removed, err := store.DeleteBySpace(ctx, spaceID, "eng"); err != nil || removed != 2 {
+	if removed, err := store.DeleteBySpace(tenantCtx, spaceID, "eng"); err != nil || removed != 2 {
 		t.Fatalf("DeleteBySpace adopted failed: err=%v removed=%d", err, removed)
 	}
 	store.Close()
@@ -179,13 +180,13 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_projects TO
 	if !fresh.projectsHasSpaceSlug {
 		t.Fatalf("expected projectsHasSpaceSlug=true on fresh schema")
 	}
-	if _, err := fresh.CreateProject(ctx, Project{SpaceSlug: "eng", Name: "Eng Proj"}); err != nil {
+	if _, err := fresh.CreateProject(tenantCtx, Project{OrgID: orgID, SpaceSlug: "eng", Name: "Eng Proj"}); err != nil {
 		t.Fatalf("CreateProject fresh: %v", err)
 	}
-	if _, err := fresh.CreateProject(ctx, Project{SpaceSlug: "fin", Name: "Fin Proj"}); err != nil {
+	if _, err := fresh.CreateProject(tenantCtx, Project{OrgID: orgID, SpaceSlug: "fin", Name: "Fin Proj"}); err != nil {
 		t.Fatalf("CreateProject fresh 2: %v", err)
 	}
-	if list, err := fresh.ListProjects(ctx, "eng"); err != nil || len(list) != 1 {
+	if list, err := fresh.ListProjects(tenantCtx, "eng"); err != nil || len(list) != 1 {
 		t.Fatalf("expected space_slug filter on fresh projects, got err=%v len=%d", err, len(list))
 	}
 }

@@ -147,6 +147,22 @@ def validate_migrations(ext_dir: pathlib.Path, expected_schema: str, expected_ta
             errs.append(f"{rel_dir}/migrations: table {expected_schema}.{tbl} missing ENABLE ROW LEVEL SECURITY")
         if not force_re.search(combined_sql):
             errs.append(f"{rel_dir}/migrations: table {expected_schema}.{tbl} missing FORCE ROW LEVEL SECURITY")
+        policy_re = re.compile(
+            rf"CREATE\s+POLICY\s+\S+\s+ON\s+{re.escape(expected_schema)}\.{re.escape(tbl)}\b",
+            re.IGNORECASE,
+        )
+        if not policy_re.search(combined_sql):
+            errs.append(f"{rel_dir}/migrations: table {expected_schema}.{tbl} missing CREATE POLICY")
+
+    fail_open_org_rls_re = re.compile(
+        r"NULLIF\s*\(\s*current_setting\s*\(\s*'fdbase\.org_id'\s*,\s*true\s*\)\s*,\s*''\s*\)\s+IS\s+NULL\s+OR",
+        re.IGNORECASE,
+    )
+    if fail_open_org_rls_re.search(combined_sql):
+        errs.append(
+            f"{rel_dir}/migrations: forbidden fail-open org_id RLS policy "
+            "(must require org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))"
+        )
 
     if ext_dir.name == "workspace-hub-chat" and re.search(r"\bCREATE\s+TABLE\b.*\bagent_runs\b", combined_sql, re.IGNORECASE):
         errs.append(f"{rel_dir}/migrations: must NOT define agent_runs table (owned by core host)")

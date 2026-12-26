@@ -197,17 +197,18 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_calendar TO
 		t.Fatalf("expected space_slug absent on adopted legacy tables")
 	}
 
-	cals, err := store.ListCalendars(ctx, CalendarFilter{SpaceSlug: "engineering"})
+	tenantCtx := suitekit.WithTenantContext(ctx, legacyOrgID, "")
+	cals, err := store.ListCalendars(tenantCtx, CalendarFilter{SpaceSlug: "engineering"})
 	if err != nil || len(cals) != 1 || cals[0].ID != legacyCalID {
 		t.Fatalf("ListCalendars on adopted schema failed: err=%v cals=%+v", err, cals)
 	}
 
-	newCal, err := store.CreateCalendar(ctx, Calendar{OrgID: legacyOrgID, SpaceID: legacySpaceID, SpaceSlug: "engineering", Name: "New Cal"})
+	newCal, err := store.CreateCalendar(tenantCtx, Calendar{OrgID: legacyOrgID, SpaceID: legacySpaceID, SpaceSlug: "engineering", Name: "New Cal"})
 	if err != nil {
 		t.Fatalf("CreateCalendar on adopted schema failed: %v", err)
 	}
 	start := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
-	ev, err := store.CreateEvent(ctx, Event{
+	ev, err := store.CreateEvent(tenantCtx, Event{
 		CalendarID: newCal.ID,
 		SpaceSlug:  "engineering",
 		Title:      "Adopted Standup",
@@ -217,16 +218,16 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_calendar TO
 	if err != nil {
 		t.Fatalf("CreateEvent on adopted schema failed: %v", err)
 	}
-	if got, err := store.GetEvent(ctx, ev.ID); err != nil || got.Title != "Adopted Standup" {
+	if got, err := store.GetEvent(tenantCtx, ev.ID); err != nil || got.Title != "Adopted Standup" {
 		t.Fatalf("GetEvent on adopted schema failed: err=%v got=%+v", err, got)
 	}
-	if evs, err := store.ListEvents(ctx, EventFilter{SpaceSlug: "engineering", CalendarID: newCal.ID}); err != nil || len(evs) != 1 {
+	if evs, err := store.ListEvents(tenantCtx, EventFilter{SpaceSlug: "engineering", CalendarID: newCal.ID}); err != nil || len(evs) != 1 {
 		t.Fatalf("ListEvents on adopted schema failed: err=%v evs=%+v", err, evs)
 	}
-	if hits, err := store.SearchEvents(ctx, SearchFilter{Query: "Standup", SpaceSlugs: []string{"engineering"}, Limit: 10}); err != nil || len(hits) != 1 {
+	if hits, err := store.SearchEvents(tenantCtx, SearchFilter{Query: "Standup", SpaceSlugs: []string{"engineering"}, Limit: 10}); err != nil || len(hits) != 1 {
 		t.Fatalf("SearchEvents on adopted schema failed: err=%v hits=%+v", err, hits)
 	}
-	if removed, err := store.DeleteBySpace(ctx, legacySpaceID, "engineering"); err != nil || removed != 2 {
+	if removed, err := store.DeleteBySpace(tenantCtx, legacySpaceID, "engineering"); err != nil || removed != 2 {
 		t.Fatalf("DeleteBySpace on adopted schema failed: err=%v removed=%d", err, removed)
 	}
 	store.Close()
@@ -241,14 +242,14 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_calendar TO
 	if !freshStore.calendarsHasSpaceSlug || !freshStore.eventsHasSpaceSlug {
 		t.Fatalf("expected space_slug present on fresh schema")
 	}
-	c1, err := freshStore.CreateCalendar(ctx, Calendar{SpaceSlug: "eng", Name: "Eng"})
+	c1, err := freshStore.CreateCalendar(tenantCtx, Calendar{OrgID: legacyOrgID, SpaceSlug: "eng", Name: "Eng"})
 	if err != nil {
 		t.Fatalf("CreateCalendar fresh: %v", err)
 	}
-	if _, err := freshStore.CreateCalendar(ctx, Calendar{SpaceSlug: "fin", Name: "Fin"}); err != nil {
+	if _, err := freshStore.CreateCalendar(tenantCtx, Calendar{OrgID: legacyOrgID, SpaceSlug: "fin", Name: "Fin"}); err != nil {
 		t.Fatalf("CreateCalendar fresh 2: %v", err)
 	}
-	engCals, err := freshStore.ListCalendars(ctx, CalendarFilter{SpaceSlug: "eng"})
+	engCals, err := freshStore.ListCalendars(tenantCtx, CalendarFilter{SpaceSlug: "eng"})
 	if err != nil || len(engCals) != 1 || engCals[0].ID != c1.ID {
 		t.Fatalf("expected space_slug filtering on fresh schema, got err=%v cals=%+v", err, engCals)
 	}

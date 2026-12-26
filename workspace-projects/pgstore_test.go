@@ -51,7 +51,7 @@ func TestProjectsPGStoreEndToEnd(t *testing.T) {
 
 	// Verify zero cross-public FKs in PostgreSQL catalog.
 	var badFKCount int
-	if err := store.pool.QueryRow(ctx, `
+	if err := store.pool.RawPool().QueryRow(ctx, `
 SELECT count(*)
 FROM pg_constraint c
 JOIN pg_class src ON src.oid = c.conrelid
@@ -73,8 +73,9 @@ WHERE c.contype = 'f'
 	bobID := suitekit.NewUUID()
 	attackerID := suitekit.NewUUID()
 	spaceSlug := "pg-proj-" + suitekit.NewUUID()[:8]
+	ctx = suitekit.WithTenantContext(ctx, orgID, "")
 	t.Cleanup(func() {
-		_, _ = store.DeleteBySpace(context.Background(), spaceID, spaceSlug)
+		_, _ = store.DeleteBySpace(suitekit.WithTenantContext(context.Background(), orgID, ""), spaceID, spaceSlug)
 	})
 
 	if _, err := store.GetProject(ctx, "not-a-uuid"); !errors.Is(err, ErrNotFound) {
@@ -373,5 +374,12 @@ WHERE c.contype = 'f'
 	}
 	if _, err := store.GetProject(ctx, proj.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected project purged after DeleteBySpace, got %v", err)
+	}
+}
+
+func TestProjectsPGStoreFailsClosedWithoutTenantContext(t *testing.T) {
+	store := &PGStore{pool: suitekit.NewTenantPool(nil)}
+	if _, err := store.GetProject(context.Background(), suitekit.NewUUID()); !errors.Is(err, suitekit.ErrMissingTenantOrgID) {
+		t.Fatalf("expected ErrMissingTenantOrgID without tenant context, got %v", err)
 	}
 }

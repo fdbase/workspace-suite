@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,10 +12,76 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrMissingTenantOrgID is returned fail-closed whenever an RLS-scoped PostgreSQL query or
+// transaction is attempted without a non-empty tenant org_id.
+var ErrMissingTenantOrgID = errors.New("suitekit: tenant org_id is required for RLS-scoped PostgreSQL access")
+
+type tenantContextKey struct{}
+
+type tenantScope struct {
+	orgID   string
+	spaceID string
+}
+
+// WithTenantContext attaches the authoritative tenant org_id (and optional space_id) to ctx so
+// TenantPool automatically scopes every transaction with PostgreSQL RLS session GUCs.
+func WithTenantContext(ctx context.Context, orgID, spaceID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tenantContextKey{}, tenantScope{
+		orgID:   strings.TrimSpace(orgID),
+		spaceID: strings.TrimSpace(spaceID),
+	})
+}
+
+// WithTenantContextIfMissing attaches orgID/spaceID only when ctx does not already carry a non-empty org_id.
+func WithTenantContextIfMissing(ctx context.Context, orgID, spaceID string) context.Context {
+	if existingOrg, _, ok := TenantFromContext(ctx); ok && existingOrg != "" {
+		return ctx
+	}
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return ctx
+	}
+	return WithTenantContext(ctx, orgID, spaceID)
+}
+
+// TenantFromContext extracts the tenant org_id and optional space_id attached to ctx.
+func TenantFromContext(ctx context.Context) (orgID, spaceID string, ok bool) {
+	if ctx == nil {
+		return "", "", false
+	}
+	sc, ok := ctx.Value(tenantContextKey{}).(tenantScope)
+	if !ok || sc.orgID == "" {
+		return "", "", false
+	}
+	return sc.orgID, sc.spaceID, true
+}
+
+// ExtractOrgIDFromEvent returns the organization UUID/ID from a CloudEvent envelope or JSON payload.
+func ExtractOrgIDFromEvent(evt *extsdk.DomainEvent) string {
+	if evt == nil {
+		return ""
+	}
+	if len(evt.Data) > 0 {
+		var payload struct {
+			OrgID string `json:"org_id"`
+		}
+		if json.Unmarshal(evt.Data, &payload) == nil {
+			if id := strings.TrimSpace(payload.OrgID); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
 
 const (
 	// PGSQLStateInsufficientPrivilege is PostgreSQL SQLSTATE 42501 (insufficient_privilege / must be owner).
@@ -473,7 +540,12 @@ ON CONFLICT (version) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = E
 
 // WithTenantTx runs fn inside a transaction with transaction-local fdbase.org_id and fdbase.space_id
 // settings populated so PostgreSQL FORCE ROW LEVEL SECURITY policies strictly isolate tenant rows.
+// Fails closed with ErrMissingTenantOrgID if orgID is blank.
 func WithTenantTx(ctx context.Context, pool *pgxpool.Pool, orgID, spaceID string, fn func(pgx.Tx) error) error {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return ErrMissingTenantOrgID
+	}
 	if pool == nil {
 		return errors.New("pg pool is nil")
 	}
@@ -481,10 +553,10 @@ func WithTenantTx(ctx context.Context, pool *pgxpool.Pool, orgID, spaceID string
 	if err != nil {
 		return fmt.Errorf("begin tenant tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if _, err := tx.Exec(ctx,
 		`SELECT set_config('fdbase.org_id', $1, true), set_config('fdbase.space_id', $2, true)`,
-		strings.TrimSpace(orgID),
+		orgID,
 		strings.TrimSpace(spaceID),
 	); err != nil {
 		return fmt.Errorf("set tenant rls context: %w", err)
@@ -493,6 +565,185 @@ func WithTenantTx(ctx context.Context, pool *pgxpool.Pool, orgID, spaceID string
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// TenantPool wraps a *pgxpool.Pool so every Exec, Query, QueryRow, Begin, and BeginTx call
+// enforces fail-closed tenant RLS context via transaction-local set_config('fdbase.org_id', ...)
+// and optional set_config('fdbase.space_id', ...).
+type TenantPool struct {
+	pool *pgxpool.Pool
+}
+
+// NewTenantPool wraps pool in a fail-closed RLS-enforcing TenantPool.
+func NewTenantPool(pool *pgxpool.Pool) *TenantPool {
+	return &TenantPool{pool: pool}
+}
+
+// RawPool returns the underlying *pgxpool.Pool for non-tenant infrastructure operations
+// (e.g. LISTEN/NOTIFY or catalog introspection).
+func (tp *TenantPool) RawPool() *pgxpool.Pool {
+	if tp == nil {
+		return nil
+	}
+	return tp.pool
+}
+
+// Ping verifies database connectivity.
+func (tp *TenantPool) Ping(ctx context.Context) error {
+	if tp == nil || tp.pool == nil {
+		return errors.New("pg pool is nil")
+	}
+	return tp.pool.Ping(ctx)
+}
+
+// Close closes the underlying connection pool.
+func (tp *TenantPool) Close() {
+	if tp != nil && tp.pool != nil {
+		tp.pool.Close()
+	}
+}
+
+// WithTenantTx delegates to suitekit.WithTenantTx on the underlying pool.
+func (tp *TenantPool) WithTenantTx(ctx context.Context, orgID, spaceID string, fn func(pgx.Tx) error) error {
+	if tp == nil || tp.pool == nil {
+		return errors.New("pg pool is nil")
+	}
+	return WithTenantTx(ctx, tp.pool, orgID, spaceID, fn)
+}
+
+func (tp *TenantPool) resolveScope(ctx context.Context) (string, string, error) {
+	orgID, spaceID, ok := TenantFromContext(ctx)
+	if !ok || orgID == "" {
+		return "", "", ErrMissingTenantOrgID
+	}
+	if tp == nil || tp.pool == nil {
+		return "", "", errors.New("pg pool is nil")
+	}
+	return orgID, spaceID, nil
+}
+
+// Begin opens a transaction with transaction-local fdbase.org_id / fdbase.space_id GUCs set.
+func (tp *TenantPool) Begin(ctx context.Context) (pgx.Tx, error) {
+	return tp.BeginTx(ctx, pgx.TxOptions{})
+}
+
+// BeginTx opens a transaction with txOptions and transaction-local fdbase.org_id / fdbase.space_id GUCs set.
+func (tp *TenantPool) BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error) {
+	orgID, spaceID, err := tp.resolveScope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := tp.pool.BeginTx(ctx, txOptions)
+	if err != nil {
+		return nil, fmt.Errorf("begin tenant tx: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT set_config('fdbase.org_id', $1, true), set_config('fdbase.space_id', $2, true)`,
+		orgID,
+		spaceID,
+	); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, fmt.Errorf("set tenant rls context: %w", err)
+	}
+	return tx, nil
+}
+
+// Exec executes a statement inside a fail-closed tenant RLS transaction via WithTenantTx.
+func (tp *TenantPool) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	orgID, spaceID, err := tp.resolveScope(ctx)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	var tag pgconn.CommandTag
+	err = WithTenantTx(ctx, tp.pool, orgID, spaceID, func(tx pgx.Tx) error {
+		var execErr error
+		tag, execErr = tx.Exec(ctx, sql, args...)
+		return execErr
+	})
+	return tag, err
+}
+
+// Query executes a query inside a fail-closed tenant RLS transaction; closing or exhausting the
+// returned pgx.Rows deterministically commits/rolls back the transaction and releases the conn.
+func (tp *TenantPool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	tx, err := tp.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	return &tenantRows{Rows: rows, ctx: ctx, tx: tx}, nil
+}
+
+// QueryRow executes a single-row query inside a fail-closed tenant RLS transaction; Scan commits
+// or rolls back the transaction deterministically.
+func (tp *TenantPool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	tx, err := tp.Begin(ctx)
+	if err != nil {
+		return errRow{err: err}
+	}
+	return &tenantRow{
+		row: tx.QueryRow(ctx, sql, args...),
+		ctx: ctx,
+		tx:  tx,
+	}
+}
+
+type errRow struct{ err error }
+
+func (r errRow) Scan(_ ...any) error { return r.err }
+
+type tenantRow struct {
+	row pgx.Row
+	ctx context.Context
+	tx  pgx.Tx
+}
+
+func (r *tenantRow) Scan(dest ...any) error {
+	err := r.row.Scan(dest...)
+	if err != nil {
+		_ = r.tx.Rollback(context.WithoutCancel(r.ctx))
+		return err
+	}
+	return r.tx.Commit(context.WithoutCancel(r.ctx))
+}
+
+type tenantRows struct {
+	pgx.Rows
+	ctx    context.Context
+	tx     pgx.Tx
+	closed bool
+}
+
+func (r *tenantRows) finish() {
+	if r.closed {
+		return
+	}
+	r.closed = true
+	r.Rows.Close()
+	if r.Rows.Err() != nil {
+		_ = r.tx.Rollback(context.WithoutCancel(r.ctx))
+		return
+	}
+	_ = r.tx.Commit(context.WithoutCancel(r.ctx))
+}
+
+func (r *tenantRows) Next() bool {
+	if r.closed {
+		return false
+	}
+	if r.Rows.Next() {
+		return true
+	}
+	r.finish()
+	return false
+}
+
+func (r *tenantRows) Close() {
+	r.finish()
 }
 
 // InspectSchemaColumns queries information_schema.columns for all tables visible to the connected

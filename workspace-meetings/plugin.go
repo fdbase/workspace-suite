@@ -1429,6 +1429,9 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	if err := requireAuthenticated(inv.Principal); err != nil {
 		return suitekit.ToolErr(err.Error()), nil
 	}
+	if strings.TrimSpace(inv.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, inv.Principal.OrgID, "")
+	}
 
 	switch inv.ToolName {
 	case ToolListMeetings:
@@ -1682,6 +1685,9 @@ func (p *Plugin) Search(ctx context.Context, principal extsdk.Principal, q extsd
 	if err := authorizeAccess(principal, principal.OrgID, "", "", accessRead); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, principal.OrgID, "")
+	}
 	spaceSlugs := q.SpaceSlugs
 	if len(spaceSlugs) == 0 && strings.TrimSpace(principal.SpaceSlug) != "" && !isOrgAdminRole(principal.Role) {
 		spaceSlugs = []string{strings.TrimSpace(principal.SpaceSlug)}
@@ -1721,6 +1727,9 @@ func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal
 	if err := requireAuthenticated(principal); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, principal.OrgID, "")
+	}
 	parsed, err := extsdk.ParseURI(rawURI)
 	if err != nil {
 		return nil, err
@@ -1759,6 +1768,9 @@ func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal
 func (p *Plugin) HandleEvent(ctx context.Context, evt *extsdk.DomainEvent) error {
 	if evt == nil {
 		return nil
+	}
+	if orgID := suitekit.ExtractOrgIDFromEvent(evt); orgID != "" {
+		ctx = suitekit.WithTenantContext(ctx, orgID, "")
 	}
 	switch evt.Type {
 	case extsdk.EventSpaceDeleted:
@@ -1921,6 +1933,9 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 	}
 	if err := requireAuthenticated(req.Principal); err != nil {
 		return mapMeetingErr(err), nil
+	}
+	if strings.TrimSpace(req.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, req.Principal.OrgID, "")
 	}
 
 	segs := suitekit.PathSegments(req.Path)

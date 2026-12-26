@@ -530,6 +530,9 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	if err := requireAuthenticated(inv.Principal); err != nil {
 		return suitekit.ToolErr(err.Error()), nil
 	}
+	if strings.TrimSpace(inv.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, inv.Principal.OrgID, "")
+	}
 
 	switch inv.ToolName {
 	case ToolListConversations:
@@ -775,6 +778,9 @@ func (p *Plugin) Search(ctx context.Context, principal extsdk.Principal, q extsd
 	if err := requireAuthenticated(principal); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, principal.OrgID, "")
+	}
 	restrictSpaces, allowedKeys := allowedSpaceKeysForPrincipal(principal)
 	convs, err := p.store.SearchConversationsAuthorized(ctx, ConversationSearchFilter{
 		Query:            q.Query,
@@ -818,6 +824,9 @@ func (p *Plugin) Search(ctx context.Context, principal extsdk.Principal, q extsd
 func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal, rawURI string) (*extsdk.ResolvedResource, error) {
 	if err := requireAuthenticated(principal); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, principal.OrgID, "")
 	}
 	parsed, err := extsdk.ParseURI(rawURI)
 	if err != nil {
@@ -901,6 +910,9 @@ func (p *Plugin) HandleEvent(ctx context.Context, evt *extsdk.DomainEvent) error
 	if evt == nil {
 		return nil
 	}
+	if orgID := suitekit.ExtractOrgIDFromEvent(evt); orgID != "" {
+		ctx = suitekit.WithTenantContext(ctx, orgID, "")
+	}
 	switch evt.Type {
 	case extsdk.EventSpaceDeleted:
 		spaceID, spaceSlug := suitekit.ExtractSpaceKeysFromEvent(evt)
@@ -953,6 +965,9 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 	// Every API endpoint requires an authenticated Principal.
 	if err := requireAuthenticated(req.Principal); err != nil {
 		return mapHubErr(err), nil
+	}
+	if strings.TrimSpace(req.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, req.Principal.OrgID, "")
 	}
 
 	// GET /mobile/summary (L1 Tone IR mobile fallback summary)

@@ -946,7 +946,7 @@ func normalizeAttachmentKind(kind string, allowAudio bool) (string, error) {
 
 // PGStore persists workspace-meetings strictly inside app_workspace_meetings.*.
 type PGStore struct {
-	pool                         *pgxpool.Pool
+	pool                         *suitekit.TenantPool
 	meetingsHasSpaceSlug         bool
 	meetingsHasADR0011Cols       bool
 	meetingsHasPromoteCols       bool
@@ -992,7 +992,7 @@ func newPGStoreWithMetadata(pool *pgxpool.Pool, cols suitekit.SchemaColumns, all
 
 func newPGStoreWithMetadataExt(pool *pgxpool.Pool, cols suitekit.SchemaColumns, allowAudio, allowExtSources bool) *PGStore {
 	return &PGStore{
-		pool:                         pool,
+		pool:                         suitekit.NewTenantPool(pool),
 		meetingsHasSpaceSlug:         cols.Has("meetings", "space_slug"),
 		meetingsHasADR0011Cols:       cols.Has("meetings", "search_tokens") && cols.Has("meetings", "raw_segments_json") && cols.Has("meetings", "speaker_centroids_json") && cols.Has("meetings", "speaker_matches_json"),
 		meetingsHasPromoteCols:       cols.Has("meetings", "promoted_from_meeting_id") && cols.Has("meetings", "promoted_by") && cols.Has("meetings", "promoted_at") && cols.Has("meetings", "capture_session_id"),
@@ -1049,6 +1049,7 @@ func (s *PGStore) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 func (s *PGStore) Close()                         { s.pool.Close() }
 
 func (s *PGStore) CreateMeeting(ctx context.Context, mt Meeting) (*Meeting, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, mt.OrgID, "")
 	prepared, err := prepareMeetingForCreate(mt, true)
 	if err != nil {
 		return nil, err
@@ -1184,6 +1185,7 @@ func escapeLikePattern(q string) string {
 }
 
 func (s *PGStore) ListMeetings(ctx context.Context, filter ListMeetingsFilter) ([]Meeting, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, filter.OrgID, "")
 	orgID := strings.TrimSpace(filter.OrgID)
 	if !suitekit.IsUUID(orgID) {
 		return []Meeting{}, nil
@@ -1639,6 +1641,7 @@ func (s *PGStore) UpsertActionItems(ctx context.Context, id string, items []Acti
 }
 
 func (s *PGStore) AddAttachment(ctx context.Context, att MeetingAttachment) (*MeetingAttachment, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, att.OrgID, "")
 	att.Filename = strings.TrimSpace(att.Filename)
 	if att.MeetingID == "" || att.Filename == "" {
 		return nil, fmt.Errorf("%w: meeting_id and filename are required", ErrInvalidInput)
@@ -1734,6 +1737,7 @@ func (s *PGStore) DeleteAttachment(ctx context.Context, meetingID, attID string)
 }
 
 func (s *PGStore) CreateRule(ctx context.Context, rule MeetingRule) (*MeetingRule, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, rule.OrgID, "")
 	rule.Name = strings.TrimSpace(rule.Name)
 	if rule.Name == "" {
 		return nil, fmt.Errorf("%w: rule name is required", ErrInvalidInput)
@@ -1818,6 +1822,7 @@ WHERE id = $1::uuid`, slugExpr)
 }
 
 func (s *PGStore) ListRules(ctx context.Context, orgID, spaceSlug, kind string) ([]MeetingRule, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	orgID = strings.TrimSpace(orgID)
 	if !suitekit.IsUUID(orgID) {
 		return []MeetingRule{}, nil
@@ -1917,6 +1922,7 @@ func (s *PGStore) DeleteRule(ctx context.Context, id string) error {
 }
 
 func (s *PGStore) SearchMeetings(ctx context.Context, orgID, query string, spaceSlugs []string, limit int) ([]Meeting, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	if limit <= 0 {
 		limit = 20
 	}
@@ -1929,6 +1935,7 @@ func (s *PGStore) SearchMeetings(ctx context.Context, orgID, query string, space
 }
 
 func (s *PGStore) PurgeExpiredRaw(ctx context.Context, orgID string, now time.Time) (*PurgeResult, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	orgID = strings.TrimSpace(orgID)
 	if !suitekit.IsUUID(orgID) {
 		return &PurgeResult{PurgedMeetingIDs: []string{}}, nil

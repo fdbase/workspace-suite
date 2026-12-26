@@ -41,10 +41,10 @@ ALTER TABLE app_workspace_meetings.meeting_evidence_links FORCE ROW LEVEL SECURI
 DROP POLICY IF EXISTS p_ws_meeting_evidence_links_tenant ON app_workspace_meetings.meeting_evidence_links;
 CREATE POLICY p_ws_meeting_evidence_links_tenant ON app_workspace_meetings.meeting_evidence_links
     USING (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     )
     WITH CHECK (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     );

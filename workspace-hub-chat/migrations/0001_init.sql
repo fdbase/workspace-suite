@@ -189,11 +189,11 @@ ALTER TABLE app_workspace_hub_chat.conversation_groups FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_conv_groups_tenant ON app_workspace_hub_chat.conversation_groups;
 CREATE POLICY p_ws_conv_groups_tenant ON app_workspace_hub_chat.conversation_groups
     USING (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     )
     WITH CHECK (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     );
 
@@ -202,11 +202,11 @@ ALTER TABLE app_workspace_hub_chat.conversations FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_conversations_tenant ON app_workspace_hub_chat.conversations;
 CREATE POLICY p_ws_conversations_tenant ON app_workspace_hub_chat.conversations
     USING (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     )
     WITH CHECK (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     );
 
@@ -218,7 +218,7 @@ CREATE POLICY p_ws_conv_participants_tenant ON app_workspace_hub_chat.conversati
         EXISTS (
             SELECT 1 FROM app_workspace_hub_chat.conversations c
             WHERE c.id = conversation_id
-              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND c.org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
               AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
         )
     )
@@ -226,7 +226,7 @@ CREATE POLICY p_ws_conv_participants_tenant ON app_workspace_hub_chat.conversati
         EXISTS (
             SELECT 1 FROM app_workspace_hub_chat.conversations c
             WHERE c.id = conversation_id
-              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND c.org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
               AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
         )
     );
@@ -239,7 +239,7 @@ CREATE POLICY p_ws_conv_messages_tenant ON app_workspace_hub_chat.conversation_m
         EXISTS (
             SELECT 1 FROM app_workspace_hub_chat.conversations c
             WHERE c.id = conversation_id
-              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND c.org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
               AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
         )
     )
@@ -247,7 +247,7 @@ CREATE POLICY p_ws_conv_messages_tenant ON app_workspace_hub_chat.conversation_m
         EXISTS (
             SELECT 1 FROM app_workspace_hub_chat.conversations c
             WHERE c.id = conversation_id
-              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND c.org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
               AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
         )
     );
@@ -260,7 +260,7 @@ CREATE POLICY p_ws_conv_thread_reads_tenant ON app_workspace_hub_chat.conversati
         EXISTS (
             SELECT 1 FROM app_workspace_hub_chat.conversations c
             WHERE c.id = conversation_id
-              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND c.org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
               AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
         )
     )
@@ -268,7 +268,7 @@ CREATE POLICY p_ws_conv_thread_reads_tenant ON app_workspace_hub_chat.conversati
         EXISTS (
             SELECT 1 FROM app_workspace_hub_chat.conversations c
             WHERE c.id = conversation_id
-              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND c.org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
               AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
         )
     );
@@ -278,10 +278,10 @@ ALTER TABLE app_workspace_hub_chat.agent_profiles FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_agent_profiles_tenant ON app_workspace_hub_chat.agent_profiles;
 CREATE POLICY p_ws_agent_profiles_tenant ON app_workspace_hub_chat.agent_profiles
     USING (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     )
     WITH CHECK (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     );

@@ -1161,6 +1161,7 @@ func (s *PGStore) GetVoiceprintPolicy(ctx context.Context, orgID string) (Voicep
 	if !suitekit.IsUUID(orgID) {
 		return def, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	var policy string
 	var updatedBy *string
 	var updatedAt time.Time
@@ -1187,6 +1188,7 @@ func (s *PGStore) SetVoiceprintPolicy(ctx context.Context, orgID, policy, actorU
 	if !suitekit.IsUUID(orgID) {
 		return VoiceprintPolicyState{}, fmt.Errorf("%w: invalid org_id %q", ErrInvalidInput, orgID)
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	var savedPolicy string
 	var savedBy *string
 	var savedAt time.Time
@@ -1240,6 +1242,7 @@ func (s *PGStore) ListVoiceprints(ctx context.Context, orgID, ownerUserID string
 	if !suitekit.IsUUID(orgID) {
 		return []SpeakerVoiceprint{}, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	var (
 		rows pgx.Rows
 		err  error
@@ -1284,6 +1287,7 @@ func (s *PGStore) ListVoiceprints(ctx context.Context, orgID, ownerUserID string
 }
 
 func (s *PGStore) ListVoiceprintsWithPrototypes(ctx context.Context, orgID, ownerUserID string) ([]SpeakerVoiceprint, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	items, err := s.ListVoiceprints(ctx, orgID, ownerUserID)
 	if err != nil || len(items) == 0 {
 		return items, err
@@ -1324,6 +1328,7 @@ func (s *PGStore) GetVoiceprint(ctx context.Context, orgID, voiceprintID string)
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(voiceprintID) {
 		return nil, ErrNotFound
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	row := s.pool.QueryRow(ctx, `
 		SELECT sv.id::text, sv.org_id::text, sv.owner_user_id::text, sv.linked_user_id::text,
 		       sv.display_name, sv.role, sv.aliases, sv.embedding_model_id, sv.centroid_vec,
@@ -1346,6 +1351,7 @@ func (s *PGStore) FindVoiceprintByDisplayName(ctx context.Context, orgID, displa
 	if !suitekit.IsUUID(orgID) {
 		return nil, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	var row pgx.Row
 	if ownerUserID != "" && suitekit.IsUUID(ownerUserID) {
 		row = s.pool.QueryRow(ctx, `
@@ -1382,6 +1388,7 @@ func (s *PGStore) CreateVoiceprint(ctx context.Context, vp SpeakerVoiceprint, so
 	if !suitekit.IsUUID(vp.OrgID) {
 		return nil, fmt.Errorf("%w: org_id must be a valid UUID", ErrInvalidInput)
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, vp.OrgID, "")
 	aliasesJSON, _ := json.Marshal(normalizeUniqueStrings(vp.Aliases))
 	encodedVec := encodeFloat32Vec(vp.Centroid)
 	now := vp.CreatedAt.UTC()
@@ -1448,6 +1455,7 @@ func (s *PGStore) AddVoiceprintPrototype(ctx context.Context, orgID, voiceprintI
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(voiceprintID) {
 		return nil, ErrNotFound
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return nil, err
@@ -1567,6 +1575,7 @@ func (s *PGStore) DeleteVoiceprint(ctx context.Context, orgID, voiceprintID stri
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(voiceprintID) {
 		return ErrNotFound
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
@@ -1592,6 +1601,7 @@ func (s *PGStore) ListGlossaryTerms(ctx context.Context, orgID, spaceID, spaceSl
 	if !suitekit.IsUUID(orgID) {
 		return []GlossaryTerm{}, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	slugExpr := "''::text"
 	if s.glossaryHasSpaceSlug {
 		slugExpr = "space_slug"
@@ -1653,6 +1663,7 @@ func (s *PGStore) GetGlossaryTerm(ctx context.Context, orgID, termID string) (*G
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(termID) {
 		return nil, ErrNotFound
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	slugExpr := "''::text"
 	if s.glossaryHasSpaceSlug {
 		slugExpr = "space_slug"
@@ -1688,6 +1699,7 @@ func (s *PGStore) CreateGlossaryTerm(ctx context.Context, term GlossaryTerm) (*G
 	if !suitekit.IsUUID(term.OrgID) {
 		return nil, fmt.Errorf("%w: org_id must be a valid UUID", ErrInvalidInput)
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, term.OrgID, "")
 	now := time.Now().UTC()
 	var g GlossaryTerm
 	var spPtr, cbPtr *string
@@ -1737,6 +1749,7 @@ func (s *PGStore) DeleteGlossaryTerm(ctx context.Context, orgID, termID string) 
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(termID) {
 		return ErrNotFound
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	ct, err := s.pool.Exec(ctx, `DELETE FROM app_workspace_meetings.asr_glossary_terms WHERE id = $1::uuid AND org_id = $2::uuid`, termID, orgID)
 	if err != nil {
 		return err
@@ -1752,6 +1765,7 @@ func (s *PGStore) ListEvolutionCandidates(ctx context.Context, orgID, status str
 	if !suitekit.IsUUID(orgID) {
 		return []EvolutionCandidate{}, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	slugExpr := "''::text"
 	if s.evolutionHasSpaceSlug {
 		slugExpr = "space_slug"
@@ -1800,6 +1814,7 @@ func (s *PGStore) UpsertEvolutionCandidate(ctx context.Context, orgID, spaceID, 
 	if !suitekit.IsUUID(orgID) {
 		return nil, fmt.Errorf("%w: org_id must be a valid UUID", ErrInvalidInput)
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	slugExpr := "''::text"
 	if s.evolutionHasSpaceSlug {
 		slugExpr = "space_slug"
@@ -1893,6 +1908,7 @@ func (s *PGStore) UpdateEvolutionCandidateStatus(ctx context.Context, orgID, can
 	if !suitekit.IsUUID(orgID) || !suitekit.IsUUID(candidateID) {
 		return nil, fmt.Errorf("%w: evolution candidate %q", ErrNotFound, candidateID)
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	slugExpr := "''::text"
 	if s.evolutionHasSpaceSlug {
 		slugExpr = "space_slug"
@@ -2028,6 +2044,7 @@ func (s *PGStore) CreateCaptureSession(ctx context.Context, cs CaptureSession) (
 	if !suitekit.IsUUID(cs.OrgID) || !suitekit.IsUUID(cs.SpaceID) {
 		return nil, fmt.Errorf("%w: org_id and space_id must be valid UUIDs", ErrInvalidInput)
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, cs.OrgID, "")
 	metaBytes, _ := json.Marshal(cloneMetadataMap(cs.Metadata))
 	gapsBytes, _ := json.Marshal(normalizeCoverageGaps(cs.CoverageGaps))
 	now := cs.CreatedAt.UTC()
@@ -2125,6 +2142,7 @@ func (s *PGStore) ListCaptureSessions(ctx context.Context, orgID, spaceSlug stri
 	if !suitekit.IsUUID(orgID) {
 		return []CaptureSession{}, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	if limit <= 0 {
 		limit = 50
 	}
@@ -2583,6 +2601,7 @@ func (s *PGStore) QueryHonestCandidates(ctx context.Context, orgID string, space
 	if !suitekit.IsUUID(orgID) {
 		return []Meeting{}, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	validSpaceIDs := make([]string, 0, len(spaceIDs))
 	for _, sid := range spaceIDs {
 		if suitekit.IsUUID(sid) {
@@ -2652,6 +2671,7 @@ func (s *PGStore) ListCoverageSessions(ctx context.Context, orgID string, spaceI
 	if !suitekit.IsUUID(orgID) {
 		return []CaptureSession{}, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	validSpaceIDs := make([]string, 0, len(spaceIDs))
 	for _, sid := range spaceIDs {
 		if suitekit.IsUUID(sid) {
@@ -2696,6 +2716,7 @@ func (s *PGStore) ListCoverageMeetings(ctx context.Context, orgID string, spaceI
 	if !suitekit.IsUUID(orgID) {
 		return []Meeting{}, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	validSpaceIDs := make([]string, 0, len(spaceIDs))
 	for _, sid := range spaceIDs {
 		if suitekit.IsUUID(sid) {
@@ -2735,6 +2756,7 @@ func (s *PGStore) HasUnpromotedPersonalMatch(ctx context.Context, orgID, actorUs
 	if !s.meetingsHasSpaceSlug || !suitekit.IsUUID(orgID) || !suitekit.IsUUID(actorUserID) || strings.TrimSpace(query) == "" {
 		return false, nil
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, orgID, "")
 	validSearched := make([]string, 0, len(searchedSpaceIDs))
 	for _, sid := range searchedSpaceIDs {
 		if suitekit.IsUUID(sid) {
@@ -2846,6 +2868,7 @@ func (s *PGStore) CreateActionProposal(ctx context.Context, prop MeetingActionPr
 	if !suitekit.IsUUID(prop.OrgID) || !suitekit.IsUUID(prop.SpaceID) || !suitekit.IsUUID(prop.MeetingID) {
 		return nil, fmt.Errorf("%w: invalid proposal tenant/meeting UUIDs", ErrInvalidInput)
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, prop.OrgID, "")
 	if prop.ID == "" {
 		prop.ID = suitekit.NewUUID()
 	}

@@ -179,11 +179,11 @@ ALTER TABLE app_workspace_calendar.calendars FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_calendars_tenant ON app_workspace_calendar.calendars;
 CREATE POLICY p_ws_calendars_tenant ON app_workspace_calendar.calendars
     USING (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     )
     WITH CHECK (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     );
 
@@ -192,11 +192,11 @@ ALTER TABLE app_workspace_calendar.calendar_events FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_calendar_events_tenant ON app_workspace_calendar.calendar_events;
 CREATE POLICY p_ws_calendar_events_tenant ON app_workspace_calendar.calendar_events
     USING (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     )
     WITH CHECK (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     );
 
@@ -205,11 +205,11 @@ ALTER TABLE app_workspace_calendar.event_occurrences FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_event_occurrences_tenant ON app_workspace_calendar.event_occurrences;
 CREATE POLICY p_ws_event_occurrences_tenant ON app_workspace_calendar.event_occurrences
     USING (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     )
     WITH CHECK (
-        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
         AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
     );
 
@@ -217,12 +217,12 @@ ALTER TABLE app_workspace_calendar.calendar_sync_outbox ENABLE ROW LEVEL SECURIT
 ALTER TABLE app_workspace_calendar.calendar_sync_outbox FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_calendar_sync_outbox_tenant ON app_workspace_calendar.calendar_sync_outbox;
 CREATE POLICY p_ws_calendar_sync_outbox_tenant ON app_workspace_calendar.calendar_sync_outbox
-    USING (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
-    WITH CHECK (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true));
+    USING (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))
+    WITH CHECK (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''));
 
 ALTER TABLE app_workspace_calendar.calendar_reminder_dispatches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE app_workspace_calendar.calendar_reminder_dispatches FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_ws_calendar_reminder_dispatches_tenant ON app_workspace_calendar.calendar_reminder_dispatches;
 CREATE POLICY p_ws_calendar_reminder_dispatches_tenant ON app_workspace_calendar.calendar_reminder_dispatches
-    USING (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
-    WITH CHECK (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true));
+    USING (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))
+    WITH CHECK (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''));
