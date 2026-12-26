@@ -17,7 +17,7 @@ import (
 
 // PGStore persists workspace-calendar state strictly inside app_workspace_calendar.*.
 type PGStore struct {
-	pool                  *pgxpool.Pool
+	pool                  *suitekit.TenantPool
 	calendarsHasSpaceSlug bool
 	eventsHasSpaceSlug    bool
 }
@@ -40,7 +40,7 @@ func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 
 func newPGStoreWithColumns(pool *pgxpool.Pool, cols suitekit.SchemaColumns) *PGStore {
 	return &PGStore{
-		pool:                  pool,
+		pool:                  suitekit.NewTenantPool(pool),
 		calendarsHasSpaceSlug: cols.Has("calendars", "space_slug"),
 		eventsHasSpaceSlug:    cols.Has("calendar_events", "space_slug"),
 	}
@@ -112,6 +112,7 @@ func (s *PGStore) CreateCalendar(ctx context.Context, cal Calendar) (*Calendar, 
 	if !suitekit.IsUUID(cal.SpaceID) {
 		cal.SpaceID = suitekit.NewUUID()
 	}
+	ctx = suitekit.WithTenantContextIfMissing(ctx, cal.OrgID, "")
 	ownerUUID := optionalUUID(cal.OwnerID)
 
 	var err error
@@ -229,6 +230,7 @@ func escapeLikePattern(s string) string {
 }
 
 func (s *PGStore) ListCalendars(ctx context.Context, filter CalendarFilter) ([]Calendar, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, filter.OrgID, "")
 	if filter.FilterPrivate && strings.TrimSpace(filter.OrgID) == "" {
 		return []Calendar{}, nil
 	}
@@ -1135,6 +1137,7 @@ UPDATE app_workspace_calendar.calendar_events SET recurrence_horizon_until = $2 
 }
 
 func (s *PGStore) ListEvents(ctx context.Context, filter EventFilter) ([]Event, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, filter.OrgID, "")
 	if filter.FilterPrivate && strings.TrimSpace(filter.OrgID) == "" {
 		return []Event{}, nil
 	}
@@ -1239,6 +1242,7 @@ LIMIT $14`, s.eventSelectColumns("e"))
 }
 
 func (s *PGStore) ListOccurrences(ctx context.Context, filter EventFilter) ([]EventOccurrence, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, filter.OrgID, "")
 	if filter.FromUTC == nil || filter.ToUTC == nil {
 		return nil, fmt.Errorf("%w: from_utc and to_utc are required for occurrence expansion", ErrInvalidInput)
 	}
@@ -1393,6 +1397,7 @@ WHERE e.deleted_at IS NULL
 }
 
 func (s *PGStore) SearchEvents(ctx context.Context, filter SearchFilter) ([]Event, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, filter.OrgID, "")
 	if filter.FilterPrivate && strings.TrimSpace(filter.OrgID) == "" {
 		return []Event{}, nil
 	}

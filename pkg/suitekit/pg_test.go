@@ -28,10 +28,11 @@ func (r fakeBoolRow) Scan(dest ...any) error {
 }
 
 type fakeAdoptedPGExec struct {
-	schemaExists   bool
-	existingTables map[string]bool
-	executed       []string
-	execErrFn      func(stmt string) error
+	schemaExists     bool
+	existingTables   map[string]bool
+	appliedChecksums map[string]bool
+	executed         []string
+	execErrFn        func(stmt string) error
 }
 
 func (f *fakeAdoptedPGExec) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
@@ -47,6 +48,10 @@ func (f *fakeAdoptedPGExec) Exec(_ context.Context, sql string, _ ...any) (pgcon
 func (f *fakeAdoptedPGExec) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	if strings.Contains(sql, "information_schema.schemata") {
 		return fakeBoolRow{val: f.schemaExists}
+	}
+	if strings.Contains(sql, "schema_migrations") && len(args) >= 2 {
+		sum, _ := args[1].(string)
+		return fakeBoolRow{val: f.appliedChecksums[sum]}
 	}
 	if strings.Contains(sql, "information_schema.tables") && len(args) >= 2 {
 		tbl, _ := args[1].(string)
@@ -106,6 +111,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_ws_calendar_events_uid
 
 ALTER TABLE app_workspace_calendar.calendars
     ADD COLUMN IF NOT EXISTS space_slug TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE app_workspace_calendar.calendars ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_calendar.calendars FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_calendars_tenant ON app_workspace_calendar.calendars;
+CREATE POLICY p_ws_calendars_tenant ON app_workspace_calendar.calendars USING (true);
 `
 	exec := &fakeAdoptedPGExec{
 		schemaExists: true,
@@ -114,7 +124,11 @@ ALTER TABLE app_workspace_calendar.calendars
 			"calendar_events": true,
 		},
 		execErrFn: func(stmt string) error {
-			if strings.Contains(stmt, "CREATE INDEX") || strings.Contains(stmt, "CREATE UNIQUE INDEX") || strings.Contains(stmt, "ALTER TABLE") {
+			if strings.Contains(stmt, "CREATE INDEX") ||
+				strings.Contains(stmt, "CREATE UNIQUE INDEX") ||
+				strings.Contains(stmt, "ALTER TABLE") ||
+				strings.Contains(stmt, "POLICY") ||
+				strings.Contains(stmt, "schema_migrations") {
 				return &pgconn.PgError{
 					Code:    PGSQLStateInsufficientPrivilege,
 					Message: "must be owner of table calendars",
@@ -127,13 +141,92 @@ ALTER TABLE app_workspace_calendar.calendars
 	if err := ApplyMigrationSQL(context.Background(), exec, "app_workspace_calendar", migrationSQL); err != nil {
 		t.Fatalf("expected ApplyMigrationSQL to tolerate non-owner 42501 DDL on adopted tables, got: %v", err)
 	}
+	var sawLock, sawUnlock bool
 	for _, stmt := range exec.executed {
 		if strings.Contains(stmt, "CREATE SCHEMA") {
 			t.Fatalf("CREATE SCHEMA must be skipped when schema already exists")
 		}
+		if strings.Contains(stmt, "pg_advisory_lock") {
+			sawLock = true
+		}
+		if strings.Contains(stmt, "pg_advisory_unlock") {
+			sawUnlock = true
+		}
 	}
-	if len(exec.executed) != 4 {
-		t.Fatalf("expected 4 statements executed (CREATE TABLE + 2 CREATE INDEX + ALTER TABLE), got %d", len(exec.executed))
+	if !sawLock || !sawUnlock {
+		t.Fatalf("expected pg_advisory_lock and pg_advisory_unlock around migration, got lock=%v unlock=%v", sawLock, sawUnlock)
+	}
+}
+
+func TestConfigureSchemaPoolBoundsMaxConns(t *testing.T) {
+	t.Setenv("FDBASE_PLUGIN_DB_MAX_CONNS", "")
+	cfg, err := ConfigureSchemaPool("postgres://role_app_workspace_calendar:pw@pg:5432/fdbase?sslmode=disable", "app_workspace_calendar")
+	if err != nil {
+		t.Fatalf("ConfigureSchemaPool: %v", err)
+	}
+	if cfg.MaxConns != DefaultPGMaxConns || DefaultPGMaxConns != 3 {
+		t.Fatalf("expected default MaxConns=3, got %d", cfg.MaxConns)
+	}
+	if cfg.MinConns != DefaultPGMinConns {
+		t.Fatalf("expected default MinConns=%d, got %d", DefaultPGMinConns, cfg.MinConns)
+	}
+
+	t.Setenv("FDBASE_PLUGIN_DB_MAX_CONNS", "6")
+	cfgEnv, err := ConfigureSchemaPool("postgres://role_app_workspace_calendar:pw@pg:5432/fdbase?sslmode=disable", "app_workspace_calendar")
+	if err != nil {
+		t.Fatalf("ConfigureSchemaPool with env override: %v", err)
+	}
+	if cfgEnv.MaxConns != 6 {
+		t.Fatalf("expected env override MaxConns=6, got %d", cfgEnv.MaxConns)
+	}
+}
+
+func TestApplyMigrationSQLSkipsWhenLedgerMatchesChecksum(t *testing.T) {
+	migrationSQL := `CREATE TABLE IF NOT EXISTS app_workspace_projects.projects (id UUID PRIMARY KEY);`
+	exec := &fakeAdoptedPGExec{
+		schemaExists:     true,
+		appliedChecksums: map[string]bool{MigrationChecksum(migrationSQL): true},
+	}
+	if err := ApplyMigrationSQL(context.Background(), exec, "app_workspace_projects", migrationSQL); err != nil {
+		t.Fatalf("ApplyMigrationSQL: %v", err)
+	}
+	for _, stmt := range exec.executed {
+		if strings.Contains(stmt, "CREATE TABLE IF NOT EXISTS app_workspace_projects.projects") {
+			t.Fatalf("expected migration DDL to be skipped when checksum already recorded in schema_migrations")
+		}
+	}
+}
+
+func TestWithTenantTxAndTenantPoolFailClosedWithoutOrgID(t *testing.T) {
+	if err := WithTenantTx(context.Background(), nil, "", "space-1", func(pgx.Tx) error { return nil }); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected WithTenantTx to reject blank orgID with ErrMissingTenantOrgID, got %v", err)
+	}
+
+	tp := NewTenantPool(nil)
+	if _, err := tp.Exec(context.Background(), "SELECT 1"); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.Exec without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+	if _, err := tp.Query(context.Background(), "SELECT 1"); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.Query without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+	var dummy int
+	if err := tp.QueryRow(context.Background(), "SELECT 1").Scan(&dummy); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.QueryRow without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+	if _, err := tp.Begin(context.Background()); !errors.Is(err, ErrMissingTenantOrgID) {
+		t.Fatalf("expected TenantPool.Begin without tenant context to fail closed with ErrMissingTenantOrgID, got %v", err)
+	}
+
+	ctx := WithTenantContext(context.Background(), "org-123", "space-456")
+	orgID, spaceID, ok := TenantFromContext(ctx)
+	if !ok || orgID != "org-123" || spaceID != "space-456" {
+		t.Fatalf("unexpected TenantFromContext: ok=%v org=%q space=%q", ok, orgID, spaceID)
+	}
+	// WithTenantContextIfMissing must never overwrite an already-bound orgID.
+	ctx2 := WithTenantContextIfMissing(ctx, "org-attacker", "space-evil")
+	orgID2, _, _ := TenantFromContext(ctx2)
+	if orgID2 != "org-123" {
+		t.Fatalf("WithTenantContextIfMissing must preserve existing orgID, got %q", orgID2)
 	}
 }
 
@@ -143,6 +236,9 @@ func TestApplyMigrationSQLFailsClosedOnMissingTableOrSyntaxError(t *testing.T) {
 		schemaExists:   true,
 		existingTables: map[string]bool{},
 		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "pg_advisory_") {
+				return nil
+			}
 			return &pgconn.PgError{
 				Code:    PGSQLStateInsufficientPrivilege,
 				Message: "permission denied for schema app_workspace_calendar",
@@ -161,6 +257,9 @@ CREATE TABLE IF NOT EXISTS app_workspace_calendar.calendars (id UUID PRIMARY KEY
 		schemaExists:   true,
 		existingTables: map[string]bool{"calendars": true},
 		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "pg_advisory_") || strings.Contains(stmt, "schema_migrations") {
+				return nil
+			}
 			return &pgconn.PgError{
 				Code:    "42601",
 				Message: "syntax error",

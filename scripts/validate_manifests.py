@@ -103,7 +103,8 @@ def validate_extension_docs_and_icon(ext_dir: pathlib.Path) -> list[str]:
 def validate_migrations(ext_dir: pathlib.Path, expected_schema: str, expected_tables: int) -> list[str]:
     errs: list[str] = []
     rel_dir = str(ext_dir.relative_to(REPO_ROOT))
-    sql_path = ext_dir / "migrations" / "0001_init.sql"
+    mig_dir = ext_dir / "migrations"
+    sql_path = mig_dir / "0001_init.sql"
     if not sql_path.is_file():
         return [f"{rel_dir}: missing required migrations/0001_init.sql"]
 
@@ -111,9 +112,12 @@ def validate_migrations(ext_dir: pathlib.Path, expected_schema: str, expected_ta
     if f"CREATE SCHEMA IF NOT EXISTS {expected_schema}" not in sql:
         errs.append(f"{rel_dir}/migrations/0001_init.sql: must declare CREATE SCHEMA IF NOT EXISTS {expected_schema}")
 
-    m_fk = FORBIDDEN_PUBLIC_FK_RE.search(sql)
+    all_sql_files = sorted(mig_dir.glob("*.sql"))
+    combined_sql = "\n".join(p.read_text(encoding="utf-8") for p in all_sql_files)
+
+    m_fk = FORBIDDEN_PUBLIC_FK_RE.search(combined_sql)
     if m_fk:
-        errs.append(f"{rel_dir}/migrations/0001_init.sql: forbidden cross-public FK to {m_fk.group(1)!r}")
+        errs.append(f"{rel_dir}/migrations: forbidden cross-public FK to {m_fk.group(1)!r}")
 
     table_matches = re.findall(
         rf"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{re.escape(expected_schema)}\.([a-z0-9_]+)",
@@ -125,8 +129,43 @@ def validate_migrations(ext_dir: pathlib.Path, expected_schema: str, expected_ta
             f"{rel_dir}/migrations/0001_init.sql: expected {expected_tables} tables in {expected_schema}, found {len(table_matches)} ({table_matches})"
         )
 
-    if ext_dir.name == "workspace-hub-chat" and re.search(r"\bCREATE\s+TABLE\b.*\bagent_runs\b", sql, re.IGNORECASE):
-        errs.append(f"{rel_dir}/migrations/0001_init.sql: must NOT define agent_runs table (owned by core host)")
+    all_tables = re.findall(
+        rf"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{re.escape(expected_schema)}\.([a-z0-9_]+)",
+        combined_sql,
+        flags=re.IGNORECASE,
+    )
+    for tbl in all_tables:
+        enable_re = re.compile(
+            rf"ALTER\s+TABLE\s+{re.escape(expected_schema)}\.{re.escape(tbl)}\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY",
+            re.IGNORECASE,
+        )
+        force_re = re.compile(
+            rf"ALTER\s+TABLE\s+{re.escape(expected_schema)}\.{re.escape(tbl)}\s+FORCE\s+ROW\s+LEVEL\s+SECURITY",
+            re.IGNORECASE,
+        )
+        if not enable_re.search(combined_sql):
+            errs.append(f"{rel_dir}/migrations: table {expected_schema}.{tbl} missing ENABLE ROW LEVEL SECURITY")
+        if not force_re.search(combined_sql):
+            errs.append(f"{rel_dir}/migrations: table {expected_schema}.{tbl} missing FORCE ROW LEVEL SECURITY")
+        policy_re = re.compile(
+            rf"CREATE\s+POLICY\s+\S+\s+ON\s+{re.escape(expected_schema)}\.{re.escape(tbl)}\b",
+            re.IGNORECASE,
+        )
+        if not policy_re.search(combined_sql):
+            errs.append(f"{rel_dir}/migrations: table {expected_schema}.{tbl} missing CREATE POLICY")
+
+    fail_open_org_rls_re = re.compile(
+        r"NULLIF\s*\(\s*current_setting\s*\(\s*'fdbase\.org_id'\s*,\s*true\s*\)\s*,\s*''\s*\)\s+IS\s+NULL\s+OR",
+        re.IGNORECASE,
+    )
+    if fail_open_org_rls_re.search(combined_sql):
+        errs.append(
+            f"{rel_dir}/migrations: forbidden fail-open org_id RLS policy "
+            "(must require org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))"
+        )
+
+    if ext_dir.name == "workspace-hub-chat" and re.search(r"\bCREATE\s+TABLE\b.*\bagent_runs\b", combined_sql, re.IGNORECASE):
+        errs.append(f"{rel_dir}/migrations: must NOT define agent_runs table (owned by core host)")
 
     return errs
 

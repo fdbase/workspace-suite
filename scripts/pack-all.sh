@@ -248,6 +248,13 @@ for target in "${TARGET_LIST[@]}"; do
     cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
     cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
     cp "${REPO_ROOT}/${slug}/fitout.json" "${stage}/fitout.json"
+    python3 - "${stage}/package.json" "${os}" "${arch}" "sidecar/bin/${slug}" <<'PY'
+import json, sys
+dst, target_os, target_arch, ep = sys.argv[1:5]
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump({"arch": target_arch, "entrypoint": ep, "os": target_os}, f, indent=2, sort_keys=True)
+    f.write("\n")
+PY
 
     for req_asset in icon.svg README.md README.zh-CN.md ui/index.html ui/app.js; do
       if [[ ! -f "${REPO_ROOT}/${slug}/${req_asset}" ]]; then

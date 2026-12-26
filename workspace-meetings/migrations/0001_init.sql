@@ -355,3 +355,125 @@ CREATE INDEX IF NOT EXISTS idx_ws_meeting_action_proposals_org_space_status
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ws_meeting_action_proposals_approval
     ON app_workspace_meetings.meeting_action_proposals (approval_id)
     WHERE approval_id IS NOT NULL;
+
+-- ============================================================================
+-- Multi-Tenant Row-Level Security (ENABLE + FORCE RLS across all 11 tables)
+-- ============================================================================
+ALTER TABLE app_workspace_meetings.meetings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.meetings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_meetings_tenant ON app_workspace_meetings.meetings;
+CREATE POLICY p_ws_meetings_tenant ON app_workspace_meetings.meetings
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_meetings.meeting_rules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.meeting_rules FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_meeting_rules_tenant ON app_workspace_meetings.meeting_rules;
+CREATE POLICY p_ws_meeting_rules_tenant ON app_workspace_meetings.meeting_rules
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_meetings.meeting_attachments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.meeting_attachments FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_meeting_attachments_tenant ON app_workspace_meetings.meeting_attachments;
+CREATE POLICY p_ws_meeting_attachments_tenant ON app_workspace_meetings.meeting_attachments
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_meetings.org_voiceprint_policies ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.org_voiceprint_policies FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_org_voiceprint_policies_tenant ON app_workspace_meetings.org_voiceprint_policies;
+CREATE POLICY p_ws_org_voiceprint_policies_tenant ON app_workspace_meetings.org_voiceprint_policies
+    USING (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))
+    WITH CHECK (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''));
+
+ALTER TABLE app_workspace_meetings.speaker_voiceprints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.speaker_voiceprints FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_speaker_voiceprints_tenant ON app_workspace_meetings.speaker_voiceprints;
+CREATE POLICY p_ws_speaker_voiceprints_tenant ON app_workspace_meetings.speaker_voiceprints
+    USING (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))
+    WITH CHECK (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''));
+
+ALTER TABLE app_workspace_meetings.voiceprint_prototypes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.voiceprint_prototypes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_voiceprint_prototypes_tenant ON app_workspace_meetings.voiceprint_prototypes;
+CREATE POLICY p_ws_voiceprint_prototypes_tenant ON app_workspace_meetings.voiceprint_prototypes
+    USING (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))
+    WITH CHECK (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''));
+
+ALTER TABLE app_workspace_meetings.asr_glossary_terms ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.asr_glossary_terms FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_asr_glossary_terms_tenant ON app_workspace_meetings.asr_glossary_terms;
+CREATE POLICY p_ws_asr_glossary_terms_tenant ON app_workspace_meetings.asr_glossary_terms
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_meetings.asr_evolution_candidates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.asr_evolution_candidates FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_asr_evolution_candidates_tenant ON app_workspace_meetings.asr_evolution_candidates;
+CREATE POLICY p_ws_asr_evolution_candidates_tenant ON app_workspace_meetings.asr_evolution_candidates
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_meetings.capture_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.capture_sessions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_capture_sessions_tenant ON app_workspace_meetings.capture_sessions;
+CREATE POLICY p_ws_capture_sessions_tenant ON app_workspace_meetings.capture_sessions
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_meetings.audio_segments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.audio_segments FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_audio_segments_tenant ON app_workspace_meetings.audio_segments;
+CREATE POLICY p_ws_audio_segments_tenant ON app_workspace_meetings.audio_segments
+    USING (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''))
+    WITH CHECK (org_id::text = NULLIF(current_setting('fdbase.org_id', true), ''));
+
+ALTER TABLE app_workspace_meetings.meeting_action_proposals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.meeting_action_proposals FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_meeting_action_proposals_tenant ON app_workspace_meetings.meeting_action_proposals;
+CREATE POLICY p_ws_meeting_action_proposals_tenant ON app_workspace_meetings.meeting_action_proposals
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );

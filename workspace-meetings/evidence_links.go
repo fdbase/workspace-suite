@@ -501,6 +501,7 @@ func (m *MemoryStore) ListEvidenceLinks(_ context.Context, meetingID string) ([]
 }
 
 func (s *PGStore) CreateEvidenceLink(ctx context.Context, link MeetingEvidenceLink) (*MeetingEvidenceLink, error) {
+	ctx = suitekit.WithTenantContextIfMissing(ctx, link.OrgID, "")
 	if link.ID == "" {
 		link.ID = suitekit.NewUUID()
 	}

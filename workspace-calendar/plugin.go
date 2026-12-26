@@ -562,6 +562,9 @@ func (p *Plugin) ExecuteTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	if err := RequireAuthenticated(inv.Principal); err != nil {
 		return suitekit.ToolErr(err.Error()), nil
 	}
+	if strings.TrimSpace(inv.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, inv.Principal.OrgID, "")
+	}
 
 	switch inv.ToolName {
 	case ToolListCalendars:
@@ -1664,6 +1667,9 @@ func (p *Plugin) Search(ctx context.Context, principal extsdk.Principal, q extsd
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(scope.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, scope.OrgID, "")
+	}
 	spaceSlugs := scope.SpaceSlugs
 	if scope.SpaceSlug != "" && len(spaceSlugs) == 0 {
 		spaceSlugs = []string{scope.SpaceSlug}
@@ -1712,6 +1718,9 @@ func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal
 	if err := RequireAuthenticated(principal); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, principal.OrgID, "")
+	}
 	parsed, err := extsdk.ParseURI(rawURI)
 	if err != nil {
 		return nil, err
@@ -1752,6 +1761,9 @@ func (p *Plugin) ResolveResource(ctx context.Context, principal extsdk.Principal
 func (p *Plugin) HandleEvent(ctx context.Context, evt *extsdk.DomainEvent) error {
 	if evt == nil {
 		return nil
+	}
+	if orgID := suitekit.ExtractOrgIDFromEvent(evt); orgID != "" {
+		ctx = suitekit.WithTenantContext(ctx, orgID, "")
 	}
 	if evt.Type == extsdk.EventSpaceDeleted {
 		spaceID, spaceSlug := suitekit.ExtractSpaceKeysFromEvent(evt)
@@ -1816,6 +1828,9 @@ func (p *Plugin) HandleHTTP(ctx context.Context, req wireclient.HTTPInvokeParams
 	}
 	if err := RequireAuthenticated(req.Principal); err != nil {
 		return mapCalendarStoreErr(err), nil
+	}
+	if strings.TrimSpace(req.Principal.OrgID) != "" {
+		ctx = suitekit.WithTenantContext(ctx, req.Principal.OrgID, "")
 	}
 
 	segs := suitekit.PathSegments(req.Path)

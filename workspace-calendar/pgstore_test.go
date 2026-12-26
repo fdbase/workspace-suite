@@ -51,7 +51,7 @@ func TestCalendarPGStoreEndToEnd(t *testing.T) {
 
 	// Verify zero cross-public FKs in PostgreSQL catalog for app_workspace_calendar.
 	var badFKCount int
-	if err := store.pool.QueryRow(ctx, `
+	if err := store.pool.RawPool().QueryRow(ctx, `
 SELECT count(*)
 FROM pg_constraint c
 JOIN pg_class src ON src.oid = c.conrelid
@@ -73,8 +73,9 @@ WHERE c.contype = 'f'
 	ownerID := suitekit.NewUUID()
 	otherUserID := suitekit.NewUUID()
 	spaceSlug := "pg-cal-" + suitekit.NewUUID()[:8]
+	ctx = suitekit.WithTenantContext(ctx, orgID, "")
 	t.Cleanup(func() {
-		_, _ = store.DeleteBySpace(context.Background(), spaceID, spaceSlug)
+		_, _ = store.DeleteBySpace(suitekit.WithTenantContext(context.Background(), orgID, ""), spaceID, spaceSlug)
 	})
 
 	// Non-UUID lookup must return ErrNotFound rather than PG cast error.
@@ -128,7 +129,7 @@ WHERE c.contype = 'f'
 	if err != nil || len(otherCals) != 1 || otherCals[0].ID != cal.ID {
 		t.Fatalf("other user should see only shared calendar, err=%v cals=%+v", err, otherCals)
 	}
-	crossOrgCals, err := store.ListCalendars(ctx, CalendarFilter{OrgID: otherOrgID, SpaceSlug: spaceSlug, FilterPrivate: true, ViewerUserID: ownerID})
+	crossOrgCals, err := store.ListCalendars(suitekit.WithTenantContext(ctx, otherOrgID, ""), CalendarFilter{OrgID: otherOrgID, SpaceSlug: spaceSlug, FilterPrivate: true, ViewerUserID: ownerID})
 	if err != nil || len(crossOrgCals) != 0 {
 		t.Fatalf("cross-org query must return 0 calendars, err=%v cals=%+v", err, crossOrgCals)
 	}
@@ -178,7 +179,7 @@ WHERE c.contype = 'f'
 	if err != nil || len(otherHits) != 1 || otherHits[0].ID != ev1.ID {
 		t.Fatalf("non-owner must NOT see private event in SearchEvents, err=%v hits=%+v", err, otherHits)
 	}
-	crossOrgHits, err := store.SearchEvents(ctx, SearchFilter{OrgID: otherOrgID, Query: "Architecture", Limit: 10})
+	crossOrgHits, err := store.SearchEvents(suitekit.WithTenantContext(ctx, otherOrgID, ""), SearchFilter{OrgID: otherOrgID, Query: "Architecture", Limit: 10})
 	if err != nil || len(crossOrgHits) != 0 {
 		t.Fatalf("cross-org SearchEvents must return 0 hits, err=%v hits=%+v", err, crossOrgHits)
 	}
@@ -314,5 +315,12 @@ WHERE c.contype = 'f'
 	}
 	if _, err := store.GetCalendar(ctx, cal.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected calendar deleted after DeleteBySpace, got %v", err)
+	}
+}
+
+func TestCalendarPGStoreFailsClosedWithoutTenantContext(t *testing.T) {
+	store := &PGStore{pool: suitekit.NewTenantPool(nil)}
+	if _, err := store.GetCalendar(context.Background(), suitekit.NewUUID()); !errors.Is(err, suitekit.ErrMissingTenantOrgID) {
+		t.Fatalf("expected ErrMissingTenantOrgID without tenant context, got %v", err)
 	}
 }

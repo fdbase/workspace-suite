@@ -35,3 +35,16 @@ CREATE INDEX IF NOT EXISTS idx_ws_meeting_evidence_links_approval
 
 CREATE INDEX IF NOT EXISTS idx_ws_meeting_evidence_links_space_status
     ON app_workspace_meetings.meeting_evidence_links (space_id, status, created_at DESC);
+
+ALTER TABLE app_workspace_meetings.meeting_evidence_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_meetings.meeting_evidence_links FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_meeting_evidence_links_tenant ON app_workspace_meetings.meeting_evidence_links;
+CREATE POLICY p_ws_meeting_evidence_links_tenant ON app_workspace_meetings.meeting_evidence_links
+    USING (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        org_id::text = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );

@@ -158,17 +158,18 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 		t.Fatalf("expected legacy metadata flags false: %+v", store)
 	}
 
-	mts, err := store.ListMeetings(ctx, ListMeetingsFilter{OrgID: orgID, SpaceSlug: "product", Limit: 10})
+	tenantCtx := suitekit.WithTenantContext(ctx, orgID, "")
+	mts, err := store.ListMeetings(tenantCtx, ListMeetingsFilter{OrgID: orgID, SpaceSlug: "product", Limit: 10})
 	if err != nil || len(mts) != 1 || mts[0].ID != legacyMeetingID {
 		t.Fatalf("ListMeetings adopted failed: err=%v mts=%+v", err, mts)
 	}
 
-	created, err := store.CreateMeeting(ctx, Meeting{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "product", Title: "Post-Adopt Review"})
+	created, err := store.CreateMeeting(tenantCtx, Meeting{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "product", Title: "Post-Adopt Review"})
 	if err != nil {
 		t.Fatalf("CreateMeeting adopted failed: %v", err)
 	}
 	// Audio upload from UI must degrade cleanly to 'document' on legacy CHECK constraint without 23514.
-	att, err := store.AddAttachment(ctx, MeetingAttachment{
+	att, err := store.AddAttachment(tenantCtx, MeetingAttachment{
 		MeetingID: created.ID,
 		Filename:  "recording.mp3",
 		MimeType:  "audio/mpeg",
@@ -178,16 +179,16 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 	if err != nil || att.Kind != "document" {
 		t.Fatalf("AddAttachment audio fallback on adopted table failed: err=%v att=%+v", err, att)
 	}
-	if _, err := store.CreateRule(ctx, MeetingRule{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "product", Kind: "template", Name: "Standup"}); err != nil {
+	if _, err := store.CreateRule(tenantCtx, MeetingRule{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "product", Kind: "template", Name: "Standup"}); err != nil {
 		t.Fatalf("CreateRule adopted failed: %v", err)
 	}
-	if rules, err := store.ListRules(ctx, orgID, "product", ""); err != nil || len(rules) != 1 {
+	if rules, err := store.ListRules(tenantCtx, orgID, "product", ""); err != nil || len(rules) != 1 {
 		t.Fatalf("ListRules adopted failed: err=%v rules=%+v", err, rules)
 	}
-	if hits, err := store.SearchMeetings(ctx, orgID, "Legacy", []string{"product"}, 10); err != nil || len(hits) != 1 {
+	if hits, err := store.SearchMeetings(tenantCtx, orgID, "Legacy", []string{"product"}, 10); err != nil || len(hits) != 1 {
 		t.Fatalf("SearchMeetings adopted failed: err=%v hits=%+v", err, hits)
 	}
-	if removed, err := store.DeleteBySpace(ctx, spaceID, "product"); err != nil || removed != 3 {
+	if removed, err := store.DeleteBySpace(tenantCtx, spaceID, "product"); err != nil || removed != 3 {
 		t.Fatalf("DeleteBySpace adopted failed: err=%v removed=%d", err, removed)
 	}
 	store.Close()
@@ -202,11 +203,11 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 	if !fresh.meetingsHasSpaceSlug || !fresh.rulesHasSpaceSlug || !fresh.attachmentsAllowAudio {
 		t.Fatalf("expected fresh meetings metadata flags true")
 	}
-	mt, err := fresh.CreateMeeting(ctx, Meeting{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Title: "Fresh Audio Sync"})
+	mt, err := fresh.CreateMeeting(tenantCtx, Meeting{OrgID: orgID, SpaceID: spaceID, SpaceSlug: "eng", Title: "Fresh Audio Sync"})
 	if err != nil {
 		t.Fatalf("CreateMeeting fresh: %v", err)
 	}
-	freshAtt, err := fresh.AddAttachment(ctx, MeetingAttachment{
+	freshAtt, err := fresh.AddAttachment(tenantCtx, MeetingAttachment{
 		MeetingID: mt.ID,
 		Filename:  "fresh.mp3",
 		MimeType:  "audio/mpeg",
@@ -489,6 +490,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 		orgID := suitekit.NewUUID()
 		spaceID := suitekit.NewUUID()
 		userID := suitekit.NewUUID()
+		ctx := suitekit.WithTenantContext(ctx, orgID, "")
 
 		// Step 1: Voiceprint Policy + Voiceprint + Prototype + Hard Delete
 		pol, err := store.SetVoiceprintPolicy(ctx, orgID, VoiceprintPolicyOrgOptIn, userID, time.Now().UTC())
@@ -685,7 +687,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA app_workspace_meetings TO
 	defer freshStore.Close()
 
 	var tableCount, crossFKCount int
-	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema = 'app_workspace_meetings' AND table_type = 'BASE TABLE'`).Scan(&tableCount); err != nil {
+	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema = 'app_workspace_meetings' AND table_type = 'BASE TABLE' AND table_name <> 'schema_migrations'`).Scan(&tableCount); err != nil {
 		t.Fatalf("count tables: %v", err)
 	}
 	if tableCount != 12 {

@@ -135,10 +135,11 @@ jobs:
           go test -race -count=1 ./...
           python3 scripts/validate_manifests.py
 
-      - name: Pack all 4 plugins (linux/amd64, linux/arm64, darwin/arm64, darwin/amd64)
+      - name: Pack all 4 plugins (linux/amd64, linux/arm64, darwin/arm64)
         id: pack
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
           FDBASE_SIGNING_KEY_B64: ${{ secrets.FDBASE_SIGNING_KEY_B64 }}
         run: |
           set -euo pipefail
@@ -148,17 +149,26 @@ jobs:
 
           SIGN_ARGS=()
           SIGNED="false"
-          if [[ -n "${FDBASE_SIGNING_KEY_B64}" ]]; then
+          if [[ "${SHOULD_PUBLISH}" == "true" ]]; then
+            # Fail closed on all published releases (refs/tags/* or publish=true) if signing key is missing.
+            if [[ -z "${FDBASE_SIGNING_KEY_B64}" ]]; then
+              echo "ERROR: FDBASE_SIGNING_KEY_B64 secret is required for non-dry-run releases (refusing to publish unsigned .fdbpkg)." >&2
+              exit 1
+            fi
             SIGN_ARGS+=(--require-signature)
             SIGNED="true"
-            echo "Ed25519 signing enabled (--require-signature)."
+            echo "Ed25519 signing enabled (--require-signature, fail-closed)."
+          elif [[ -n "${FDBASE_SIGNING_KEY_B64}" ]]; then
+            SIGN_ARGS+=(--require-signature)
+            SIGNED="true"
+            echo "Dry-run with Ed25519 signing enabled (--require-signature)."
           else
-            echo "::notice::FDBASE_SIGNING_KEY_B64 secret is not configured; packing deterministic Tier 2 .fdbpkg archives with SHA256SUMS.txt and checksums.json without Ed25519 signature."
+            echo "::notice::Explicit dry-run (publish=false) without FDBASE_SIGNING_KEY_B64; packing unsigned Tier 2 .fdbpkg archives for local inspection only."
           fi
 
           bash scripts/pack-all.sh \
             --plugins all \
-            --targets "linux/amd64,linux/arm64,darwin/arm64,darwin/amd64" \
+            --targets "linux/amd64,linux/arm64,darwin/arm64" \
             --version "${RELEASE_VERSION}" \
             --out-dir dist \
             "${SIGN_ARGS[@]}"
@@ -188,7 +198,6 @@ jobs:
               "linux-amd64",
               "linux-arm64",
               "darwin-arm64",
-              "darwin-amd64",
           ]
           expected_names = sorted(f"{p}-{version}-{t}.fdbpkg" for p in plugins for t in targets)
           actual_names = sorted(p.name for p in out_dir.glob("*.fdbpkg"))
@@ -199,6 +208,7 @@ jobs:
 
           req_entries = [
               "checksums.json",
+              "package.json",
               "fitout.json",
               "fdbase-extension.json",
               "icon.svg",

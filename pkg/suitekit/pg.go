@@ -2,28 +2,106 @@ package suitekit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// ErrMissingTenantOrgID is returned fail-closed whenever an RLS-scoped PostgreSQL query or
+// transaction is attempted without a non-empty tenant org_id.
+var ErrMissingTenantOrgID = errors.New("suitekit: tenant org_id is required for RLS-scoped PostgreSQL access")
+
+type tenantContextKey struct{}
+
+type tenantScope struct {
+	orgID   string
+	spaceID string
+}
+
+// WithTenantContext attaches the authoritative tenant org_id (and optional space_id) to ctx so
+// TenantPool automatically scopes every transaction with PostgreSQL RLS session GUCs.
+func WithTenantContext(ctx context.Context, orgID, spaceID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, tenantContextKey{}, tenantScope{
+		orgID:   strings.TrimSpace(orgID),
+		spaceID: strings.TrimSpace(spaceID),
+	})
+}
+
+// WithTenantContextIfMissing attaches orgID/spaceID only when ctx does not already carry a non-empty org_id.
+func WithTenantContextIfMissing(ctx context.Context, orgID, spaceID string) context.Context {
+	if existingOrg, _, ok := TenantFromContext(ctx); ok && existingOrg != "" {
+		return ctx
+	}
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return ctx
+	}
+	return WithTenantContext(ctx, orgID, spaceID)
+}
+
+// TenantFromContext extracts the tenant org_id and optional space_id attached to ctx.
+func TenantFromContext(ctx context.Context) (orgID, spaceID string, ok bool) {
+	if ctx == nil {
+		return "", "", false
+	}
+	sc, ok := ctx.Value(tenantContextKey{}).(tenantScope)
+	if !ok || sc.orgID == "" {
+		return "", "", false
+	}
+	return sc.orgID, sc.spaceID, true
+}
+
+// ExtractOrgIDFromEvent returns the organization UUID/ID from a CloudEvent envelope or JSON payload.
+func ExtractOrgIDFromEvent(evt *extsdk.DomainEvent) string {
+	if evt == nil {
+		return ""
+	}
+	if len(evt.Data) > 0 {
+		var payload struct {
+			OrgID string `json:"org_id"`
+		}
+		if json.Unmarshal(evt.Data, &payload) == nil {
+			if id := strings.TrimSpace(payload.OrgID); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
 const (
 	// PGSQLStateInsufficientPrivilege is PostgreSQL SQLSTATE 42501 (insufficient_privilege / must be owner).
 	PGSQLStateInsufficientPrivilege = "42501"
+	// DefaultPGMaxConns bounds each workspace sidecar pool to 3 connections so 4+ plugins never exhaust PG17 max_connections=100.
+	DefaultPGMaxConns int32 = 3
+	// DefaultPGMinConns keeps idle workspace sidecar pools at zero resident PG connections.
+	DefaultPGMinConns int32 = 0
+	// DefaultMigrationVersion is the baseline ledger key recorded in <schema>.schema_migrations.
+	DefaultMigrationVersion = "baseline"
 )
 
 var (
 	validAppSchemaRe = regexp.MustCompile(`^app_workspace_[a-z][a-z0-9_]{0,47}$`)
 
-	createIndexIFNERe = regexp.MustCompile(`(?is)^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+\S+\s+ON\s+(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
-	createTableIFNERe = regexp.MustCompile(`(?is)^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
-	alterTableAddColRe = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\b`)
+	createIndexIFNERe   = regexp.MustCompile(`(?is)^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+\S+\s+ON\s+(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+	createTableIFNERe   = regexp.MustCompile(`(?is)^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+	alterTableAddColRe  = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\b`)
+	alterTableRLSRe     = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+(?:ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b`)
+	dropOrCreatePolRe   = regexp.MustCompile(`(?is)^(?:DROP\s+POLICY\s+IF\s+EXISTS|CREATE\s+POLICY)\s+\S+\s+ON\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
 )
 
 // PGMigrationExecutor is the minimal pgx surface needed to apply idempotent schema migrations.
@@ -95,6 +173,19 @@ func ConfigureSchemaPool(dsn, schemaName string) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse pg dsn: %w", err)
+	}
+	// Bound per-sidecar pool size (default MaxConns=3, MinConns=0) unless explicitly set in DSN.
+	if !strings.Contains(strings.ToLower(dsn), "pool_max_conns") {
+		maxConns := DefaultPGMaxConns
+		if rawMax := strings.TrimSpace(os.Getenv("FDBASE_PLUGIN_DB_MAX_CONNS")); rawMax != "" {
+			if parsed, convErr := strconv.Atoi(rawMax); convErr == nil && parsed >= 1 && parsed <= 32 {
+				maxConns = int32(parsed)
+			}
+		}
+		cfg.MaxConns = maxConns
+	}
+	if !strings.Contains(strings.ToLower(dsn), "pool_min_conns") {
+		cfg.MinConns = DefaultPGMinConns
 	}
 	if cfg.ConnConfig.RuntimeParams == nil {
 		cfg.ConnConfig.RuntimeParams = make(map[string]string, 1)
@@ -319,25 +410,97 @@ func parseAdoptedSafeDDLTargetTable(stmt, defaultSchema string) (schema string, 
 		}
 		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
 	}
+	if m := alterTableRLSRe.FindStringSubmatch(core); len(m) == 3 {
+		sch := strings.Trim(m[1], `"`)
+		if sch == "" {
+			sch = defaultSchema
+		}
+		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
+	}
+	if m := dropOrCreatePolRe.FindStringSubmatch(core); len(m) == 3 {
+		sch := strings.Trim(m[1], `"`)
+		if sch == "" {
+			sch = defaultSchema
+		}
+		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
+	}
 	return "", "", false
 }
 
-// ApplyMigrationSQL executes initSQL statement-by-statement in schemaName, safely skipping:
+// MigrationChecksum returns the deterministic lowercase SHA-256 hex digest of initSQL.
+func MigrationChecksum(initSQL string) string {
+	sum := sha256.Sum256([]byte(initSQL))
+	return hex.EncodeToString(sum[:])
+}
+
+// ApplyMigrationSQL executes initSQL statement-by-statement in schemaName under a schema-scoped
+// PostgreSQL advisory lock and records the applied checksum in <schemaName>.schema_migrations.
+// It safely skips:
+//   - redundant DDL when the exact migration checksum is already recorded in schema_migrations,
 //   - CREATE SCHEMA IF NOT EXISTS <schemaName> when the schema is already provisioned, and
-//   - non-owner DDL (SQLSTATE 42501) on CREATE [UNIQUE] INDEX IF NOT EXISTS / CREATE TABLE IF NOT EXISTS
-//     when the target table already exists in schemaName (as happens under fdbase migrate-adopt-external
-//     where tables are owned by the host role and granted DML to role_app_workspace_<slug>).
+//   - non-owner DDL (SQLSTATE 42501) on CREATE [UNIQUE] INDEX / CREATE TABLE / ALTER TABLE / POLICY
+//     statements when the target table already exists in schemaName (migrate-adopt-external).
 //
 // Any other error or permission failure against a non-existent table fails closed.
 func ApplyMigrationSQL(ctx context.Context, exec PGMigrationExecutor, schemaName, initSQL string) error {
 	if strings.TrimSpace(initSQL) == "" {
 		return nil
 	}
+	if err := ValidateAppSchemaName(schemaName); err != nil {
+		return err
+	}
+
+	// Serialize concurrent startup migrations for this isolated schema across replicas.
+	if _, err := exec.Exec(ctx, `SELECT pg_advisory_lock(hashtext($1))`, schemaName); err != nil {
+		return fmt.Errorf("acquire migration advisory lock (%s): %w", schemaName, err)
+	}
+	defer func() {
+		_, _ = exec.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtext($1))`, schemaName)
+	}()
+
 	var schemaExists bool
 	_ = exec.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`,
 		schemaName,
 	).Scan(&schemaExists)
+
+	schemaIdent := pgx.Identifier{schemaName}.Sanitize()
+	checksum := MigrationChecksum(initSQL)
+	ledgerAvailable := false
+
+	// Ensure schema exists before attempting to create schema_migrations when starting fresh.
+	if !schemaExists {
+		if _, err := exec.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+schemaIdent); err != nil {
+			if !IsPGInsufficientPrivilege(err) {
+				return fmt.Errorf("create isolated schema (%s): %w", schemaName, err)
+			}
+		} else {
+			schemaExists = true
+		}
+	}
+
+	ledgerDDL := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s.schema_migrations (
+    version    TEXT PRIMARY KEY,
+    checksum   TEXT NOT NULL,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)`, schemaIdent)
+	if _, err := exec.Exec(ctx, ledgerDDL); err == nil {
+		ledgerAvailable = true
+	} else if !IsPGInsufficientPrivilege(err) {
+		return fmt.Errorf("ensure schema_migrations ledger (%s): %w", schemaName, err)
+	}
+
+	if ledgerAvailable {
+		var alreadyApplied bool
+		qErr := exec.QueryRow(ctx,
+			fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s.schema_migrations WHERE version = $1 AND checksum = $2)`, schemaIdent),
+			DefaultMigrationVersion,
+			checksum,
+		).Scan(&alreadyApplied)
+		if qErr == nil && alreadyApplied {
+			return nil
+		}
+	}
 
 	stmts := SplitSQLStatements(initSQL)
 	for _, stmt := range stmts {
@@ -363,7 +526,224 @@ func ApplyMigrationSQL(ctx context.Context, exec PGMigrationExecutor, schemaName
 			return fmt.Errorf("apply isolated schema migration (%s): %w", schemaName, err)
 		}
 	}
+
+	if ledgerAvailable {
+		upsertSQL := fmt.Sprintf(`INSERT INTO %s.schema_migrations (version, checksum, applied_at)
+VALUES ($1, $2, now())
+ON CONFLICT (version) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = EXCLUDED.applied_at`, schemaIdent)
+		if _, err := exec.Exec(ctx, upsertSQL, DefaultMigrationVersion, checksum); err != nil && !IsPGInsufficientPrivilege(err) {
+			return fmt.Errorf("record schema_migrations ledger (%s): %w", schemaName, err)
+		}
+	}
 	return nil
+}
+
+// WithTenantTx runs fn inside a transaction with transaction-local fdbase.org_id and fdbase.space_id
+// settings populated so PostgreSQL FORCE ROW LEVEL SECURITY policies strictly isolate tenant rows.
+// Fails closed with ErrMissingTenantOrgID if orgID is blank.
+func WithTenantTx(ctx context.Context, pool *pgxpool.Pool, orgID, spaceID string, fn func(pgx.Tx) error) error {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return ErrMissingTenantOrgID
+	}
+	if pool == nil {
+		return errors.New("pg pool is nil")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tenant tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx,
+		`SELECT set_config('fdbase.org_id', $1, true), set_config('fdbase.space_id', $2, true)`,
+		orgID,
+		strings.TrimSpace(spaceID),
+	); err != nil {
+		return fmt.Errorf("set tenant rls context: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// TenantPool wraps a *pgxpool.Pool so every Exec, Query, QueryRow, Begin, and BeginTx call
+// enforces fail-closed tenant RLS context via transaction-local set_config('fdbase.org_id', ...)
+// and optional set_config('fdbase.space_id', ...).
+type TenantPool struct {
+	pool *pgxpool.Pool
+}
+
+// NewTenantPool wraps pool in a fail-closed RLS-enforcing TenantPool.
+func NewTenantPool(pool *pgxpool.Pool) *TenantPool {
+	return &TenantPool{pool: pool}
+}
+
+// RawPool returns the underlying *pgxpool.Pool for non-tenant infrastructure operations
+// (e.g. LISTEN/NOTIFY or catalog introspection).
+func (tp *TenantPool) RawPool() *pgxpool.Pool {
+	if tp == nil {
+		return nil
+	}
+	return tp.pool
+}
+
+// Ping verifies database connectivity.
+func (tp *TenantPool) Ping(ctx context.Context) error {
+	if tp == nil || tp.pool == nil {
+		return errors.New("pg pool is nil")
+	}
+	return tp.pool.Ping(ctx)
+}
+
+// Close closes the underlying connection pool.
+func (tp *TenantPool) Close() {
+	if tp != nil && tp.pool != nil {
+		tp.pool.Close()
+	}
+}
+
+// WithTenantTx delegates to suitekit.WithTenantTx on the underlying pool.
+func (tp *TenantPool) WithTenantTx(ctx context.Context, orgID, spaceID string, fn func(pgx.Tx) error) error {
+	if tp == nil || tp.pool == nil {
+		return errors.New("pg pool is nil")
+	}
+	return WithTenantTx(ctx, tp.pool, orgID, spaceID, fn)
+}
+
+func (tp *TenantPool) resolveScope(ctx context.Context) (string, string, error) {
+	orgID, spaceID, ok := TenantFromContext(ctx)
+	if !ok || orgID == "" {
+		return "", "", ErrMissingTenantOrgID
+	}
+	if tp == nil || tp.pool == nil {
+		return "", "", errors.New("pg pool is nil")
+	}
+	return orgID, spaceID, nil
+}
+
+// Begin opens a transaction with transaction-local fdbase.org_id / fdbase.space_id GUCs set.
+func (tp *TenantPool) Begin(ctx context.Context) (pgx.Tx, error) {
+	return tp.BeginTx(ctx, pgx.TxOptions{})
+}
+
+// BeginTx opens a transaction with txOptions and transaction-local fdbase.org_id / fdbase.space_id GUCs set.
+func (tp *TenantPool) BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error) {
+	orgID, spaceID, err := tp.resolveScope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := tp.pool.BeginTx(ctx, txOptions)
+	if err != nil {
+		return nil, fmt.Errorf("begin tenant tx: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT set_config('fdbase.org_id', $1, true), set_config('fdbase.space_id', $2, true)`,
+		orgID,
+		spaceID,
+	); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, fmt.Errorf("set tenant rls context: %w", err)
+	}
+	return tx, nil
+}
+
+// Exec executes a statement inside a fail-closed tenant RLS transaction via WithTenantTx.
+func (tp *TenantPool) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	orgID, spaceID, err := tp.resolveScope(ctx)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	var tag pgconn.CommandTag
+	err = WithTenantTx(ctx, tp.pool, orgID, spaceID, func(tx pgx.Tx) error {
+		var execErr error
+		tag, execErr = tx.Exec(ctx, sql, args...)
+		return execErr
+	})
+	return tag, err
+}
+
+// Query executes a query inside a fail-closed tenant RLS transaction; closing or exhausting the
+// returned pgx.Rows deterministically commits/rolls back the transaction and releases the conn.
+func (tp *TenantPool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	tx, err := tp.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	return &tenantRows{Rows: rows, ctx: ctx, tx: tx}, nil
+}
+
+// QueryRow executes a single-row query inside a fail-closed tenant RLS transaction; Scan commits
+// or rolls back the transaction deterministically.
+func (tp *TenantPool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	tx, err := tp.Begin(ctx)
+	if err != nil {
+		return errRow{err: err}
+	}
+	return &tenantRow{
+		row: tx.QueryRow(ctx, sql, args...),
+		ctx: ctx,
+		tx:  tx,
+	}
+}
+
+type errRow struct{ err error }
+
+func (r errRow) Scan(_ ...any) error { return r.err }
+
+type tenantRow struct {
+	row pgx.Row
+	ctx context.Context
+	tx  pgx.Tx
+}
+
+func (r *tenantRow) Scan(dest ...any) error {
+	err := r.row.Scan(dest...)
+	if err != nil {
+		_ = r.tx.Rollback(context.WithoutCancel(r.ctx))
+		return err
+	}
+	return r.tx.Commit(context.WithoutCancel(r.ctx))
+}
+
+type tenantRows struct {
+	pgx.Rows
+	ctx    context.Context
+	tx     pgx.Tx
+	closed bool
+}
+
+func (r *tenantRows) finish() {
+	if r.closed {
+		return
+	}
+	r.closed = true
+	r.Rows.Close()
+	if r.Rows.Err() != nil {
+		_ = r.tx.Rollback(context.WithoutCancel(r.ctx))
+		return
+	}
+	_ = r.tx.Commit(context.WithoutCancel(r.ctx))
+}
+
+func (r *tenantRows) Next() bool {
+	if r.closed {
+		return false
+	}
+	if r.Rows.Next() {
+		return true
+	}
+	r.finish()
+	return false
+}
+
+func (r *tenantRows) Close() {
+	r.finish()
 }
 
 // InspectSchemaColumns queries information_schema.columns for all tables visible to the connected
@@ -470,9 +850,17 @@ func OpenPGPool(ctx context.Context, dsn, schemaName, initSQL string) (*pgxpool.
 		pool.Close()
 		return nil, fmt.Errorf("ping pg (%s): %w", schemaName, err)
 	}
-	if err := ApplyMigrationSQL(ctx, pool, schemaName, initSQL); err != nil {
+	// Pin migration advisory lock + DDL to a single pooled session connection.
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
 		pool.Close()
-		return nil, err
+		return nil, fmt.Errorf("acquire migration conn (%s): %w", schemaName, err)
+	}
+	migErr := ApplyMigrationSQL(ctx, conn, schemaName, initSQL)
+	conn.Release()
+	if migErr != nil {
+		pool.Close()
+		return nil, migErr
 	}
 	return pool, nil
 }

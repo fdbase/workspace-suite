@@ -52,7 +52,7 @@ func TestHubChatPGStoreEndToEnd(t *testing.T) {
 
 	// Verify zero cross-public FKs and ZERO agent_runs table in app_workspace_hub_chat.
 	var badFKCount, agentRunsTableCount int
-	if err := store.pool.QueryRow(ctx, `
+	if err := store.pool.RawPool().QueryRow(ctx, `
 SELECT count(*)
 FROM pg_constraint c
 JOIN pg_class src ON src.oid = c.conrelid
@@ -67,7 +67,7 @@ WHERE c.contype = 'f'
 	if badFKCount != 0 {
 		t.Fatalf("expected 0 cross-schema FKs in %s, found %d", SchemaName, badFKCount)
 	}
-	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname=$1 AND tablename='agent_runs'`, SchemaName).Scan(&agentRunsTableCount); err != nil || agentRunsTableCount != 0 {
+	if err := store.pool.RawPool().QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname=$1 AND tablename='agent_runs'`, SchemaName).Scan(&agentRunsTableCount); err != nil || agentRunsTableCount != 0 {
 		t.Fatalf("agent_runs table MUST NOT exist in %s, err=%v count=%d", SchemaName, err, agentRunsTableCount)
 	}
 
@@ -77,8 +77,9 @@ WHERE c.contype = 'f'
 	memberID := suitekit.NewUUID()
 	attackerID := suitekit.NewUUID()
 	spaceSlug := "pg-hub-" + suitekit.NewUUID()[:8]
+	ctx = suitekit.WithTenantContext(ctx, orgID, "")
 	t.Cleanup(func() {
-		_, _ = store.DeleteBySpace(context.Background(), spaceID, spaceSlug)
+		_, _ = store.DeleteBySpace(suitekit.WithTenantContext(context.Background(), orgID, ""), spaceID, spaceSlug)
 	})
 
 	if _, err := store.GetConversation(ctx, "not-a-uuid"); !errors.Is(err, ErrNotFound) {
@@ -273,9 +274,11 @@ func TestHubChatPGStoreSecurityPaginationSearchAndListenNotify(t *testing.T) {
 	member1 := suitekit.NewUUID()
 	slug1 := "pg-sec1-" + suitekit.NewUUID()[:8]
 	slug2 := "pg-sec2-" + suitekit.NewUUID()[:8]
+	ctx = suitekit.WithTenantContext(ctx, org1, "")
+	org2Ctx := suitekit.WithTenantContext(context.Background(), org2, "")
 	t.Cleanup(func() {
-		_, _ = store1.DeleteBySpace(context.Background(), space1, slug1)
-		_, _ = store1.DeleteBySpace(context.Background(), space2, slug2)
+		_, _ = store1.DeleteBySpace(suitekit.WithTenantContext(context.Background(), org1, ""), space1, slug1)
+		_, _ = store1.DeleteBySpace(suitekit.WithTenantContext(context.Background(), org2, ""), space2, slug2)
 	})
 
 	// 1. GetAgentProfileBySlug strict org_id isolation (same slug across 2 orgs)
@@ -286,7 +289,7 @@ func TestHubChatPGStoreSecurityPaginationSearchAndListenNotify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertAgentProfile org1: %v", err)
 	}
-	p2, err := store1.UpsertAgentProfile(ctx, AgentProfile{
+	p2, err := store1.UpsertAgentProfile(org2Ctx, AgentProfile{
 		OrgID: org2, SpaceID: space2, SpaceSlug: slug2, Slug: sharedSlug, Name: "Org2 Arch", Engine: "pi",
 	})
 	if err != nil {
@@ -299,11 +302,12 @@ func TestHubChatPGStoreSecurityPaginationSearchAndListenNotify(t *testing.T) {
 	if err != nil || got1.Name != "Org1 Arch" {
 		t.Fatalf("org1 lookup failed: err=%v got=%+v", err, got1)
 	}
-	got2, err := store1.GetAgentProfileBySlug(ctx, org2, sharedSlug)
+	got2, err := store1.GetAgentProfileBySlug(org2Ctx, org2, sharedSlug)
 	if err != nil || got2.Name != "Org2 Arch" {
 		t.Fatalf("org2 lookup failed: err=%v got=%+v", err, got2)
 	}
-	if _, err := store1.GetAgentProfileBySlug(ctx, suitekit.NewUUID(), sharedSlug); !errors.Is(err, ErrNotFound) {
+	unrelatedOrg := suitekit.NewUUID()
+	if _, err := store1.GetAgentProfileBySlug(suitekit.WithTenantContext(context.Background(), unrelatedOrg, ""), unrelatedOrg, sharedSlug); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for unrelated org, got %v", err)
 	}
 
@@ -450,5 +454,12 @@ func TestHubChatPGStoreSecurityPaginationSearchAndListenNotify(t *testing.T) {
 	})
 	if err != nil || len(wildcardHits) != 0 {
 		t.Fatalf("BLOCKER 4: unescaped ILIKE wildcard matched %d conversations (err=%v)", len(wildcardHits), err)
+	}
+}
+
+func TestHubChatPGStoreFailsClosedWithoutTenantContext(t *testing.T) {
+	store := &PGStore{pool: suitekit.NewTenantPool(nil)}
+	if _, err := store.GetConversation(context.Background(), suitekit.NewUUID()); !errors.Is(err, suitekit.ErrMissingTenantOrgID) {
+		t.Fatalf("expected ErrMissingTenantOrgID without tenant context, got %v", err)
 	}
 }
