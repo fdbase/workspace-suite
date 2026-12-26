@@ -57,7 +57,7 @@
           </div>
         </form>
 
-        <div id="project-empty" class="tone-empty">Select or create a project to manage members, polymorphic fdb:// links, governed project memory, and 7-section Context Packs.</div>
+        <div id="project-empty" class="tone-empty">Select or create a project to manage members, linked resources, project memory, and AI context packs.</div>
 
         <div id="project-detail" class="tone-stack tone-hidden">
           <section class="tone-panel">
@@ -110,7 +110,7 @@
               <button type="button" class="tone-tab" data-proj-tab="memory" role="tab" aria-selected="true">Memory Governance</button>
               <button type="button" class="tone-tab" data-proj-tab="links" role="tab" aria-selected="false">Links</button>
               <button type="button" class="tone-tab" data-proj-tab="members" role="tab" aria-selected="false">Members</button>
-              <button type="button" class="tone-tab" data-proj-tab="context" role="tab" aria-selected="false">7-Section Context Pack</button>
+              <button type="button" class="tone-tab" data-proj-tab="context" role="tab" aria-selected="false">Context Pack</button>
             </div>
           </section>
 
@@ -124,7 +124,7 @@
               <div class="tone-form-grid">
                 <div class="tone-field">
                   <label class="tone-label" for="mem-title" id="lbl-mem-title">Title</label>
-                  <input class="tone-input" id="mem-title" type="text" required placeholder="ADR-0006 Schema Isolation">
+                  <input class="tone-input" id="mem-title" type="text" required placeholder="Key Architecture Decision">
                 </div>
                 <div class="tone-field">
                   <label class="tone-label" for="mem-kind" id="lbl-mem-kind">Kind</label>
@@ -149,15 +149,15 @@
               </div>
               <div class="tone-form-grid">
                 <div class="tone-field">
-                  <label class="tone-label" for="mem-sources" id="lbl-mem-sources">Source URIs (comma-separated fdb://)</label>
-                  <input class="tone-input" id="mem-sources" type="text" placeholder="fdb://space/kb/doc/adr-0006">
+                  <label class="tone-label" for="mem-sources" id="lbl-mem-sources">Source Links (comma-separated)</label>
+                  <input class="tone-input" id="mem-sources" type="text" placeholder="fdb://space/kb/doc/design-spec">
                 </div>
                 <div class="tone-field">
-                  <label class="tone-label" for="mem-supersedes" id="lbl-mem-supersedes">Supersedes Memory ID (optional)</label>
-                  <input class="tone-input" id="mem-supersedes" type="text" placeholder="UUID of active memory">
+                  <label class="tone-label" for="mem-supersedes" id="lbl-mem-supersedes">Replaces Previous Memory (optional)</label>
+                  <input class="tone-input" id="mem-supersedes" type="text" placeholder="ID of memory being replaced">
                 </div>
                 <div class="tone-field">
-                  <label class="tone-label" for="mem-expires" id="lbl-mem-expires">Expires At (RFC3339, optional)</label>
+                  <label class="tone-label" for="mem-expires" id="lbl-mem-expires">Expires At (optional)</label>
                   <input class="tone-input" id="mem-expires" type="text" placeholder="2027-01-01T00:00:00Z">
                 </div>
               </div>
@@ -206,7 +206,7 @@
 
           <section id="tab-links" class="tone-panel tone-hidden" aria-label="Polymorphic Links">
             <div class="tone-panel-header">
-              <h3 class="tone-panel-title" id="lbl-links">Polymorphic Resource Links</h3>
+              <h3 class="tone-panel-title" id="lbl-links">Linked Resources</h3>
               <span class="tone-badge" id="link-count">0</span>
             </div>
             <form id="link-form" class="tone-form-grid" novalidate>
@@ -244,9 +244,9 @@
 
           <section id="tab-context" class="tone-panel tone-hidden" aria-label="7-Section AI Context Pack">
             <div class="tone-panel-header">
-              <h3 class="tone-panel-title" id="lbl-context">7-Section Token-Budgeted AI Context Pack</h3>
+              <h3 class="tone-panel-title" id="lbl-context">AI Context Pack</h3>
               <div class="tone-inline">
-                <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-raw-context">Raw JSON</button>
+                <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-raw-context">Technical Details</button>
                 <button type="button" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-refresh-context">Rebuild Pack</button>
               </div>
             </div>

@@ -575,6 +575,35 @@ html, body {
   color: var(--tone-success-ink);
 }
 
+.tone-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.tone-banner-summary {
+  font-weight: 500;
+}
+
+.tone-error-details,
+.tone-details {
+  font-size: 12px;
+}
+
+.tone-error-details > summary,
+.tone-details > summary {
+  cursor: pointer;
+  color: inherit;
+  opacity: 0.85;
+  user-select: none;
+}
+
+.tone-error-details > .tone-code-block,
+.tone-details > .tone-code-block {
+  margin-top: 6px;
+}
+
 .tone-empty {
   padding: 28px 16px;
   text-align: center;

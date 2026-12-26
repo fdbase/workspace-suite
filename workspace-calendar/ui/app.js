@@ -11,20 +11,15 @@
     anchor: new Date(),
     calendars: [],
     selectedCalendarId: "",
-    events: []
+    events: [],
+    lastSpaceSlug: "",
+    highlightedEventId: ""
   };
 
   function $(id) { return document.getElementById(id); }
 
   function setStatus(msg, kind) {
-    var box = $("status-banner");
-    if (!msg) {
-      box.className = "tone-banner tone-hidden";
-      box.textContent = "";
-      return;
-    }
-    box.className = "tone-banner" + (kind === "error" ? " is-error" : kind === "success" ? " is-success" : "");
-    box.textContent = msg;
+    client.renderStatus($("status-banner"), msg, kind);
   }
 
   function applyI18n() {
@@ -47,12 +42,12 @@
     $("lbl-ev-loc").textContent = client.t("Location", "地点");
     $("lbl-ev-start").textContent = client.t("Start", "开始时间");
     $("lbl-ev-end").textContent = client.t("End", "结束时间");
-    $("lbl-ev-rrule").textContent = client.t("Recurrence (RRULE)", "重复规则");
+    $("lbl-ev-rrule").textContent = client.t("Repeat", "重复规则");
     $("lbl-ev-conf").textContent = client.t("Conference URL", "会议链接");
     $("lbl-ev-desc").textContent = client.t("Description", "备注");
     $("btn-submit-event").textContent = client.t("Save Event", "保存日程");
-    $("lbl-import-ics").textContent = client.t("Import RFC 5545 (.ics)", "导入 RFC 5545 (.ics)");
-    $("lbl-import-content").textContent = client.t("iCalendar Payload", "iCalendar 文本内容");
+    $("lbl-import-ics").textContent = client.t("Import Calendar (.ics)", "导入日历 (.ics)");
+    $("lbl-import-content").textContent = client.t("Calendar file content (.ics)", "日历文件内容 (.ics)");
     $("btn-submit-import").textContent = client.t("Import", "导入");
     $("btn-close-import").textContent = client.t("Close", "关闭");
     $("lbl-slots-title").textContent = client.t("Available Meeting Slots", "可用会议空档");
@@ -62,6 +57,7 @@
     $("btn-close-slots").textContent = client.t("Close", "关闭");
     $("btn-today").textContent = client.t("Today", "今天");
     $("lbl-events").textContent = client.t("Events", "日程列表");
+    $("lbl-ics-title").textContent = client.t("Exported Calendar (.ics)", "导出的日历 (.ics)");
     $("btn-copy-ics").textContent = client.t("Copy", "复制");
     $("btn-close-ics").textContent = client.t("Close", "关闭");
     var ctx = client.getContext();
@@ -117,11 +113,14 @@
           el("span", { class: "tone-badge", text: cal.timezone || "UTC" })
         ]),
         el("div", { class: "tone-item-row" }, [
-          el("span", { class: "tone-item-meta", text: (cal.visibility || "shared") + (cal.is_read_only ? " · ro" : "") }),
+          el("span", {
+            class: "tone-item-meta",
+            text: (cal.visibility || "shared") + (cal.is_read_only ? client.t(" · read-only", " · 只读") : "")
+          }),
           el("button", {
             type: "button",
             class: "tone-btn tone-btn-sm tone-btn-danger",
-            text: client.t("Del", "删"),
+            text: client.t("Delete", "删除"),
             onClick: function (ev) {
               ev.stopPropagation();
               client.api("DELETE", "/calendars/" + encodeURIComponent(cal.id))
@@ -130,7 +129,7 @@
                   setStatus(client.t("Calendar deleted", "已删除日历"), "success");
                   loadCalendars();
                 })
-                .catch(function (err) { setStatus(err.message, "error"); });
+                .catch(function (err) { setStatus(err, "error"); });
             }
           })
         ])
@@ -204,14 +203,14 @@
         actions.push(el("button", {
           type: "button",
           class: "tone-btn tone-btn-sm",
-          text: client.t("Skip Once", "删此条"),
+          text: client.t("Skip Once", "仅删此次"),
           onClick: function () {
             client.api("DELETE", "/events/" + encodeURIComponent(targetId), {
               query: { scope: "single", recurrence_id: ev.recurrence_id }
             }).then(function () {
               setStatus(client.t("Occurrence removed", "已移除该次重复日程"), "success");
               loadEvents();
-            }).catch(function (err) { setStatus(err.message, "error"); });
+            }).catch(function (err) { setStatus(err, "error"); });
           }
         }));
       }
@@ -225,11 +224,12 @@
               setStatus(client.t("Event deleted", "已删除日程"), "success");
               loadEvents();
             })
-            .catch(function (err) { setStatus(err.message, "error"); });
+            .catch(function (err) { setStatus(err, "error"); });
         }
       }));
 
-      var row = el("div", { class: "tone-row" }, [
+      var highlighted = state.highlightedEventId && targetId === state.highlightedEventId;
+      var row = el("div", { class: "tone-row" + (highlighted ? " is-active" : "") }, [
         el("div", { class: "tone-row-main" }, [
           el("span", { class: "tone-item-title", text: ev.title }),
           el("span", { class: "tone-item-meta", text: metaParts.join(" · ") }),
@@ -241,18 +241,29 @@
     });
   }
 
-  function loadCalendars() {
+  function loadCalendars(preferredTargetId) {
     var spaceSlug = client.getContext().spaceSlug || "";
     return client.api("GET", "/calendars", { query: spaceSlug ? { space_slug: spaceSlug } : undefined })
       .then(function (res) {
         state.calendars = (res.body && (res.body.calendars || res.body.items)) || [];
+        if (preferredTargetId) {
+          var matchedCal = state.calendars.some(function (c) { return c.id === preferredTargetId; });
+          if (matchedCal) {
+            state.selectedCalendarId = preferredTargetId;
+          } else {
+            state.highlightedEventId = preferredTargetId;
+          }
+        }
+        if (state.selectedCalendarId && !state.calendars.some(function (c) { return c.id === state.selectedCalendarId; })) {
+          state.selectedCalendarId = "";
+        }
         if (!state.selectedCalendarId && state.calendars.length > 0) {
           state.selectedCalendarId = state.calendars[0].id;
         }
         renderCalendars();
         return loadEvents();
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
 
   function loadEvents() {
@@ -270,7 +281,48 @@
         renderScheduleGrid();
         renderEvents();
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
+  }
+
+  function applyRouteContext(ctx, forceReload) {
+    ctx = ctx || client.getContext();
+    $("space-badge").textContent = ctx.spaceSlug ? ("/" + ctx.spaceSlug) : "";
+
+    var viewChanged = false;
+    if (ctx.routeSubTarget === "month" && state.view !== "month") {
+      state.view = "month";
+      $("tab-week").setAttribute("aria-selected", "false");
+      $("tab-month").setAttribute("aria-selected", "true");
+      viewChanged = true;
+    } else if (ctx.routeSubTarget === "week" && state.view !== "week") {
+      state.view = "week";
+      $("tab-week").setAttribute("aria-selected", "true");
+      $("tab-month").setAttribute("aria-selected", "false");
+      viewChanged = true;
+    }
+
+    var spaceChanged = (ctx.spaceSlug || "") !== state.lastSpaceSlug;
+    state.lastSpaceSlug = ctx.spaceSlug || "";
+    if (forceReload || spaceChanged) {
+      state.selectedCalendarId = "";
+      state.highlightedEventId = "";
+      return loadCalendars(ctx.routeTargetId || "");
+    }
+    if (ctx.routeTargetId) {
+      var matchedCal = state.calendars.some(function (c) { return c.id === ctx.routeTargetId; });
+      if (matchedCal && state.selectedCalendarId !== ctx.routeTargetId) {
+        state.selectedCalendarId = ctx.routeTargetId;
+        renderCalendars();
+        return loadEvents();
+      }
+      state.highlightedEventId = ctx.routeTargetId;
+      if (viewChanged) return loadEvents();
+      renderEvents();
+      return;
+    }
+    if (viewChanged) {
+      return loadEvents();
+    }
   }
 
   function wireUI() {
@@ -323,7 +375,7 @@
         if (res.body && res.body.id) state.selectedCalendarId = res.body.id;
         setStatus(client.t("Calendar created", "已创建日历"), "success");
         loadCalendars();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-new-event").addEventListener("click", function () {
@@ -365,7 +417,7 @@
         $("event-form").classList.add("tone-hidden");
         setStatus(client.t("Event created", "已创建日程"), "success");
         loadEvents();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-import-ics").addEventListener("click", function () {
@@ -390,7 +442,7 @@
         $("import-ics-form").classList.add("tone-hidden");
         setStatus(client.t("Imported " + (r.imported || 0) + " event(s)", "已导入 " + (r.imported || 0) + " 条日程"), "success");
         loadEvents();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-find-slots").addEventListener("click", function () {
@@ -427,7 +479,7 @@
             ]));
           });
         })
-        .catch(function (err) { setStatus(err.message, "error"); });
+        .catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-export-ics").addEventListener("click", function () {
@@ -440,9 +492,9 @@
           var text = typeof res.body === "string" ? res.body : JSON.stringify(res.body, null, 2);
           $("ics-output").textContent = text;
           $("ics-panel").classList.remove("tone-hidden");
-          setStatus(client.t("Exported RFC 5545 .ics calendar", "已生成 RFC 5545 .ics 文件"), "success");
+          setStatus(client.t("Exported .ics calendar", "已生成 .ics 日历文件"), "success");
         })
-        .catch(function (err) { setStatus(err.message, "error"); });
+        .catch(function (err) { setStatus(err, "error"); });
     });
     $("btn-copy-ics").addEventListener("click", function () {
       var text = $("ics-output").textContent || "";
@@ -470,11 +522,22 @@
   wireUI();
   applyI18n();
   renderScheduleGrid();
-  setStatus(client.t("Waiting for FDBase Shell bridge...", "正在连接 FDBase 主壳桥接通道..."));
+  setStatus(client.t("Connecting...", "正在连接..."));
 
-  client.onReady(function () {
+  client.onLocaleChange(function () {
+    applyI18n();
+    renderCalendars();
+    renderScheduleGrid();
+    renderEvents();
+  });
+
+  client.onRouteChange(function (ctx) {
+    applyRouteContext(ctx, false);
+  });
+
+  client.onReady(function (ctx) {
     applyI18n();
     setStatus("");
-    loadCalendars();
+    applyRouteContext(ctx || client.getContext(), true);
   });
 })();

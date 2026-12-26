@@ -13,7 +13,7 @@
         <h1 class="tone-title" id="app-title">Hub Chat</h1>
         <span class="tone-subtitle" id="space-badge"></span>
         <span class="tone-badge tone-badge-info" id="total-unread-badge">0 unread</span>
-        <span class="tone-badge" id="live-sync-badge">SSE idle</span>
+        <span class="tone-badge" id="live-sync-badge">Live updates: idle</span>
       </div>
       <div class="tone-actions">
         <form id="search-form" class="tone-inline" novalidate>
@@ -85,7 +85,7 @@
             <div class="tone-field">
               <label class="tone-label" for="conv-vis" id="lbl-conv-vis">Visibility</label>
               <select class="tone-select" id="conv-vis">
-                <option value="space">space (DECISIONS #20 public guard)</option>
+                <option value="space">Space (shared)</option>
                 <option value="private">private</option>
               </select>
             </div>
@@ -175,7 +175,7 @@
               <hr class="tone-divider">
               <div class="tone-list" id="participants-list"></div>
               <form id="participant-form" class="tone-inline" novalidate>
-                <input class="tone-input" id="part-subject-id" type="text" placeholder="User or Agent UUID">
+                <input class="tone-input" id="part-subject-id" type="text" placeholder="Member or assistant ID">
                 <select class="tone-select" id="part-role">
                   <option value="member">member</option>
                   <option value="moderator">moderator</option>
@@ -216,7 +216,7 @@
 
           <section class="tone-panel" aria-label="AgentRoom Workbench">
             <div class="tone-panel-header">
-              <h3 class="tone-panel-title" id="lbl-agent-run">AgentRoom 6-Mode Workbench &amp; Headless Runs</h3>
+              <h3 class="tone-panel-title" id="lbl-agent-run">AI Assistant Workbench</h3>
               <span class="tone-badge tone-badge-ai" id="agent-count">0 agents</span>
             </div>
             <form id="agent-run-form" class="tone-form-grid" novalidate>
@@ -240,7 +240,7 @@
                 <button type="button" class="tone-btn" id="btn-room-turn">Run Room Turn</button>
               </div>
             </form>
-            <pre id="agent-run-output" class="tone-code-block tone-hidden"></pre>
+            <div id="agent-run-output" class="tone-stack tone-hidden"></div>
           </section>
         </div>
       </main>
