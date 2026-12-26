@@ -104,3 +104,60 @@ CREATE INDEX IF NOT EXISTS idx_ws_project_memory_sources
 
 CREATE INDEX IF NOT EXISTS idx_ws_project_memory_search_tokens
     ON app_workspace_projects.project_memory USING GIN (search_tokens);
+
+-- ============================================================================
+-- Multi-Tenant Row-Level Security (ENABLE + FORCE RLS across all 4 tables)
+-- ============================================================================
+ALTER TABLE app_workspace_projects.projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_projects.projects FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_projects_tenant ON app_workspace_projects.projects;
+CREATE POLICY p_ws_projects_tenant ON app_workspace_projects.projects
+    USING (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_projects.project_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_projects.project_members FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_project_members_tenant ON app_workspace_projects.project_members;
+CREATE POLICY p_ws_project_members_tenant ON app_workspace_projects.project_members
+    USING (
+        EXISTS (
+            SELECT 1 FROM app_workspace_projects.projects p
+            WHERE p.id = project_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR p.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR p.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    )
+    WITH CHECK (
+        EXISTS (
+            SELECT 1 FROM app_workspace_projects.projects p
+            WHERE p.id = project_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR p.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR p.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    );
+
+ALTER TABLE app_workspace_projects.project_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_projects.project_links FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_project_links_tenant ON app_workspace_projects.project_links;
+CREATE POLICY p_ws_project_links_tenant ON app_workspace_projects.project_links
+    USING (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_projects.project_memory ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_projects.project_memory FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_project_memory_tenant ON app_workspace_projects.project_memory;
+CREATE POLICY p_ws_project_memory_tenant ON app_workspace_projects.project_memory
+    USING (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+    WITH CHECK (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true));

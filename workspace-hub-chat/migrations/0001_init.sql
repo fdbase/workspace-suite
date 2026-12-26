@@ -180,3 +180,108 @@ CREATE TABLE IF NOT EXISTS app_workspace_hub_chat.agent_profiles (
 
 CREATE INDEX IF NOT EXISTS idx_ws_agent_profiles_space
     ON app_workspace_hub_chat.agent_profiles (space_id, status);
+
+-- ============================================================================
+-- Multi-Tenant Row-Level Security (ENABLE + FORCE RLS across all 6 tables)
+-- ============================================================================
+ALTER TABLE app_workspace_hub_chat.conversation_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_hub_chat.conversation_groups FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_conv_groups_tenant ON app_workspace_hub_chat.conversation_groups;
+CREATE POLICY p_ws_conv_groups_tenant ON app_workspace_hub_chat.conversation_groups
+    USING (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_hub_chat.conversations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_hub_chat.conversations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_conversations_tenant ON app_workspace_hub_chat.conversations;
+CREATE POLICY p_ws_conversations_tenant ON app_workspace_hub_chat.conversations
+    USING (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );
+
+ALTER TABLE app_workspace_hub_chat.conversation_participants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_hub_chat.conversation_participants FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_conv_participants_tenant ON app_workspace_hub_chat.conversation_participants;
+CREATE POLICY p_ws_conv_participants_tenant ON app_workspace_hub_chat.conversation_participants
+    USING (
+        EXISTS (
+            SELECT 1 FROM app_workspace_hub_chat.conversations c
+            WHERE c.id = conversation_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    )
+    WITH CHECK (
+        EXISTS (
+            SELECT 1 FROM app_workspace_hub_chat.conversations c
+            WHERE c.id = conversation_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    );
+
+ALTER TABLE app_workspace_hub_chat.conversation_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_hub_chat.conversation_messages FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_conv_messages_tenant ON app_workspace_hub_chat.conversation_messages;
+CREATE POLICY p_ws_conv_messages_tenant ON app_workspace_hub_chat.conversation_messages
+    USING (
+        EXISTS (
+            SELECT 1 FROM app_workspace_hub_chat.conversations c
+            WHERE c.id = conversation_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    )
+    WITH CHECK (
+        EXISTS (
+            SELECT 1 FROM app_workspace_hub_chat.conversations c
+            WHERE c.id = conversation_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    );
+
+ALTER TABLE app_workspace_hub_chat.conversation_thread_reads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_hub_chat.conversation_thread_reads FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_conv_thread_reads_tenant ON app_workspace_hub_chat.conversation_thread_reads;
+CREATE POLICY p_ws_conv_thread_reads_tenant ON app_workspace_hub_chat.conversation_thread_reads
+    USING (
+        EXISTS (
+            SELECT 1 FROM app_workspace_hub_chat.conversations c
+            WHERE c.id = conversation_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    )
+    WITH CHECK (
+        EXISTS (
+            SELECT 1 FROM app_workspace_hub_chat.conversations c
+            WHERE c.id = conversation_id
+              AND (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR c.org_id::text = current_setting('fdbase.org_id', true))
+              AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR c.space_id::text = current_setting('fdbase.space_id', true))
+        )
+    );
+
+ALTER TABLE app_workspace_hub_chat.agent_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app_workspace_hub_chat.agent_profiles FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_ws_agent_profiles_tenant ON app_workspace_hub_chat.agent_profiles;
+CREATE POLICY p_ws_agent_profiles_tenant ON app_workspace_hub_chat.agent_profiles
+    USING (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    )
+    WITH CHECK (
+        (NULLIF(current_setting('fdbase.org_id', true), '') IS NULL OR org_id::text = current_setting('fdbase.org_id', true))
+        AND (NULLIF(current_setting('fdbase.space_id', true), '') IS NULL OR space_id IS NULL OR space_id::text = current_setting('fdbase.space_id', true))
+    );

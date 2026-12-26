@@ -1,11 +1,19 @@
 # ==============================================================================
-# FDBase Official Workspace Suite — Production 4-Sidecar Compose Stack (v0.9.0)
+# FDBase Official Workspace Suite — Production 4-Sidecar Compose Stack
 #
 # Deployment Modes (ADR-0006 Plan B + L2-02/L2-03 + Tier-2 Host Contracts):
-#   1. Attach to existing fdbase-prod control plane (e.g. /opt/fdbase):
+#   1. Provision 4 least-privilege PostgreSQL roles (NOBYPASSRLS, REVOKE USAGE ON SCHEMA public):
+#        role_app_workspace_calendar  -> schema app_workspace_calendar
+#        role_app_workspace_meetings  -> schema app_workspace_meetings
+#        role_app_workspace_projects  -> schema app_workspace_projects
+#        role_app_workspace_hub_chat  -> schema app_workspace_hub_chat
+#      Export per-plugin scoped DSNs (NEVER pass the shared core DB owner DATABASE_URL!):
 #        export FDBASE_GATEWAY_URL=http://fdbase:8080
 #        export FDBASE_PLUGIN_TOKEN=<your-plugin-token>
-#        export DATABASE_URL=postgres://<user>:<pass>@postgres:5432/fdbase?sslmode=disable
+#        export WORKSPACE_CALENDAR_APP_SCHEMA_DSN=postgres://role_app_workspace_calendar:<pw>@postgres:5432/fdbase?sslmode=disable
+#        export WORKSPACE_MEETINGS_APP_SCHEMA_DSN=postgres://role_app_workspace_meetings:<pw>@postgres:5432/fdbase?sslmode=disable
+#        export WORKSPACE_PROJECTS_APP_SCHEMA_DSN=postgres://role_app_workspace_projects:<pw>@postgres:5432/fdbase?sslmode=disable
+#        export WORKSPACE_HUB_CHAT_APP_SCHEMA_DSN=postgres://role_app_workspace_hub_chat:<pw>@postgres:5432/fdbase?sslmode=disable
 #        docker compose -f deploy/docker-compose.workspace.yml up -d
 #   2. Shared Unix Domain Socket mode:
 #        export FDBASE_WIRE_TRANSPORT=unix_socket
@@ -16,8 +24,9 @@
 #
 # Security & Isolation Highlights:
 #   - Non-root UID 10002:10002, read_only: true, cap_drop: [ALL], no-new-privileges:true.
-#   - L2-02 app_schema DSN support (FDBASE_APP_SCHEMA_DSN > FDBASE_PLUGIN_DATABASE_URL > DATABASE_URL)
-#     with strict per-connection search_path=app_workspace_<slug> isolation & fail-fast when unset.
+#   - Strictly per-plugin least-privilege role DSNs (FDBASE_APP_SCHEMA_DSN); shared DB owner
+#     DATABASE_URL is NEVER mounted into sidecar containers.
+#   - Bounded per-sidecar connection pool (FDBASE_PLUGIN_DB_MAX_CONNS=3 default) + FORCE RLS.
 #   - L2-03 embedded Tone UI v1.3 static assets served over ext/wire v2 (/apps/<slug>/*).
 # ==============================================================================
 
@@ -50,9 +59,8 @@ services:
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_CALENDAR_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_CALENDAR_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
-      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_CALENDAR_PG_DSN:-${WORKSPACE_PG_DSN:-${FDBASE_PLUGIN_DATABASE_URL:-}}}"
-      DATABASE_URL: "${WORKSPACE_CALENDAR_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_CALENDAR_APP_SCHEMA_DSN:?WORKSPACE_CALENDAR_APP_SCHEMA_DSN (least-privilege role_app_workspace_calendar) is required}"
+      FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       WORKSPACE_HEALTH_ADDR: ":18101"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18101/healthz"]
@@ -76,9 +84,8 @@ services:
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_MEETINGS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_MEETINGS_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
-      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_MEETINGS_PG_DSN:-${WORKSPACE_PG_DSN:-${FDBASE_PLUGIN_DATABASE_URL:-}}}"
-      DATABASE_URL: "${WORKSPACE_MEETINGS_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_MEETINGS_APP_SCHEMA_DSN:?WORKSPACE_MEETINGS_APP_SCHEMA_DSN (least-privilege role_app_workspace_meetings) is required}"
+      FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       MEETINGS_VFS_BASE_URL: "${MEETINGS_VFS_BASE_URL:-${FDBASE_HOST_API_URL:-${FDBASE_GATEWAY_URL:-http://fdbase:8080}}}"
       MEETINGS_TICKET_SECRET: "${MEETINGS_TICKET_SECRET:-}"
       WORKSPACE_HEALTH_ADDR: ":18102"
@@ -104,9 +111,8 @@ services:
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_PROJECTS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_PROJECTS_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
-      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_PROJECTS_PG_DSN:-${WORKSPACE_PG_DSN:-${FDBASE_PLUGIN_DATABASE_URL:-}}}"
-      DATABASE_URL: "${WORKSPACE_PROJECTS_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_PROJECTS_APP_SCHEMA_DSN:?WORKSPACE_PROJECTS_APP_SCHEMA_DSN (least-privilege role_app_workspace_projects) is required}"
+      FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       WORKSPACE_HEALTH_ADDR: ":18103"
     healthcheck:
       test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18103/healthz"]
@@ -130,9 +136,8 @@ services:
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
       FDBASE_PLUGIN_TOKEN: "${FDBASE_HUB_CHAT_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
-      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_HUB_CHAT_APP_SCHEMA_DSN:-${FDBASE_APP_SCHEMA_DSN:-}}"
-      FDBASE_PLUGIN_DATABASE_URL: "${WORKSPACE_HUB_CHAT_PG_DSN:-${WORKSPACE_PG_DSN:-${FDBASE_PLUGIN_DATABASE_URL:-}}}"
-      DATABASE_URL: "${WORKSPACE_HUB_CHAT_PG_DSN:-${WORKSPACE_PG_DSN:-${DATABASE_URL:-}}}"
+      FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_HUB_CHAT_APP_SCHEMA_DSN:?WORKSPACE_HUB_CHAT_APP_SCHEMA_DSN (least-privilege role_app_workspace_hub_chat) is required}"
+      FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       FDBASE_HOST_API_URL: "${FDBASE_HOST_API_URL:-${FDBASE_GATEWAY_URL:-http://fdbase:8080}}"
       WORKSPACE_HEALTH_ADDR: ":18104"
     healthcheck:
