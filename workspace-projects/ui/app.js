@@ -15,20 +15,14 @@
     links: [],
     members: [],
     contextPack: null,
-    showRawContext: false
+    showRawContext: false,
+    lastSpaceSlug: ""
   };
 
   function $(id) { return document.getElementById(id); }
 
   function setStatus(msg, kind) {
-    var box = $("status-banner");
-    if (!msg) {
-      box.className = "tone-banner tone-hidden";
-      box.textContent = "";
-      return;
-    }
-    box.className = "tone-banner" + (kind === "error" ? " is-error" : kind === "success" ? " is-success" : "");
-    box.textContent = msg;
+    client.renderStatus($("status-banner"), msg, kind);
   }
 
   function applyI18n() {
@@ -47,15 +41,15 @@
     $("btn-cancel-edit").textContent = client.t("Cancel", "取消");
     $("lbl-memory").textContent = client.t("Governed Memory & Approvals", "受控记忆与审批");
     $("btn-propose-mem").textContent = client.t("Propose Memory", "提交记忆提案");
-    $("lbl-links").textContent = client.t("Polymorphic Resource Links", "多态资源关联");
+    $("lbl-links").textContent = client.t("Linked Resources", "关联资源");
     $("btn-add-link").textContent = client.t("Add Link", "添加关联");
     $("lbl-members").textContent = client.t("Members", "项目成员");
     $("btn-add-member").textContent = client.t("Add Member", "添加成员");
-    $("lbl-context").textContent = client.t("7-Section Token-Budgeted AI Context Pack", "7 段式 AI 上下文包");
+    $("lbl-context").textContent = client.t("AI Context Pack", "AI 上下文包");
     $("btn-refresh-context").textContent = client.t("Rebuild Pack", "重新组装");
     $("btn-toggle-raw-context").textContent = state.showRawContext
       ? client.t("Structured View", "结构化视图")
-      : client.t("Raw JSON", "原始 JSON");
+      : client.t("Technical Details", "技术详情");
     var ctx = client.getContext();
     $("space-badge").textContent = ctx.spaceSlug ? ("/" + ctx.spaceSlug) : "";
   }
@@ -93,7 +87,7 @@
         $("memory-diff-output").textContent = diff.unified_diff || JSON.stringify(diff, null, 2);
         $("memory-diff-panel").classList.remove("tone-hidden");
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
 
   function renderMemories() {
@@ -119,10 +113,10 @@
         el("span", { class: "tone-badge", text: "v" + (mem.version || 1) })
       ];
       if (mem.stale) {
-        badges.push(el("span", { class: "tone-badge tone-badge-danger", text: client.t("stale", "已过期") }));
+        badges.push(el("span", { class: "tone-badge tone-badge-danger", text: client.t("outdated", "已过期") }));
       }
       if (mem.expires_at) {
-        badges.push(el("span", { class: "tone-badge tone-badge-info", text: "exp: " + String(mem.expires_at).slice(0, 10) }));
+        badges.push(el("span", { class: "tone-badge tone-badge-info", text: client.t("expires ", "到期 ") + String(mem.expires_at).slice(0, 10) }));
       }
 
       var actions = [];
@@ -137,7 +131,7 @@
                 setStatus(client.t("Memory approved", "记忆已批准生效"), "success");
                 selectProject(state.selectedId);
               })
-              .catch(function (err) { setStatus(err.message, "error"); });
+              .catch(function (err) { setStatus(err, "error"); });
           }
         }));
         actions.push(el("button", {
@@ -150,7 +144,7 @@
                 setStatus(client.t("Memory rejected", "记忆提案已驳回"), "success");
                 selectProject(state.selectedId);
               })
-              .catch(function (err) { setStatus(err.message, "error"); });
+              .catch(function (err) { setStatus(err, "error"); });
           }
         }));
       }
@@ -178,7 +172,7 @@
             }).then(function () {
               setStatus(client.t("Memory expiry updated", "记忆过期时间已更新"), "success");
               selectProject(state.selectedId);
-            }).catch(function (err) { setStatus(err.message, "error"); });
+            }).catch(function (err) { setStatus(err, "error"); });
           }
         }));
       }
@@ -193,7 +187,7 @@
                 setStatus(client.t("Memory archived", "记忆已归档"), "success");
                 selectProject(state.selectedId);
               })
-              .catch(function (err) { setStatus(err.message, "error"); });
+              .catch(function (err) { setStatus(err, "error"); });
           }
         }));
       }
@@ -207,9 +201,9 @@
       }
 
       var metaLine = [];
-      if (mem.proposed_by) metaLine.push("proposed_by=" + mem.proposed_by);
-      if (mem.approved_by) metaLine.push("approved_by=" + mem.approved_by);
-      if (mem.stale && mem.stale_reason) metaLine.push("stale_reason=" + mem.stale_reason);
+      if (mem.proposed_by) metaLine.push(client.t("Proposed by ", "提案人：") + mem.proposed_by);
+      if (mem.approved_by) metaLine.push(client.t("Approved by ", "审批人：") + mem.approved_by);
+      if (mem.stale && mem.stale_reason) metaLine.push(client.t("Outdated: ", "过期原因：") + mem.stale_reason);
 
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
@@ -217,7 +211,7 @@
             el("span", { class: "tone-item-title", text: mem.title })
           ].concat(badges)),
           el("span", { class: "tone-item-meta", text: mem.content_md || "" }),
-          metaLine.length ? el("span", { class: "tone-item-meta tone-mono", text: metaLine.join(" · ") }) : null
+          metaLine.length ? el("span", { class: "tone-item-meta", text: metaLine.join(" · ") }) : null
         ]),
         el("div", { class: "tone-inline" }, actions)
       ]));
@@ -236,8 +230,8 @@
       var isFdb = typeof link.target_uri === "string" && link.target_uri.indexOf("fdb://") === 0;
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
-          el("span", { class: "tone-item-title tone-mono", text: link.target_uri }),
-          el("span", { class: "tone-item-meta", text: (link.relation || "source") + (link.note ? " · " + link.note : "") })
+          el("span", { class: "tone-item-title", text: link.note || link.target_uri }),
+          el("span", { class: "tone-item-meta", text: (link.relation || "source") + (link.note ? " · " + link.target_uri : "") })
         ]),
         el("div", { class: "tone-inline" }, [
           link.pinned ? el("span", { class: "tone-badge tone-badge-info", text: client.t("pinned", "置顶") }) : null,
@@ -251,7 +245,7 @@
               }).then(function () {
                 setStatus(client.t("Link updated", "关联已更新"), "success");
                 selectProject(state.selectedId);
-              }).catch(function (err) { setStatus(err.message, "error"); });
+              }).catch(function (err) { setStatus(err, "error"); });
             }
           }),
           isFdb ? el("button", {
@@ -273,7 +267,7 @@
                   setStatus(client.t("Link removed", "已移除资源关联"), "success");
                   selectProject(state.selectedId);
                 })
-                .catch(function (err) { setStatus(err.message, "error"); });
+                .catch(function (err) { setStatus(err, "error"); });
             }
           })
         ])
@@ -291,7 +285,7 @@
     }
     state.members.forEach(function (m) {
       list.appendChild(el("div", { class: "tone-row" }, [
-        el("span", { class: "tone-item-title tone-mono", text: m.user_id }),
+        el("span", { class: "tone-item-title", text: m.display_name || m.user_id }),
         el("div", { class: "tone-inline" }, [
           el("span", { class: "tone-badge", text: m.role || "viewer" }),
           el("button", {
@@ -304,7 +298,7 @@
                   setStatus(client.t("Member removed", "成员已移除"), "success");
                   selectProject(state.selectedId);
                 })
-                .catch(function (err) { setStatus(err.message, "error"); });
+                .catch(function (err) { setStatus(err, "error"); });
             }
           })
         ])
@@ -325,10 +319,14 @@
       return;
     }
     var m = pack.manifest || {};
-    metaEl.textContent = "pack_hash=" + String(m.pack_hash || "").slice(0, 12) +
-      " · memory v" + (m.memory_version || pack.memory_version || 0) +
-      " · tokens " + (pack.total_tokens || pack.used_tokens || 0) + "/" + (pack.budget_tokens || 32000) +
-      " · L1=" + (m.l1_tokens || 0);
+    var usedTok = pack.total_tokens || pack.used_tokens || 0;
+    var budgetTok = pack.budget_tokens || 32000;
+    var memVer = m.memory_version || pack.memory_version || 0;
+    metaEl.textContent = client.t(
+      "Memory v" + memVer + " · " + usedTok + " / " + budgetTok + " tokens used",
+      "记忆版本 v" + memVer + " · 已用 " + usedTok + " / " + budgetTok + " tokens"
+    );
+    metaEl.title = m.pack_hash ? String(m.pack_hash) : "";
 
     rawEl.textContent = JSON.stringify(pack, null, 2);
     rawEl.classList.toggle("tone-hidden", !state.showRawContext);
@@ -344,11 +342,11 @@
               el("span", { class: "tone-item-title", text: it.title }),
               el("span", { class: "tone-badge", text: it.authority || "agent" }),
               el("span", { class: "tone-badge" + freshCls, text: it.freshness || "unknown" }),
-              it.pinned ? el("span", { class: "tone-badge tone-badge-info", text: "pinned" }) : null,
-              it.compressed ? el("span", { class: "tone-badge tone-badge-warning", text: "compressed" }) : null
+              it.pinned ? el("span", { class: "tone-badge tone-badge-info", text: client.t("pinned", "置顶") }) : null,
+              it.compressed ? el("span", { class: "tone-badge tone-badge-warning", text: client.t("condensed", "已压缩") }) : null
             ]),
             el("span", { class: "tone-item-meta", text: it.content || "" }),
-            el("span", { class: "tone-item-meta tone-mono", text: (it.citation || "") + " (" + (it.tokens || 0) + " tok)" })
+            it.citation ? el("span", { class: "tone-item-meta", text: it.citation }) : null
           ])
         ]);
       });
@@ -357,7 +355,7 @@
       }
       sectionsEl.appendChild(el("div", { class: "tone-panel" }, [
         el("div", { class: "tone-panel-header" }, [
-          el("span", { class: "tone-item-title", text: sec.key + " — " + (sec.title || sec.key) }),
+          el("span", { class: "tone-item-title", text: sec.title || sec.key }),
           el("span", { class: "tone-badge", text: (sec.tokens || 0) + "/" + (sec.allocated_tokens || 0) + " tok" })
         ])
       ].concat(itemNodes)));
@@ -386,7 +384,7 @@
     $("project-empty").classList.add("tone-hidden");
     $("project-detail").classList.remove("tone-hidden");
     $("detail-name").textContent = proj.name;
-    $("detail-meta").textContent = (proj.visibility || "space") + " · " + (proj.status || "active") + " · memory v" + (proj.memory_version || 0);
+    $("detail-meta").textContent = (proj.visibility || "space") + " · " + (proj.status || "active") + " · v" + (proj.memory_version || 0);
     $("detail-brief").textContent = proj.brief_md || "";
     renderMemories();
     renderLinks();
@@ -409,7 +407,7 @@
         state.memories = (res.body && res.body.memories) || [];
         renderMemories();
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
 
   function rebuildContextPack() {
@@ -421,7 +419,7 @@
     }).then(function (res) {
       state.contextPack = res.body;
       renderContextPack();
-    }).catch(function (err) { setStatus(err.message, "error"); });
+    }).catch(function (err) { setStatus(err, "error"); });
   }
 
   function selectProject(id) {
@@ -444,19 +442,20 @@
       state.members = (results[3].body && results[3].body.members) || [];
       state.contextPack = results[4].body;
       renderDetail();
-    }).catch(function (err) { setStatus(err.message, "error"); });
+    }).catch(function (err) { setStatus(err, "error"); });
   }
 
-  function loadProjects() {
+  function loadProjects(preferredTargetId) {
     var spaceSlug = client.getContext().spaceSlug || "";
-    client.api("GET", "/projects", { query: spaceSlug ? { space_slug: spaceSlug } : undefined })
+    return client.api("GET", "/projects", { query: spaceSlug ? { space_slug: spaceSlug } : undefined })
       .then(function (res) {
         state.projects = (res.body && res.body.projects) || [];
         renderProjectList();
-        if (state.selectedId) {
-          var exists = state.projects.some(function (p) { return p.id === state.selectedId; });
+        var targetId = preferredTargetId || state.selectedId;
+        if (targetId) {
+          var exists = state.projects.some(function (p) { return p.id === targetId; });
           if (exists) {
-            selectProject(state.selectedId);
+            selectProject(targetId);
             return;
           }
           state.selectedId = "";
@@ -468,7 +467,33 @@
           renderDetail();
         }
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
+  }
+
+  function applyRouteContext(ctx, forceReload) {
+    ctx = ctx || client.getContext();
+    $("space-badge").textContent = ctx.spaceSlug ? ("/" + ctx.spaceSlug) : "";
+
+    var validTabs = { memory: true, links: true, members: true, context: true };
+    if (ctx.routeSubTarget && validTabs[ctx.routeSubTarget]) {
+      switchTab(ctx.routeSubTarget);
+    }
+
+    var spaceChanged = (ctx.spaceSlug || "") !== state.lastSpaceSlug;
+    state.lastSpaceSlug = ctx.spaceSlug || "";
+    if (forceReload || spaceChanged) {
+      state.selectedId = "";
+      state.activeProject = null;
+      return loadProjects(ctx.routeTargetId || "");
+    }
+    if (ctx.routeTargetId && ctx.routeTargetId !== state.selectedId) {
+      var exists = state.projects.some(function (p) { return p.id === ctx.routeTargetId; });
+      if (exists) {
+        selectProject(ctx.routeTargetId);
+      } else {
+        loadProjects(ctx.routeTargetId);
+      }
+    }
   }
 
   function wireUI() {
@@ -496,7 +521,7 @@
         setStatus(client.t("Project created", "项目已创建"), "success");
         if (res.body && res.body.id) state.selectedId = res.body.id;
         loadProjects();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-edit-project").addEventListener("click", function () {
@@ -525,7 +550,7 @@
         $("project-edit-form").classList.add("tone-hidden");
         setStatus(client.t("Project updated", "项目已更新"), "success");
         loadProjects();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
     $("btn-delete-project").addEventListener("click", function () {
       if (!state.selectedId) return;
@@ -536,7 +561,7 @@
           setStatus(client.t("Project deleted", "项目已删除"), "success");
           loadProjects();
         })
-        .catch(function (err) { setStatus(err.message, "error"); });
+        .catch(function (err) { setStatus(err, "error"); });
     });
 
     var tabs = document.querySelectorAll("[data-proj-tab]");
@@ -578,7 +603,7 @@
         $("mem-expires").value = "";
         setStatus(client.t("Memory proposed (awaiting approval)", "已提交记忆提案，等待审批"), "success");
         selectProject(state.selectedId);
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("mem-filter-status").addEventListener("change", loadMemoriesOnly);
@@ -600,7 +625,7 @@
         $("link-note").value = "";
         setStatus(client.t("Resource linked", "已添加资源关联"), "success");
         selectProject(state.selectedId);
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("member-form").addEventListener("submit", function (e) {
@@ -614,7 +639,7 @@
         $("member-uid").value = "";
         setStatus(client.t("Member saved", "成员已保存"), "success");
         selectProject(state.selectedId);
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-refresh-context").addEventListener("click", rebuildContextPack);
@@ -635,11 +660,21 @@
 
   wireUI();
   applyI18n();
-  setStatus(client.t("Waiting for FDBase Shell bridge...", "正在连接 FDBase 主壳桥接通道..."));
+  setStatus(client.t("Connecting...", "正在连接..."));
 
-  client.onReady(function () {
+  client.onLocaleChange(function () {
+    applyI18n();
+    renderProjectList();
+    renderDetail();
+  });
+
+  client.onRouteChange(function (ctx) {
+    applyRouteContext(ctx, false);
+  });
+
+  client.onReady(function (ctx) {
     applyI18n();
     setStatus("");
-    loadProjects();
+    applyRouteContext(ctx || client.getContext(), true);
   });
 })();

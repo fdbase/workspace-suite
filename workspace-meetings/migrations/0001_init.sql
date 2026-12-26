@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS app_workspace_meetings.meetings (
 );
 
 -- Idempotent column upgrades for pre-existing owned workspace-meetings schemas
--- (safely skipped on SQLSTATE 42501 when non-owner role adopts legacy host tables).
+-- (guarded by runtime meetingsHasADR0011Cols/meetingsHasPromoteCols column probes on legacy adopted tables).
+-- fdbase:optional-adopted-columns
 ALTER TABLE app_workspace_meetings.meetings
     ADD COLUMN IF NOT EXISTS search_tokens            TSVECTOR,
     ADD COLUMN IF NOT EXISTS raw_segments_json        JSONB NOT NULL DEFAULT '[]'::jsonb,

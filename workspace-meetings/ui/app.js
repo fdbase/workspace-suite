@@ -15,6 +15,7 @@
     activeNoteTab: "enhanced",
     attachments: [],
     localObjectUrl: "",
+    playbackObjectUrl: "",
     searchQuery: "",
     vpPolicy: "disabled",
     voiceprints: [],
@@ -27,14 +28,26 @@
   function $(id) { return document.getElementById(id); }
 
   function setStatus(msg, kind) {
-    var box = $("status-banner");
-    if (!msg) {
-      box.className = "tone-banner tone-hidden";
-      box.textContent = "";
-      return;
+    client.renderStatus($("status-banner"), msg, kind);
+  }
+
+  function renderPreviewCard(container, summaryText, rawObj) {
+    if (!container) return;
+    clearNode(container);
+    container.appendChild(el("div", { class: "tone-item-meta", text: summaryText }));
+    if (rawObj !== undefined && rawObj !== null) {
+      container.appendChild(el("details", { class: "tone-details" }, [
+        el("summary", { text: client.t("Technical details", "查看技术详情") }),
+        el("pre", { class: "tone-code-block", text: JSON.stringify(rawObj, null, 2) })
+      ]));
     }
-    box.className = "tone-banner" + (kind === "error" ? " is-error" : kind === "success" ? " is-success" : "");
-    box.textContent = msg;
+    container.classList.remove("tone-hidden");
+  }
+
+  function policyLabel(policy) {
+    if (policy === "personal_only") return client.t("Personal only", "仅个人空间");
+    if (policy === "org_opt_in") return client.t("Org opt-in", "组织开启");
+    return client.t("Off", "已关闭");
   }
 
   function applyI18n() {
@@ -42,12 +55,12 @@
     $("tab-workbench").textContent = client.t("Workbench", "会议工作台");
     $("tab-voiceprints").textContent = client.t("Voiceprints & Glossary", "声纹与热词");
     $("tab-capture").textContent = client.t("Capture & Promote", "采集与晋升");
-    $("tab-honest").textContent = client.t("Honest Search & Proposals", "诚实检索与动作提案");
+    $("tab-honest").textContent = client.t("Transcript Search & Proposals", "逐字稿检索与动作提案");
     $("btn-new-meeting").textContent = client.t("New Meeting", "新建会议");
-    $("btn-toggle-rules").textContent = client.t("Rules & Recipes", "模板与 Recipe");
+    $("btn-toggle-rules").textContent = client.t("Rules & Recipes", "模板与规则");
     $("lbl-meetings").textContent = client.t("Meetings", "会议列表");
-    $("lbl-rules").textContent = client.t("Templates & Recipes", "场景模板与跨会 Recipe");
-    $("btn-run-recipe").textContent = client.t("Run Recipe", "运行 Recipe");
+    $("lbl-rules").textContent = client.t("Templates & Recipes", "场景模板与跨会提取");
+    $("btn-run-recipe").textContent = client.t("Run Recipe", "运行跨会提取");
     $("btn-close-rules").textContent = client.t("Close", "关闭");
     $("btn-create-rule").textContent = client.t("Save Rule", "保存规则");
     $("lbl-create-meeting").textContent = client.t("Create Meeting", "新建会议");
@@ -69,28 +82,31 @@
     $("btn-claim-speaker").textContent = client.t("Claim Speaker", "认领发言人");
     $("lbl-actions").textContent = client.t("Action Items", "行动项");
     $("btn-add-action").textContent = client.t("Add", "添加");
-    $("lbl-audio").textContent = client.t("Audio & Attachments (Host Scoped Ticket)", "音频与附件（宿主签名 VFS 票据）");
-    $("btn-ticket-upload").textContent = client.t("Issue Upload Ticket", "申请上传票据");
-    $("btn-ticket-download").textContent = client.t("Issue Playback Ticket", "申请播放票据");
-    $("btn-transcribe").textContent = client.t("Transcribe Audio", "触发 ASR 转写");
-    $("lbl-vp-policy").textContent = client.t("Voiceprint Governance Policy (ADR-0011)", "声纹治理策略（ADR-0011）");
+    $("lbl-audio").textContent = client.t("Audio & Attachments", "音频与附件");
+    $("btn-ticket-upload").textContent = client.t("Prepare Upload", "准备上传通道");
+    $("btn-ticket-download").textContent = client.t("Load Playback", "加载音频播放");
+    $("btn-transcribe").textContent = client.t("Transcribe Audio", "开始语音转写");
+    $("lbl-vp-policy").textContent = client.t("Voiceprint Governance Policy", "声纹治理策略");
     $("btn-save-vp-policy").textContent = client.t("Update Policy", "保存策略");
-    $("lbl-vp-library").textContent = client.t("Speaker Voiceprints (Multi-Prototype & Erasure)", "发言人声纹库（多原型 & 被遗忘权硬删）");
+    $("lbl-vp-library").textContent = client.t("Speaker Voiceprints", "发言人声纹库");
     $("btn-enroll-vp").textContent = client.t("Enroll Voiceprint", "注册声纹");
-    $("lbl-glossary").textContent = client.t("ASR Glossary & Hotwords", "ASR 专属热词与纠错词库");
+    $("lbl-glossary").textContent = client.t("Glossary & Hotwords", "专属热词与纠错词库");
     $("btn-add-glossary").textContent = client.t("Add Term", "添加词条");
     $("lbl-evolution").textContent = client.t("Evolution Candidates Review Queue", "纠错演进候选审批队列");
-    $("lbl-capture-sessions").textContent = client.t("Cross-Device Capture Sessions & 3-Layer Dedup", "跨设备采集会话与三层音频去重");
+    $("lbl-capture-sessions").textContent = client.t("Cross-Device Capture Sessions", "跨设备采集会话");
     $("btn-create-capture").textContent = client.t("Start Capture Session", "新建采集会话");
+    $("lbl-seg-seq").textContent = client.t("Segment Order", "分段序号");
     $("btn-add-segment").textContent = client.t("Register Segment", "登记音频分段");
-    $("lbl-promote").textContent = client.t("Explicit Cross-Space Promotion Gate", "显式跨空间晋升门禁");
+    $("lbl-promote").textContent = client.t("Cross-Space Promotion", "跨空间分享晋升");
     $("btn-promote-meeting").textContent = client.t("Promote Meeting", "晋升至目标空间");
-    $("lbl-honest-search").textContent = client.t("7-State Honest Transcript Search", "诚实 7 态逐字稿检索");
-    $("btn-run-honest-search").textContent = client.t("Run Honest Search", "执行诚实检索");
-    $("lbl-proposals").textContent = client.t("HITL Ontology Action Proposals", "HITL 本体动作提案审批");
+    $("lbl-honest-search").textContent = client.t("Transcript Search", "逐字稿证据检索");
+    $("btn-run-honest-search").textContent = client.t("Search", "执行检索");
+    $("lbl-proposals").textContent = client.t("Action Proposals", "动作提案审批");
     $("btn-create-proposal").textContent = client.t("Create Proposal", "发起动作提案");
     var ctx = client.getContext();
     $("space-badge").textContent = ctx.spaceSlug ? ("/" + ctx.spaceSlug) : "";
+    $("vp-policy-badge").textContent = policyLabel(state.vpPolicy);
+    $("vp-policy-topbar-badge").textContent = client.t("Voiceprints: ", "声纹：") + policyLabel(state.vpPolicy);
   }
 
   function switchView(view) {
@@ -121,11 +137,11 @@
       .then(function (res) {
         var st = res.body || {};
         $("asr-status-badge").textContent = st.configured
-          ? ("ASR: " + (st.model || "ready"))
-          : client.t("ASR: unconfigured", "ASR: 未配置");
+          ? client.t("Transcription: Ready", "语音转写：就绪")
+          : client.t("Transcription: Not configured", "语音转写：未配置");
       })
       .catch(function () {
-        $("asr-status-badge").textContent = "ASR: --";
+        $("asr-status-badge").textContent = client.t("Transcription: Unavailable", "语音转写：暂不可用");
       });
   }
 
@@ -134,13 +150,14 @@
       .then(function (res) {
         var policy = (res.body && res.body.policy) || "disabled";
         state.vpPolicy = policy;
-        $("vp-policy-badge").textContent = policy;
-        $("vp-policy-topbar-badge").textContent = "VP: " + policy;
+        $("vp-policy-badge").textContent = policyLabel(policy);
+        $("vp-policy-topbar-badge").textContent = client.t("Voiceprints: ", "声纹：") + policyLabel(policy);
         $("vp-policy-select").value = policy;
         return policy;
       })
       .catch(function () {
-        $("vp-policy-topbar-badge").textContent = "VP: disabled";
+        state.vpPolicy = "disabled";
+        $("vp-policy-topbar-badge").textContent = client.t("Voiceprints: Off", "声纹：已关闭");
         return "disabled";
       });
   }
@@ -155,6 +172,7 @@
     }
     state.meetings.forEach(function (mt) {
       var active = mt.id === state.selectedId;
+      var count = (mt.action_items && mt.action_items.length) || 0;
       list.appendChild(el("button", {
         type: "button",
         class: "tone-list-item" + (active ? " is-active" : ""),
@@ -165,7 +183,10 @@
           el("span", { class: "tone-item-title", text: mt.title }),
           el("span", { class: "tone-badge", text: mt.status || "ready" })
         ]),
-        el("span", { class: "tone-item-meta", text: (mt.source || "upload") + " · " + (mt.template_key || "general") + " · " + ((mt.action_items && mt.action_items.length) || 0) + " items" })
+        el("span", {
+          class: "tone-item-meta",
+          text: (mt.template_key || "general") + " · " + count + " " + client.t("action items", "项行动")
+        })
       ]));
     });
   }
@@ -181,7 +202,7 @@
   function syncPromoteLabel() {
     var mt = state.activeMeeting;
     $("promote-source-label").textContent = mt
-      ? (client.t("Active meeting: ", "当前会议：") + mt.title + " (" + mt.id.slice(0, 8) + ")")
+      ? (client.t("Active meeting: ", "当前会议：") + mt.title)
       : client.t("Active meeting: none (select a meeting on the left)", "当前未选中会议（请在左侧选择）");
   }
 
@@ -228,7 +249,10 @@
         spkList.appendChild(el("div", { class: "tone-row" }, [
           el("div", { class: "tone-row-main" }, [
             el("span", { class: "tone-item-title", text: sp.name }),
-            el("span", { class: "tone-item-meta", text: pct + "% · " + (sp.turns || 0) + " turns · " + (sp.word_count || 0) + " words" })
+            el("span", {
+              class: "tone-item-meta",
+              text: pct + "% · " + (sp.turns || 0) + " " + client.t("turns", "次发言") + " · " + (sp.word_count || 0) + " " + client.t("words", "字")
+            })
           ]),
           el("div", { class: "tone-inline" }, [
             el("button", {
@@ -263,12 +287,12 @@
             state.activeMeeting = res.body;
             renderDetail();
             setStatus(client.t("Segment updated", "逐字稿片段已更新"), "success");
-          }).catch(function (err) { setStatus(err.message, "error"); });
+          }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       segList.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
-          el("span", { class: "tone-item-meta", text: "[" + (seg.timestamp || "00:00:00") + "] " + (spk || "Speaker") + (seg.edited ? " (edited)" : "") }),
+          el("span", { class: "tone-item-meta", text: "[" + (seg.timestamp || "00:00:00") + "] " + (spk || client.t("Speaker", "发言人")) + (seg.edited ? client.t(" (edited)", "（已编辑）") : "") }),
           input
         ]),
         saveBtn
@@ -300,7 +324,7 @@
             state.activeMeeting = res.body;
             renderActionItems();
             setStatus(client.t("Action item updated", "行动项已更新"), "success");
-          }).catch(function (err) { setStatus(err.message, "error"); });
+          }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       var pushBtn = el("button", {
@@ -311,7 +335,7 @@
           var targetId = $("push-target-id").value.trim();
           var targetKind = $("push-target-kind").value;
           if (!targetId) {
-            setStatus(client.t("Enter a target table or project UUID first", "请先填写目标业务表或项目 UUID"), "error");
+            setStatus(client.t("Please specify a target table or project first.", "请先填写目标业务表或项目。"), "error");
             return;
           }
           client.api("POST", "/meetings/" + encodeURIComponent(mt.id) + "/action-items/" + encodeURIComponent(item.id) + "/push", {
@@ -319,8 +343,8 @@
           }).then(function (res) {
             if (res.body && res.body.meeting) state.activeMeeting = res.body.meeting;
             renderActionItems();
-            setStatus(client.t("Action item pushed to " + targetKind, "行动项已推送到 " + targetKind), "success");
-          }).catch(function (err) { setStatus(err.message, "error"); });
+            setStatus(client.t("Action item pushed", "行动项已推送"), "success");
+          }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       var delBtn = el("button", {
@@ -333,14 +357,16 @@
               state.activeMeeting = res.body;
               renderActionItems();
               setStatus(client.t("Action item removed", "已删除行动项"), "success");
-            }).catch(function (err) { setStatus(err.message, "error"); });
+            }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       var metaParts = [];
       if (item.owner) metaParts.push(item.owner);
       if (item.due_date) metaParts.push(item.due_date);
       if (item.priority) metaParts.push(item.priority);
-      if (item.pushed_targets && item.pushed_targets.length) metaParts.push("pushed:" + item.pushed_targets.length);
+      if (item.pushed_targets && item.pushed_targets.length) {
+        metaParts.push(client.t("Synced ", "已同步 ") + item.pushed_targets.length);
+      }
       list.appendChild(el("div", { class: "tone-row" }, [
         el("label", { class: "tone-check-row" }, [
           chk,
@@ -352,6 +378,13 @@
         el("div", { class: "tone-inline" }, [pushBtn, delBtn])
       ]));
     });
+  }
+
+  function formatBytes(bytes) {
+    var n = Number(bytes || 0);
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1048576).toFixed(1) + " MB";
   }
 
   function renderAttachments() {
@@ -369,13 +402,15 @@
         onClick: function () {
           client.api("DELETE", "/meetings/" + encodeURIComponent(state.selectedId) + "/attachments/" + encodeURIComponent(att.id))
             .then(function () { selectMeeting(state.selectedId); })
-            .catch(function (err) { setStatus(err.message, "error"); });
+            .catch(function (err) { setStatus(err, "error"); });
         }
       });
+      var metaParts = [formatBytes(att.size_bytes), att.parse_status || "ready"];
+      if (att.char_count) metaParts.push(att.char_count + " " + client.t("chars", "字"));
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
           el("span", { class: "tone-item-title", text: att.filename }),
-          el("span", { class: "tone-item-meta", text: (att.mime_type || "application/octet-stream") + " · " + (att.size_bytes || 0) + " B · " + (att.parse_status || "ready") + " (" + (att.char_count || 0) + " chars)" })
+          el("span", { class: "tone-item-meta", text: metaParts.join(" · ") })
         ]),
         el("div", { class: "tone-inline" }, [
           el("span", { class: "tone-badge", text: att.kind || "document" }),
@@ -389,7 +424,7 @@
     var list = $("rule-list");
     clearNode(list);
     if (!state.rules.length) {
-      list.appendChild(el("div", { class: "tone-empty", text: client.t("No custom rules yet", "暂无自定义模板或 Recipe") }));
+      list.appendChild(el("div", { class: "tone-empty", text: client.t("No custom rules yet", "暂无自定义模板或规则") }));
       return;
     }
     state.rules.forEach(function (r) {
@@ -400,7 +435,7 @@
         onClick: function () {
           client.api("DELETE", "/rules/" + encodeURIComponent(r.id))
             .then(function () { loadRules(); })
-            .catch(function (err) { setStatus(err.message, "error"); });
+            .catch(function (err) { setStatus(err, "error"); });
         }
       });
       list.appendChild(el("div", { class: "tone-row" }, [
@@ -412,8 +447,6 @@
       ]));
     });
   }
-
-  // --- ADR-0011 Step 1 Renderers: Voiceprints, Glossary, Evolution ---
 
   function renderVoiceprints() {
     var list = $("voiceprint-list");
@@ -427,20 +460,23 @@
       var delBtn = el("button", {
         type: "button",
         class: "tone-btn tone-btn-danger tone-btn-sm",
-        text: client.t("Erase", "硬删"),
+        text: client.t("Erase", "彻底删除"),
         onClick: function () {
           client.api("DELETE", "/voiceprints/" + encodeURIComponent(vp.id))
             .then(function () {
-              setStatus(client.t("Voiceprint permanently erased", "声纹与原型已永久硬删"), "success");
+              setStatus(client.t("Voiceprint permanently erased", "声纹数据已彻底删除"), "success");
               loadVoiceprintsAndGlossary();
-            }).catch(function (err) { setStatus(err.message, "error"); });
+            }).catch(function (err) { setStatus(err, "error"); });
         }
       });
-      var aliasText = (vp.aliases && vp.aliases.length) ? (" · aliases: " + vp.aliases.join(", ")) : "";
+      var aliasText = (vp.aliases && vp.aliases.length) ? (" · " + vp.aliases.join(", ")) : "";
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
           el("span", { class: "tone-item-title", text: vp.display_name }),
-          el("span", { class: "tone-item-meta", text: (vp.role || "contact") + " · " + (vp.prototype_count || 0) + "/12 prototypes · dim=" + (vp.centroid_dim || 0) + " · " + (vp.consent_source || "explicit_enroll") + aliasText })
+          el("span", {
+            class: "tone-item-meta",
+            text: (vp.role || "contact") + " · " + (vp.prototype_count || 0) + " " + client.t("samples", "条样本") + aliasText
+          })
         ]),
         delBtn
       ]));
@@ -463,7 +499,7 @@
         onClick: function () {
           client.api("DELETE", "/glossary/" + encodeURIComponent(term.id))
             .then(function () { loadVoiceprintsAndGlossary(); })
-            .catch(function (err) { setStatus(err.message, "error"); });
+            .catch(function (err) { setStatus(err, "error"); });
         }
       });
       var label = term.kind === "correction"
@@ -472,7 +508,10 @@
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
           el("span", { class: "tone-item-title", text: label }),
-          el("span", { class: "tone-item-meta", text: term.kind + " · " + (term.match_mode || "literal") + " · hits=" + (term.hits || 0) })
+          el("span", {
+            class: "tone-item-meta",
+            text: term.kind + " · " + (term.hits || 0) + " " + client.t("matches", "次命中")
+          })
         ]),
         delBtn
       ]));
@@ -498,7 +537,7 @@
           }).then(function () {
             setStatus(client.t("Evolution candidate applied to glossary", "纠错候选已入库词典"), "success");
             loadVoiceprintsAndGlossary();
-          }).catch(function (err) { setStatus(err.message, "error"); });
+          }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       var rejectBtn = el("button", {
@@ -511,13 +550,16 @@
           }).then(function () {
             setStatus(client.t("Evolution candidate rejected", "已忽略纠错候选"), "success");
             loadVoiceprintsAndGlossary();
-          }).catch(function (err) { setStatus(err.message, "error"); });
+          }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
           el("span", { class: "tone-item-title", text: cand.wrong_text + " -> " + cand.right_text }),
-          el("span", { class: "tone-item-meta", text: "status=" + cand.status + " · occurrences=" + (cand.occurrences || 1) })
+          el("span", {
+            class: "tone-item-meta",
+            text: (cand.occurrences || 1) + " " + client.t("occurrences", "次出现")
+          })
         ]),
         cand.status === "pending" ? el("div", { class: "tone-inline" }, [approveBtn, rejectBtn]) : el("span", { class: "tone-badge", text: cand.status })
       ]));
@@ -549,10 +591,8 @@
         renderGlossary();
         renderEvolutionCandidates();
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
-
-  // --- ADR-0011 Step 2 Renderers: Capture Sessions & Promotion ---
 
   function renderCaptureSessions() {
     var list = $("capture-session-list");
@@ -566,35 +606,36 @@
       var pickBtn = el("button", {
         type: "button",
         class: "tone-btn tone-btn-sm",
-        text: client.t("Use ID", "填入 ID"),
+        text: client.t("Select", "选中会话"),
         onClick: function () { $("seg-session-id").value = cs.id; }
       });
       var finBtn = el("button", {
         type: "button",
         class: "tone-btn tone-btn-primary tone-btn-sm",
-        text: client.t("Finalize", "结束并去重"),
+        text: client.t("Finalize", "结束并整理"),
         onClick: function () {
           client.api("POST", "/capture-sessions/" + encodeURIComponent(cs.id) + "/finalize", { body: {} })
             .then(function (res) {
-              $("capture-finalize-preview").textContent = JSON.stringify(res.body, null, 2);
-              $("capture-finalize-preview").classList.remove("tone-hidden");
-              setStatus(client.t("Capture session finalized", "采集会话已完成去重裁决"), "success");
+              var body = res.body || {};
+              var summary = client.t(
+                "Capture session finalized (" + (body.status || "completed") + ").",
+                "采集会话已完成整理（" + (body.status || "已完成") + "）。"
+              );
+              renderPreviewCard($("capture-finalize-preview"), summary, body);
+              setStatus(client.t("Capture session finalized", "采集会话已完成整理"), "success");
               loadCaptureSessions();
               loadMeetings();
-            }).catch(function (err) { setStatus(err.message, "error"); });
+            }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       var meta = [
-        cs.source_type,
-        cs.channel_layout,
-        "status=" + cs.status,
-        cs.is_primary ? "PRIMARY" : "secondary"
+        cs.source_type || "device",
+        cs.status || "active",
+        cs.is_primary ? client.t("Primary track", "主音轨") : client.t("Secondary track", "辅助音轨")
       ];
-      if (cs.meeting_id) meta.push("meeting=" + cs.meeting_id.slice(0, 8));
-      if (cs.dedup_group_id) meta.push("group=" + cs.dedup_group_id.slice(0, 8));
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
-          el("span", { class: "tone-item-title", text: (cs.device_id || "device") + " (" + cs.id.slice(0, 8) + ")" }),
+          el("span", { class: "tone-item-title", text: cs.title || cs.device_id || client.t("Capture Session", "采集会话") }),
           el("span", { class: "tone-item-meta", text: meta.join(" · ") })
         ]),
         el("div", { class: "tone-inline" }, [pickBtn, finBtn])
@@ -609,23 +650,24 @@
         state.captureSessions = (res.body && (res.body.capture_sessions || res.body.items)) || [];
         renderCaptureSessions();
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
-
-  // --- ADR-0011 Step 3 Renderers: Honest Search & HITL Action Proposals ---
 
   function renderHonestSearchResult(res) {
     var badge = $("honest-status-badge");
     badge.textContent = res.status || "not_found";
     badge.className = "tone-badge " + (res.status === "found" ? "tone-badge-success" : res.status === "truncated" ? "tone-badge-warning" : "tone-badge-info");
-    $("honest-message").textContent = (res.message || "") + " (hits=" + (res.total_hits || 0) + (res.truncated ? ", truncated" : "") + ")";
+    var hitCount = res.total_hits || 0;
+    $("honest-message").textContent = (res.message || "") + " · " + hitCount + " " + client.t("matches", "条命中") + (res.truncated ? client.t(" (truncated)", "（已截断）") : "");
 
     var gapsBox = $("honest-gaps");
     clearNode(gapsBox);
     (res.missing_intervals || []).forEach(function (gap) {
+      var startLabel = gap.start_utc_ms ? new Date(gap.start_utc_ms).toLocaleString() : "";
+      var endLabel = gap.end_utc_ms ? new Date(gap.end_utc_ms).toLocaleString() : "";
       gapsBox.appendChild(el("div", { class: "tone-row" }, [
-        el("span", { class: "tone-badge tone-badge-warning", text: "GAP: " + (gap.reason || "no_recording") }),
-        el("span", { class: "tone-item-meta tone-mono", text: String(gap.start_utc_ms) + " .. " + String(gap.end_utc_ms) })
+        el("span", { class: "tone-badge tone-badge-warning", text: client.t("Coverage gap", "录音空缺") }),
+        el("span", { class: "tone-item-meta", text: startLabel + " – " + endLabel })
       ]));
     });
 
@@ -650,9 +692,8 @@
       });
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
-          el("span", { class: "tone-item-title", text: (hit.meeting_title || hit.meeting_id) + " [" + (hit.timestamp || (hit.start_ms + "ms")) + "] " + (hit.speaker || "") }),
-          el("span", { class: "tone-item-meta", text: hit.text || "" }),
-          el("span", { class: "tone-item-meta tone-mono", text: hit.evidence_uri || "" })
+          el("span", { class: "tone-item-title", text: (hit.meeting_title || client.t("Meeting", "会议")) + " [" + (hit.timestamp || "00:00:00") + "] " + (hit.speaker || "") }),
+          el("span", { class: "tone-item-meta", text: hit.text || "" })
         ]),
         useEvidenceBtn
       ]));
@@ -664,7 +705,7 @@
     clearNode(list);
     $("proposal-count").textContent = String(state.proposals.length);
     if (!state.proposals.length) {
-      list.appendChild(el("div", { class: "tone-empty", text: client.t("No action proposals for active meeting", "当前会议暂无本体动作提案") }));
+      list.appendChild(el("div", { class: "tone-empty", text: client.t("No action proposals for active meeting", "当前会议暂无动作提案") }));
       return;
     }
     state.proposals.forEach(function (prop) {
@@ -679,7 +720,7 @@
           }).then(function () {
             setStatus(client.t("Proposal approved", "提案已批准"), "success");
             loadActionProposals();
-          }).catch(function (err) { setStatus(err.message, "error"); });
+          }).catch(function (err) { setStatus(err, "error"); });
         }
       });
       var rejectBtn = el("button", {
@@ -692,19 +733,18 @@
           }).then(function () {
             setStatus(client.t("Proposal rejected", "提案已驳回"), "success");
             loadActionProposals();
-          }).catch(function (err) { setStatus(err.message, "error"); });
+          }).catch(function (err) { setStatus(err, "error"); });
         }
       });
-      var controls = [el("span", { class: "tone-badge", text: prop.status + " · " + (prop.risk_level || "L2") })];
+      var controls = [el("span", { class: "tone-badge", text: prop.status + " · " + (prop.risk_level || "medium") })];
       if (canDecide) {
         controls.push(approveBtn);
         controls.push(rejectBtn);
       }
       list.appendChild(el("div", { class: "tone-row" }, [
         el("div", { class: "tone-row-main" }, [
-          el("span", { class: "tone-item-title", text: prop.title + " (" + prop.action_uri + ")" }),
-          el("span", { class: "tone-item-meta", text: (prop.summary || "") + " · 15s clip: " + prop.playback_start_ms + "ms-" + prop.playback_end_ms + "ms" }),
-          el("span", { class: "tone-item-meta tone-mono", text: prop.evidence_uri || "" })
+          el("span", { class: "tone-item-title", text: prop.title }),
+          el("span", { class: "tone-item-meta", text: prop.summary || prop.action_uri || "" })
         ]),
         el("div", { class: "tone-inline" }, controls)
       ]));
@@ -722,7 +762,7 @@
         state.proposals = (res.body && res.body.items) || [];
         renderActionProposals();
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
 
   function renderDetail() {
@@ -736,14 +776,10 @@
     $("meeting-empty").classList.add("tone-hidden");
     $("meeting-detail").classList.remove("tone-hidden");
     $("detail-title").textContent = mt.title;
-    $("detail-meta").textContent = (mt.source || "upload") + " · " + (mt.status || "ready") + " (" + (mt.progress_pct || 0) + "%) · " + (mt.retention_policy || "keep");
+    $("detail-meta").textContent = (mt.status || "ready") + " (" + (mt.progress_pct || 0) + "%) · " + (mt.retention_policy || "keep");
     $("enhance-template").value = mt.template_key || "general";
     if (!$("audio-rel-path").value) {
-      $("audio-rel-path").placeholder = "meetings/" + mt.id + "/" + (mt.audio_filename || "audio.wav");
-    }
-    if (!$("prop-evidence-uri").value) {
-      var slug = mt.space_slug || client.getContext().spaceSlug || "default";
-      $("prop-evidence-uri").placeholder = "fdb://" + slug + "/ext:workspace-meetings/meeting/" + mt.id + "#t=0-15000";
+      $("audio-rel-path").placeholder = "meetings/" + (mt.audio_filename || "audio.wav");
     }
     syncNoteEditor();
     renderChaptersAndKeywords();
@@ -765,7 +801,7 @@
       state.attachments = (results[1].body && results[1].body.attachments) || [];
       renderDetail();
       if (state.activeView === "honest") loadActionProposals();
-    }).catch(function (err) { setStatus(err.message, "error"); });
+    }).catch(function (err) { setStatus(err, "error"); });
   }
 
   function loadMeetings() {
@@ -787,13 +823,13 @@
             if (state.selectedId) selectMeeting(state.selectedId);
             else renderDetail();
           } else {
-            renderDetail();
+            selectMeeting(state.selectedId);
           }
         } else {
           renderDetail();
         }
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
 
   function loadRules() {
@@ -803,33 +839,58 @@
         state.rules = (res.body && res.body.rules) || [];
         renderRules();
       })
-      .catch(function (err) { setStatus(err.message, "error"); });
+      .catch(function (err) { setStatus(err, "error"); });
   }
 
-  function issueTicket(operation, mimeType) {
+  function issueTicket(operation, mimeType, opts) {
+    opts = opts || {};
     if (!state.selectedId) return Promise.resolve(null);
-    var relPath = $("audio-rel-path").value.trim();
+    var relPath = opts.relPath || $("audio-rel-path").value.trim();
     var body = { operation: operation, mime_type: mimeType || "audio/mpeg" };
     if (relPath) body.rel_path = relPath;
     return client.api("POST", "/meetings/" + encodeURIComponent(state.selectedId) + "/audio/ticket", {
       body: body
     }).then(function (res) {
       var data = res.body || {};
-      $("ticket-preview").textContent = JSON.stringify({
-        contract: data.contract,
+      var streamUrl = data.stream_url || (data.attachment && data.attachment.stream_url) || "";
+      var summary = operation === "audio_upload"
+        ? client.t("Upload channel ready for " + (data.rel_path || "audio"), "上传通道已就绪：" + (data.rel_path || "音频"))
+        : client.t("Playback channel ready for " + (data.rel_path || "audio"), "播放通道已就绪：" + (data.rel_path || "音频"));
+      renderPreviewCard($("ticket-preview"), summary, {
         operation: data.operation,
         mode: data.mode,
         rel_path: data.rel_path,
-        stream_url: data.stream_url || (data.attachment && data.attachment.stream_url),
         expires_at: data.expires_at
-      }, null, 2);
-      $("ticket-preview").classList.remove("tone-hidden");
-      if (operation === "audio_download" && data.stream_url && !state.localObjectUrl) {
-        $("audio-player").src = data.stream_url;
+      });
+      if (operation === "audio_download" && streamUrl) {
+        client.vfsStreamBlob(streamUrl, data.mime_type || mimeType || "audio/mpeg")
+          .then(function (media) {
+            if (media && media.objectUrl) {
+              if (state.playbackObjectUrl) URL.revokeObjectURL(state.playbackObjectUrl);
+              state.playbackObjectUrl = media.objectUrl;
+              $("audio-player").src = media.objectUrl;
+            }
+          })
+          .catch(function () {
+            if (!state.localObjectUrl) {
+              $("audio-player").src = streamUrl;
+            }
+          });
       }
-      setStatus(client.t("Issued host DECISIONS #26 scoped ticket (" + operation + ")", "已向宿主签发 DECISIONS #26 票据（" + operation + "）"), "success");
+      if (!opts.silent) {
+        setStatus(
+          operation === "audio_upload"
+            ? client.t("Audio upload channel ready", "音频上传通道已就绪")
+            : client.t("Audio playback ready", "音频播放通道已就绪"),
+          "success"
+        );
+      }
       return data;
-    }).catch(function (err) { setStatus(err.message, "error"); return null; });
+    }).catch(function (err) {
+      if (opts.rethrow) throw err;
+      setStatus(err, "error");
+      return null;
+    });
   }
 
   function runExport(format) {
@@ -841,7 +902,25 @@
       $("export-preview").textContent = text;
       $("export-preview").classList.remove("tone-hidden");
       setStatus(client.t("Exported " + format.toUpperCase(), "已导出 " + format.toUpperCase()), "success");
-    }).catch(function (err) { setStatus(err.message, "error"); });
+    }).catch(function (err) { setStatus(err, "error"); });
+  }
+
+  function applyDeepLink(ctx) {
+    if (!ctx) return;
+    var sub = String(ctx.routeSubTarget || "").trim().toLowerCase();
+    if (sub === "voiceprints" || sub === "capture" || sub === "honest" || sub === "workbench") {
+      switchView(sub);
+    } else if (sub === "enhanced" || sub === "notes" || sub === "transcript") {
+      state.activeNoteTab = sub;
+      var noteTabs = document.querySelectorAll("[data-note-tab]");
+      for (var i = 0; i < noteTabs.length; i++) {
+        noteTabs[i].setAttribute("aria-selected", noteTabs[i].getAttribute("data-note-tab") === sub ? "true" : "false");
+      }
+      syncNoteEditor();
+    }
+    if (ctx.routeTargetId) {
+      selectMeeting(ctx.routeTargetId);
+    }
   }
 
   function wireUI() {
@@ -897,7 +976,7 @@
         setStatus(client.t("Meeting created", "已创建会议"), "success");
         if (res.body && res.body.id) state.selectedId = res.body.id;
         loadMeetings();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("rule-form").addEventListener("submit", function (e) {
@@ -917,7 +996,7 @@
         $("rule-prompt").value = "";
         loadRules();
         setStatus(client.t("Rule saved", "规则已保存"), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-run-recipe").addEventListener("click", function () {
@@ -927,10 +1006,10 @@
       client.api("POST", "/recipes/run", {
         body: { recipe_id: recipe ? recipe.id : "", meeting_ids: ids }
       }).then(function (res) {
-        $("recipe-output").textContent = (res.body && res.body.summary_md) || JSON.stringify(res.body, null, 2);
+        $("recipe-output").textContent = (res.body && res.body.summary_md) || "";
         $("recipe-output").classList.remove("tone-hidden");
-        setStatus(client.t("Recipe completed", "Recipe 提取完成"), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+        setStatus(client.t("Recipe completed", "跨会提取已完成"), "success");
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     var noteTabs = document.querySelectorAll("[data-note-tab]");
@@ -964,7 +1043,7 @@
           renderDetail();
           setStatus(client.t("Meeting notes saved", "会议纪要已保存"), "success");
         })
-        .catch(function (err) { setStatus(err.message, "error"); });
+        .catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-enhance").addEventListener("click", function () {
@@ -977,7 +1056,7 @@
         state.activeNoteTab = "enhanced";
         renderDetail();
         setStatus(client.t("Meeting notes enhanced", "会议纪要已智能增强"), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-evolve-diff").addEventListener("click", function () {
@@ -987,7 +1066,7 @@
         .then(function (res) {
           var q = (res.body && res.body.queued_count) || 0;
           setStatus(client.t("Extracted " + q + " glossary evolution candidate(s)", "已提取 " + q + " 条纠错演进候选"), "success");
-        }).catch(function (err) { setStatus(err.message, "error"); });
+        }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-delete-meeting").addEventListener("click", function () {
@@ -1000,7 +1079,7 @@
           setStatus(client.t("Meeting deleted", "会议已删除"), "success");
           loadMeetings();
         })
-        .catch(function (err) { setStatus(err.message, "error"); });
+        .catch(function (err) { setStatus(err, "error"); });
     });
 
     $("rename-speaker-form").addEventListener("submit", function (e) {
@@ -1017,7 +1096,7 @@
         state.activeMeeting = res.body;
         renderDetail();
         setStatus(client.t("Speaker renamed", "发言人已重命名"), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("claim-speaker-form").addEventListener("submit", function (e) {
@@ -1038,7 +1117,7 @@
         if (res.body && res.body.meeting) state.activeMeeting = res.body.meeting;
         renderDetail();
         setStatus(client.t("Speaker claimed", "发言人已认领"), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("action-form").addEventListener("submit", function (e) {
@@ -1059,7 +1138,7 @@
         state.activeMeeting = res.body;
         renderActionItems();
         setStatus(client.t("Action item added", "行动项已添加"), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-export-md").addEventListener("click", function () { runExport("md"); });
@@ -1073,7 +1152,7 @@
       if (!state.selectedId) return;
       var relPath = $("audio-rel-path").value.trim();
       if (!relPath) {
-        setStatus(client.t("Enter VFS file path to transcribe via host vfs-stream", "请先输入 VFS 音频路径"), "error");
+        setStatus(client.t("Please enter the audio file path first.", "请先填写音频文件路径。"), "error");
         return;
       }
       client.api("POST", "/meetings/" + encodeURIComponent(state.selectedId) + "/transcribe", {
@@ -1082,7 +1161,7 @@
         state.activeMeeting = res.body;
         renderDetail();
         setStatus(client.t("Transcription finished", "音频转写完成"), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("audio-file").addEventListener("change", function (ev) {
@@ -1091,18 +1170,58 @@
       if (state.localObjectUrl) URL.revokeObjectURL(state.localObjectUrl);
       state.localObjectUrl = URL.createObjectURL(file);
       $("audio-player").src = state.localObjectUrl;
-      issueTicket("audio_upload", file.type || "audio/mpeg").then(function () {
-        return client.api("POST", "/meetings/" + encodeURIComponent(state.selectedId) + "/attachments", {
-          body: {
+
+      var mimeType = file.type || "audio/mpeg";
+      var relPath = $("audio-rel-path").value.trim() || ("meetings/" + state.selectedId + "/" + file.name);
+      setStatus(client.t("Uploading audio...", "正在上传音频文件..."));
+
+      var issuedTicket = null;
+      issueTicket("audio_upload", mimeType, { relPath: relPath, silent: true, rethrow: true })
+        .then(function (ticketData) {
+          issuedTicket = ticketData || {};
+          var uploadUrl = issuedTicket.stream_url ||
+            (issuedTicket.attachment && issuedTicket.attachment.stream_url) ||
+            issuedTicket.preview_upload_url ||
+            "";
+          if (!uploadUrl) {
+            var missingErr = new Error("Audio upload ticket did not return a stream URL");
+            missingErr.code = "VFS_UPLOAD_FAILED";
+            throw missingErr;
+          }
+          return client.vfsStreamUpload(uploadUrl, file, {
+            contentType: mimeType,
+            filename: file.name
+          });
+        })
+        .then(function (uploadRes) {
+          var finalRelPath = (issuedTicket && issuedTicket.rel_path) || relPath;
+          if (finalRelPath) {
+            $("audio-rel-path").value = finalRelPath;
+          }
+          var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          var candidateFileId = (uploadRes && (uploadRes.file_id || (uploadRes.body && (uploadRes.body.file_id || uploadRes.body.id)))) || "";
+          var attachmentBody = {
             filename: file.name,
-            mime_type: file.type || "audio/mpeg",
+            mime_type: mimeType,
             size_bytes: file.size,
             kind: "audio"
+          };
+          if (typeof candidateFileId === "string" && uuidRe.test(candidateFileId.trim())) {
+            attachmentBody.file_id = candidateFileId.trim();
           }
+          return client.api("POST", "/meetings/" + encodeURIComponent(state.selectedId) + "/attachments", {
+            body: attachmentBody
+          });
+        })
+        .then(function () {
+          ev.target.value = "";
+          selectMeeting(state.selectedId);
+          setStatus(client.t("Audio uploaded and attached", "音频已上传并关联至会议"), "success");
+        })
+        .catch(function (err) {
+          ev.target.value = "";
+          setStatus(err, "error");
         });
-      }).then(function () {
-        selectMeeting(state.selectedId);
-      }).catch(function (err) { setStatus(err.message, "error"); });
     });
 
     $("attachment-file").addEventListener("change", function (ev) {
@@ -1125,19 +1244,18 @@
           ev.target.value = "";
           selectMeeting(state.selectedId);
           setStatus(client.t("Attachment uploaded & parsed", "附件已上传并解析"), "success");
-        }).catch(function (err) { setStatus(err.message, "error"); });
+        }).catch(function (err) { setStatus(err, "error"); });
       };
       reader.readAsDataURL(file);
     });
 
-    // --- Step 1 UI handlers ---
     $("btn-save-vp-policy").addEventListener("click", function () {
       client.api("PUT", "/voiceprints/policy", {
         body: { policy: $("vp-policy-select").value }
       }).then(function () {
         setStatus(client.t("Voiceprint policy updated", "声纹策略已更新"), "success");
         loadVoiceprintsAndGlossary();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
     $("btn-refresh-vp").addEventListener("click", function () { loadVoiceprintsAndGlossary(); });
 
@@ -1150,8 +1268,8 @@
       if (vecRaw) {
         try {
           vec = JSON.parse(vecRaw);
-        } catch (err) {
-          setStatus(client.t("Invalid JSON array for embedding", "声纹向量 JSON 数组格式错误"), "error");
+        } catch (_err) {
+          setStatus(client.t("Please enter a valid number array for the voiceprint vector.", "声纹向量格式有误，请输入有效的数字数组。"), "error");
           return;
         }
       }
@@ -1172,7 +1290,7 @@
         $("vp-embedding").value = "";
         setStatus(client.t("Voiceprint enrolled", "声纹已注册"), "success");
         loadVoiceprintsAndGlossary();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("glossary-form").addEventListener("submit", function (e) {
@@ -1193,10 +1311,9 @@
         $("gl-right").value = "";
         setStatus(client.t("Glossary term added", "词条已添加"), "success");
         loadVoiceprintsAndGlossary();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
-    // --- Step 2 UI handlers ---
     $("btn-refresh-capture").addEventListener("click", function () { loadCaptureSessions(); });
 
     $("capture-session-form").addEventListener("submit", function (e) {
@@ -1214,7 +1331,7 @@
         if (res.body && res.body.id) $("seg-session-id").value = res.body.id;
         setStatus(client.t("Capture session started", "已新建采集会话"), "success");
         loadCaptureSessions();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("capture-segment-form").addEventListener("submit", function (e) {
@@ -1232,15 +1349,15 @@
         }
       }).then(function (res) {
         var dup = res.body && res.body.is_duplicate;
-        setStatus(dup ? client.t("Segment deduplicated (L1 exact hit)", "分段已 L1 精确去重命中") : client.t("Segment registered", "分段已登记"), "success");
+        setStatus(dup ? client.t("Duplicate segment skipped", "检测到重复分段，已自动去重") : client.t("Segment registered", "分段已登记"), "success");
         loadCaptureSessions();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("promote-form").addEventListener("submit", function (e) {
       e.preventDefault();
       if (!state.selectedId) {
-        setStatus(client.t("Select a meeting first", "请先在左侧选择要晋升的会议"), "error");
+        setStatus(client.t("Select a meeting first.", "请先在左侧选择要晋升的会议。"), "error");
         return;
       }
       var targetSlug = $("promote-target-space").value.trim();
@@ -1255,13 +1372,12 @@
           note: $("promote-note").value.trim()
         }
       }).then(function (res) {
-        $("promote-preview").textContent = JSON.stringify(res.body, null, 2);
-        $("promote-preview").classList.remove("tone-hidden");
-        setStatus(client.t("Meeting promoted to /" + targetSlug, "会议已显式晋升至 /" + targetSlug), "success");
-      }).catch(function (err) { setStatus(err.message, "error"); });
+        var summary = client.t("Promoted to /" + targetSlug, "已晋升至 /" + targetSlug);
+        renderPreviewCard($("promote-preview"), summary, res.body);
+        setStatus(summary, "success");
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
-    // --- Step 3 UI handlers ---
     $("honest-search-form").addEventListener("submit", function (e) {
       e.preventDefault();
       var spaceSlug = client.getContext().spaceSlug || "";
@@ -1275,7 +1391,7 @@
         }
       }).then(function (res) {
         renderHonestSearchResult(res.body || {});
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     $("btn-refresh-proposals").addEventListener("click", function () { loadActionProposals(); });
@@ -1283,7 +1399,7 @@
     $("proposal-form").addEventListener("submit", function (e) {
       e.preventDefault();
       if (!state.selectedId) {
-        setStatus(client.t("Select a meeting first", "请先选择会议"), "error");
+        setStatus(client.t("Select a meeting first.", "请先选择会议。"), "error");
         return;
       }
       var payloadObj = {};
@@ -1291,8 +1407,8 @@
       if (rawPayload) {
         try {
           payloadObj = JSON.parse(rawPayload);
-        } catch (err) {
-          setStatus(client.t("Invalid JSON payload", "Payload JSON 格式错误"), "error");
+        } catch (_err) {
+          setStatus(client.t("Please enter valid JSON for the action payload.", "动作参数 JSON 格式有误，请检查后重试。"), "error");
           return;
         }
       }
@@ -1309,9 +1425,9 @@
       }).then(function () {
         $("prop-title").value = "";
         $("prop-summary").value = "";
-        setStatus(client.t("Action proposal created", "本体动作提案已创建"), "success");
+        setStatus(client.t("Action proposal created", "动作提案已创建"), "success");
         loadActionProposals();
-      }).catch(function (err) { setStatus(err.message, "error"); });
+      }).catch(function (err) { setStatus(err, "error"); });
     });
 
     document.addEventListener("keydown", function (e) {
@@ -1324,13 +1440,38 @@
 
   wireUI();
   applyI18n();
-  setStatus(client.t("Waiting for FDBase Shell bridge...", "正在连接 FDBase 主壳桥接通道..."));
+  setStatus(client.t("Connecting to workspace...", "正在连接工作台..."));
 
-  client.onReady(function () {
+  client.onLocaleChange(function () {
+    applyI18n();
+    renderMeetingList();
+    renderDetail();
+  });
+
+  client.onRouteChange(function (ctx, prev) {
+    applyI18n();
+    if (!prev || ctx.spaceSlug !== prev.spaceSlug) {
+      state.selectedId = ctx.routeTargetId || "";
+      state.activeMeeting = null;
+      loadMeetings();
+      if (state.activeView === "voiceprints") loadVoiceprintsAndGlossary();
+      else if (state.activeView === "capture") loadCaptureSessions();
+      return;
+    }
+    applyDeepLink(ctx);
+  });
+
+  client.onReady(function (ctx) {
     applyI18n();
     setStatus("");
     loadASRStatus();
     loadVoiceprintPolicy();
+    if (ctx && ctx.routeTargetId) {
+      state.selectedId = ctx.routeTargetId;
+    }
     loadMeetings();
+    if (ctx && ctx.routeSubTarget) {
+      applyDeepLink(ctx);
+    }
   });
 })();

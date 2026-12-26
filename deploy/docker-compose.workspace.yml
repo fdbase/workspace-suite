@@ -9,7 +9,13 @@
 #        role_app_workspace_hub_chat  -> schema app_workspace_hub_chat
 #      Export per-plugin scoped DSNs (NEVER pass the shared core DB owner DATABASE_URL!):
 #        export FDBASE_GATEWAY_URL=http://fdbase:8080
-#        export FDBASE_PLUGIN_TOKEN=<your-plugin-token>
+#        # Recommended (Zero-Manual-Key Auto-Provisioning):
+#        export FDBASE_SIDECAR_BOOTSTRAP_SECRET=<your-bootstrap-secret>
+#        # Or override with dedicated per-slug tokens (NEVER share one token across all 4 services):
+#        # export FDBASE_CALENDAR_TOKEN=<calendar-single-slug-token>
+#        # export FDBASE_MEETINGS_TOKEN=<meetings-single-slug-token>
+#        # export FDBASE_PROJECTS_TOKEN=<projects-single-slug-token>
+#        # export FDBASE_HUB_CHAT_TOKEN=<hub-chat-single-slug-token>
 #        export WORKSPACE_CALENDAR_APP_SCHEMA_DSN=postgres://role_app_workspace_calendar:<pw>@postgres:5432/fdbase?sslmode=disable
 #        export WORKSPACE_MEETINGS_APP_SCHEMA_DSN=postgres://role_app_workspace_meetings:<pw>@postgres:5432/fdbase?sslmode=disable
 #        export WORKSPACE_PROJECTS_APP_SCHEMA_DSN=postgres://role_app_workspace_projects:<pw>@postgres:5432/fdbase?sslmode=disable
@@ -24,6 +30,9 @@
 #
 # Security & Isolation Highlights:
 #   - Non-root UID 10002:10002, read_only: true, cap_drop: [ALL], no-new-privileges:true.
+#   - Default zero-manual-key auto-provisioning via FDBASE_SIDECAR_BOOTSTRAP_SECRET, with
+#     optional per-service single-slug token overrides (FDBASE_*_TOKEN). No shared multi-service
+#     FDBASE_PLUGIN_TOKEN fallback is permitted.
 #   - Strictly per-plugin least-privilege role DSNs (FDBASE_APP_SCHEMA_DSN); shared DB owner
 #     DATABASE_URL is NEVER mounted into sidecar containers.
 #   - Bounded per-sidecar connection pool (FDBASE_PLUGIN_DB_MAX_CONNS=3 default) + FORCE RLS.
@@ -58,7 +67,8 @@ services:
       FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-}}"
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
-      FDBASE_PLUGIN_TOKEN: "${FDBASE_CALENDAR_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
+      FDBASE_SIDECAR_BOOTSTRAP_SECRET: "${FDBASE_SIDECAR_BOOTSTRAP_SECRET:-}"
+      FDBASE_PLUGIN_TOKEN: "${FDBASE_CALENDAR_TOKEN:-}"
       FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_CALENDAR_APP_SCHEMA_DSN:?WORKSPACE_CALENDAR_APP_SCHEMA_DSN (least-privilege role_app_workspace_calendar) is required}"
       FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       WORKSPACE_HEALTH_ADDR: ":18101"
@@ -83,7 +93,8 @@ services:
       FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-}}"
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
-      FDBASE_PLUGIN_TOKEN: "${FDBASE_MEETINGS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
+      FDBASE_SIDECAR_BOOTSTRAP_SECRET: "${FDBASE_SIDECAR_BOOTSTRAP_SECRET:-}"
+      FDBASE_PLUGIN_TOKEN: "${FDBASE_MEETINGS_TOKEN:-}"
       FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_MEETINGS_APP_SCHEMA_DSN:?WORKSPACE_MEETINGS_APP_SCHEMA_DSN (least-privilege role_app_workspace_meetings) is required}"
       FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       MEETINGS_VFS_BASE_URL: "${MEETINGS_VFS_BASE_URL:-${FDBASE_HOST_API_URL:-${FDBASE_GATEWAY_URL:-http://fdbase:8080}}}"
@@ -110,7 +121,8 @@ services:
       FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-}}"
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
-      FDBASE_PLUGIN_TOKEN: "${FDBASE_PROJECTS_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
+      FDBASE_SIDECAR_BOOTSTRAP_SECRET: "${FDBASE_SIDECAR_BOOTSTRAP_SECRET:-}"
+      FDBASE_PLUGIN_TOKEN: "${FDBASE_PROJECTS_TOKEN:-}"
       FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_PROJECTS_APP_SCHEMA_DSN:?WORKSPACE_PROJECTS_APP_SCHEMA_DSN (least-privilege role_app_workspace_projects) is required}"
       FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       WORKSPACE_HEALTH_ADDR: ":18103"
@@ -135,7 +147,8 @@ services:
       FDBASE_WIRE_URL: "${FDBASE_WIRE_URL:-${FDBASE_WIRE_ENDPOINT:-}}"
       FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-${FDBASE_WIRE_URL:-}}"
       FDBASE_WIRE_SOCKET: "${FDBASE_WIRE_SOCKET:-}"
-      FDBASE_PLUGIN_TOKEN: "${FDBASE_HUB_CHAT_TOKEN:-${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}}"
+      FDBASE_SIDECAR_BOOTSTRAP_SECRET: "${FDBASE_SIDECAR_BOOTSTRAP_SECRET:-}"
+      FDBASE_PLUGIN_TOKEN: "${FDBASE_HUB_CHAT_TOKEN:-}"
       FDBASE_APP_SCHEMA_DSN: "${WORKSPACE_HUB_CHAT_APP_SCHEMA_DSN:?WORKSPACE_HUB_CHAT_APP_SCHEMA_DSN (least-privilege role_app_workspace_hub_chat) is required}"
       FDBASE_PLUGIN_DB_MAX_CONNS: "${FDBASE_PLUGIN_DB_MAX_CONNS:-3}"
       FDBASE_HOST_API_URL: "${FDBASE_HOST_API_URL:-${FDBASE_GATEWAY_URL:-http://fdbase:8080}}"

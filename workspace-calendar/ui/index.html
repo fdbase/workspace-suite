@@ -82,7 +82,7 @@
               <input class="tone-input" id="ev-end" type="datetime-local" required>
             </div>
             <div class="tone-field">
-              <label class="tone-label" for="ev-rrule" id="lbl-ev-rrule">Recurrence (RRULE)</label>
+              <label class="tone-label" for="ev-rrule" id="lbl-ev-rrule">Repeat</label>
               <select class="tone-input" id="ev-rrule">
                 <option value="">None</option>
                 <option value="FREQ=DAILY">Daily</option>
@@ -106,11 +106,11 @@
 
         <form id="import-ics-form" class="tone-panel tone-hidden" novalidate>
           <div class="tone-panel-header">
-            <h2 class="tone-panel-title" id="lbl-import-ics">Import RFC 5545 (.ics)</h2>
+            <h2 class="tone-panel-title" id="lbl-import-ics">Import Calendar (.ics)</h2>
             <button type="button" class="tone-btn tone-btn-sm" id="btn-close-import">Close</button>
           </div>
           <div class="tone-field">
-            <label class="tone-label" for="ics-import-input" id="lbl-import-content">iCalendar Payload</label>
+            <label class="tone-label" for="ics-import-input" id="lbl-import-content">Calendar file content (.ics)</label>
             <textarea class="tone-textarea" id="ics-import-input" rows="5" placeholder="BEGIN:VCALENDAR..."></textarea>
           </div>
           <div class="tone-inline">
@@ -141,7 +141,7 @@
 
         <section id="ics-panel" class="tone-panel tone-hidden" aria-label="ICS Export">
           <div class="tone-panel-header">
-            <h2 class="tone-panel-title" id="lbl-ics-title">RFC 5545 iCalendar (.ics)</h2>
+            <h2 class="tone-panel-title" id="lbl-ics-title">Exported Calendar (.ics)</h2>
             <div class="tone-inline">
               <button type="button" class="tone-btn tone-btn-sm" id="btn-copy-ics">Copy</button>
               <button type="button" class="tone-btn tone-btn-sm" id="btn-close-ics">Close</button>

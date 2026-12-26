@@ -12,8 +12,8 @@
       <div class="tone-title-group">
         <h1 class="tone-title" id="app-title">Meetings</h1>
         <span class="tone-subtitle" id="space-badge"></span>
-        <span class="tone-badge" id="asr-status-badge">ASR: checking...</span>
-        <span class="tone-badge" id="vp-policy-topbar-badge">VP: --</span>
+        <span class="tone-badge" id="asr-status-badge">Transcription: checking...</span>
+        <span class="tone-badge" id="vp-policy-topbar-badge">Voiceprints: --</span>
       </div>
       <div class="tone-actions">
         <button type="button" class="tone-btn tone-btn-sm" id="btn-toggle-rules">Rules &amp; Recipes</button>
@@ -25,7 +25,7 @@
       <button type="button" class="tone-tab" data-view-tab="workbench" id="tab-workbench" role="tab" aria-selected="true">Workbench</button>
       <button type="button" class="tone-tab" data-view-tab="voiceprints" id="tab-voiceprints" role="tab" aria-selected="false">Voiceprints &amp; Glossary</button>
       <button type="button" class="tone-tab" data-view-tab="capture" id="tab-capture" role="tab" aria-selected="false">Capture &amp; Promote</button>
-      <button type="button" class="tone-tab" data-view-tab="honest" id="tab-honest" role="tab" aria-selected="false">Honest Search &amp; Proposals</button>
+      <button type="button" class="tone-tab" data-view-tab="honest" id="tab-honest" role="tab" aria-selected="false">Search &amp; Proposals</button>
     </nav>
 
     <div class="tone-shell">
@@ -221,7 +221,7 @@
                 <button type="submit" class="tone-btn" id="btn-add-action">Add</button>
               </form>
               <div class="tone-inline">
-                <input class="tone-input" id="push-target-id" type="text" placeholder="Target Table/Project UUID for Push">
+                <input class="tone-input" id="push-target-id" type="text" placeholder="Target table or project ID">
                 <select class="tone-select" id="push-target-kind" aria-label="Push target kind">
                   <option value="table">table</option>
                   <option value="project">project</option>
@@ -231,16 +231,16 @@
 
             <section class="tone-panel" aria-label="Audio & Attachments">
               <div class="tone-panel-header">
-                <h2 class="tone-panel-title" id="lbl-audio">Audio &amp; Attachments (Host Scoped VFS Ticket)</h2>
+                <h2 class="tone-panel-title" id="lbl-audio">Audio &amp; Attachments</h2>
                 <div class="tone-inline">
-                  <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-upload">Issue Upload Ticket</button>
-                  <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-download">Issue Playback Ticket</button>
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-upload">Upload Audio</button>
+                  <button type="button" class="tone-btn tone-btn-sm" id="btn-ticket-download">Load Playback</button>
                   <button type="button" class="tone-btn tone-btn-sm" id="btn-transcribe">Transcribe Audio</button>
                 </div>
               </div>
               <div class="tone-form-grid">
                 <div class="tone-field">
-                  <label class="tone-label" for="audio-rel-path">VFS File Path (DECISIONS #26)</label>
+                  <label class="tone-label" for="audio-rel-path">Audio Storage Path</label>
                   <input class="tone-input" id="audio-rel-path" type="text" placeholder="meetings/<id>/audio.wav">
                 </div>
                 <div class="tone-field">
@@ -262,18 +262,18 @@
           </div>
         </div>
 
-        <!-- VIEW 2: VOICEPRINTS & GLOSSARY (ADR-0011 Step 1) -->
+        <!-- VIEW 2: VOICEPRINTS & GLOSSARY -->
         <div id="view-voiceprints" class="tone-stack tone-hidden">
           <section class="tone-panel" aria-label="Tenant Voiceprint Governance Policy">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-vp-policy">Voiceprint Governance Policy (ADR-0011)</h2>
+              <h2 class="tone-panel-title" id="lbl-vp-policy">Voiceprint Policy</h2>
               <span class="tone-badge" id="vp-policy-badge">disabled</span>
             </div>
             <div class="tone-inline">
               <select class="tone-select" id="vp-policy-select" aria-label="Voiceprint policy">
-                <option value="disabled">disabled (Default Zero-Biometric)</option>
-                <option value="personal_only">personal_only (Personal Space Only)</option>
-                <option value="org_opt_in">org_opt_in (Org Shared Opt-In)</option>
+                <option value="disabled">Disabled (No voiceprints stored)</option>
+                <option value="personal_only">Personal space only</option>
+                <option value="org_opt_in">Shared workspace opt-in</option>
               </select>
               <button type="button" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-save-vp-policy">Update Policy</button>
               <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-vp">Refresh</button>
@@ -282,7 +282,7 @@
 
           <section class="tone-panel" aria-label="Speaker Voiceprints">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-vp-library">Speaker Voiceprints (Multi-Prototype &amp; Right to Erasure)</h2>
+              <h2 class="tone-panel-title" id="lbl-vp-library">Speaker Voiceprints</h2>
               <span class="tone-badge" id="vp-count">0</span>
             </div>
             <form id="voiceprint-form" class="tone-form-grid" novalidate>
@@ -318,7 +318,7 @@
 
           <section class="tone-panel" aria-label="ASR Glossary Terms">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-glossary">ASR Glossary &amp; Hotwords</h2>
+              <h2 class="tone-panel-title" id="lbl-glossary">Vocabulary &amp; Corrections</h2>
               <span class="tone-badge" id="glossary-count">0</span>
             </div>
             <form id="glossary-form" class="tone-form-grid" novalidate>
@@ -358,18 +358,18 @@
 
           <section class="tone-panel" aria-label="ASR Evolution Candidates">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-evolution">Evolution Candidates Review Queue</h2>
+              <h2 class="tone-panel-title" id="lbl-evolution">Suggested Corrections</h2>
               <span class="tone-badge" id="evolution-count">0</span>
             </div>
             <div class="tone-stack" id="evolution-list"></div>
           </section>
         </div>
 
-        <!-- VIEW 3: CAPTURE & PROMOTE (ADR-0011 Step 2) -->
+        <!-- VIEW 3: CAPTURE & PROMOTE -->
         <div id="view-capture" class="tone-stack tone-hidden">
           <section class="tone-panel" aria-label="Cross-Device Capture Sessions">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-capture-sessions">Cross-Device Capture Sessions &amp; 3-Layer Dedup</h2>
+              <h2 class="tone-panel-title" id="lbl-capture-sessions">Capture Sessions</h2>
               <div class="tone-inline">
                 <span class="tone-badge" id="capture-count">0</span>
                 <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-capture">Refresh</button>
@@ -415,7 +415,7 @@
                 <input class="tone-input tone-mono" id="seg-session-id" type="text" placeholder="Select a capture session below">
               </div>
               <div class="tone-field">
-                <label class="tone-label" for="seg-seq">Seq No</label>
+                <label class="tone-label" for="seg-seq" id="lbl-seg-seq">Segment Order</label>
                 <input class="tone-input" id="seg-seq" type="number" value="0" min="0">
               </div>
               <div class="tone-field">
@@ -445,7 +445,7 @@
 
           <section class="tone-panel" aria-label="Explicit Cross-Space Meeting Promotion">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-promote">Explicit Cross-Space Promotion Gate</h2>
+              <h2 class="tone-panel-title" id="lbl-promote">Share to Another Space</h2>
               <span class="tone-item-meta" id="promote-source-label">Active meeting: none</span>
             </div>
             <form id="promote-form" class="tone-form-grid" novalidate>
@@ -481,17 +481,17 @@
           </section>
         </div>
 
-        <!-- VIEW 4: HONEST SEARCH & ACTION PROPOSALS (ADR-0011 Step 3) -->
+        <!-- VIEW 4: SEARCH & ACTION PROPOSALS -->
         <div id="view-honest" class="tone-stack tone-hidden">
           <section class="tone-panel" aria-label="7-State Honest Transcript Retrieval">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-honest-search">7-State Honest Transcript Search</h2>
+              <h2 class="tone-panel-title" id="lbl-honest-search">Transcript Search</h2>
               <span class="tone-badge" id="honest-status-badge">idle</span>
             </div>
             <form id="honest-search-form" class="tone-form-grid" novalidate>
               <div class="tone-field">
                 <label class="tone-label" for="honest-query">Search Query</label>
-                <input class="tone-input" id="honest-query" type="text" placeholder="Search transcripts (CJK + English FTS)...">
+                <input class="tone-input" id="honest-query" type="text" placeholder="Search transcripts...">
               </div>
               <div class="tone-field">
                 <label class="tone-label" for="honest-speaker">Speaker Filter (optional)</label>
@@ -504,9 +504,9 @@
               <div class="tone-inline">
                 <label class="tone-check-row">
                   <input id="honest-include-private" type="checkbox">
-                  <span>Include personal-* spaces</span>
+                  <span>Include personal spaces</span>
                 </label>
-                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-run-honest-search">Run Honest Search</button>
+                <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-run-honest-search">Search</button>
               </div>
             </form>
             <div class="tone-item-meta" id="honest-message"></div>
@@ -514,9 +514,9 @@
             <div class="tone-stack" id="honest-results"></div>
           </section>
 
-          <section class="tone-panel" aria-label="HITL Ontology Action Proposals">
+          <section class="tone-panel" aria-label="Action Proposals">
             <div class="tone-panel-header">
-              <h2 class="tone-panel-title" id="lbl-proposals">HITL Ontology Action Proposals</h2>
+              <h2 class="tone-panel-title" id="lbl-proposals">Action Proposals</h2>
               <div class="tone-inline">
                 <span class="tone-badge" id="proposal-count">0</span>
                 <button type="button" class="tone-btn tone-btn-sm" id="btn-refresh-proposals">Refresh</button>
@@ -555,7 +555,7 @@
               <div class="tone-inline">
                 <label class="tone-check-row">
                   <input id="prop-draft" type="checkbox" checked>
-                  <span>Create as Draft (local HITL review)</span>
+                  <span>Save as draft for review</span>
                 </label>
                 <button type="submit" class="tone-btn tone-btn-primary tone-btn-sm" id="btn-create-proposal">Create Proposal</button>
               </div>

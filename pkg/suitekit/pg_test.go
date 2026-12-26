@@ -30,8 +30,10 @@ func (r fakeBoolRow) Scan(dest ...any) error {
 type fakeAdoptedPGExec struct {
 	schemaExists     bool
 	existingTables   map[string]bool
+	existingColumns  map[string]map[string]bool
 	appliedChecksums map[string]bool
 	executed         []string
+	queriedColumns   []string
 	execErrFn        func(stmt string) error
 }
 
@@ -52,6 +54,14 @@ func (f *fakeAdoptedPGExec) QueryRow(_ context.Context, sql string, args ...any)
 	if strings.Contains(sql, "schema_migrations") && len(args) >= 2 {
 		sum, _ := args[1].(string)
 		return fakeBoolRow{val: f.appliedChecksums[sum]}
+	}
+	if strings.Contains(sql, "information_schema.columns") && len(args) >= 3 {
+		tbl, _ := args[1].(string)
+		col, _ := args[2].(string)
+		tbl = strings.ToLower(tbl)
+		col = strings.ToLower(col)
+		f.queriedColumns = append(f.queriedColumns, tbl+"."+col)
+		return fakeBoolRow{val: f.existingColumns != nil && f.existingColumns[tbl] != nil && f.existingColumns[tbl][col]}
 	}
 	if strings.Contains(sql, "information_schema.tables") && len(args) >= 2 {
 		tbl, _ := args[1].(string)
@@ -122,6 +132,9 @@ CREATE POLICY p_ws_calendars_tenant ON app_workspace_calendar.calendars USING (t
 		existingTables: map[string]bool{
 			"calendars":       true,
 			"calendar_events": true,
+		},
+		existingColumns: map[string]map[string]bool{
+			"calendars": {"space_slug": true},
 		},
 		execErrFn: func(stmt string) error {
 			if strings.Contains(stmt, "CREATE INDEX") ||
@@ -275,6 +288,132 @@ CREATE INDEX IF NOT EXISTS idx_bad ON app_workspace_calendar.calendars (id);
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "42601" {
 		t.Fatalf("expected wrapped 42601 error, got %v", err)
+	}
+}
+
+func TestApplyMigrationSQLAddColumn42501ChecksColumnExistence(t *testing.T) {
+	newPermErr := func() error {
+		return &pgconn.PgError{
+			Code:    PGSQLStateInsufficientPrivilege,
+			Message: "must be owner of table calendars",
+		}
+	}
+
+	// 1. Table exists, but target column does NOT exist -> MUST fail closed with 42501 (IF NOT EXISTS).
+	execMissingCol := &fakeAdoptedPGExec{
+		schemaExists:    true,
+		existingTables:  map[string]bool{"calendars": true},
+		existingColumns: map[string]map[string]bool{"calendars": {"id": true}},
+		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "ALTER TABLE") || strings.Contains(stmt, "schema_migrations") {
+				return newPermErr()
+			}
+			return nil
+		},
+	}
+	err := ApplyMigrationSQL(context.Background(), execMissingCol, "app_workspace_calendar", `
+ALTER TABLE app_workspace_calendar.calendars ADD COLUMN IF NOT EXISTS new_required_col TEXT NOT NULL DEFAULT '';
+`)
+	if err == nil || !IsPGInsufficientPrivilege(err) {
+		t.Fatalf("expected 42501 error when ADD COLUMN IF NOT EXISTS target column is missing, got: %v", err)
+	}
+	if len(execMissingCol.queriedColumns) != 1 || execMissingCol.queriedColumns[0] != "calendars.new_required_col" {
+		t.Fatalf("expected information_schema.columns check for calendars.new_required_col, got: %v", execMissingCol.queriedColumns)
+	}
+
+	// 2. Table exists, ADD COLUMN without IF NOT EXISTS and column missing -> MUST fail closed with 42501.
+	execMissingNoIFNE := &fakeAdoptedPGExec{
+		schemaExists:    true,
+		existingTables:  map[string]bool{"calendars": true},
+		existingColumns: map[string]map[string]bool{"calendars": {"id": true}},
+		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "ALTER TABLE") || strings.Contains(stmt, "schema_migrations") {
+				return newPermErr()
+			}
+			return nil
+		},
+	}
+	err = ApplyMigrationSQL(context.Background(), execMissingNoIFNE, "app_workspace_calendar", `
+ALTER TABLE calendars ADD COLUMN missing_col TEXT;
+`)
+	if err == nil || !IsPGInsufficientPrivilege(err) {
+		t.Fatalf("expected 42501 error when ADD COLUMN (without IF NOT EXISTS) target column is missing, got: %v", err)
+	}
+
+	// 3. Table exists and target column ALREADY exists -> safe to skip 42501.
+	execExistingCol := &fakeAdoptedPGExec{
+		schemaExists:    true,
+		existingTables:  map[string]bool{"calendars": true},
+		existingColumns: map[string]map[string]bool{"calendars": {"space_slug": true, "extra_col": true}},
+		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "ALTER TABLE") || strings.Contains(stmt, "schema_migrations") {
+				return newPermErr()
+			}
+			return nil
+		},
+	}
+	err = ApplyMigrationSQL(context.Background(), execExistingCol, "app_workspace_calendar", `
+ALTER TABLE app_workspace_calendar.calendars
+    ADD COLUMN IF NOT EXISTS "space_slug" TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS extra_col INT;
+`)
+	if err != nil {
+		t.Fatalf("expected 42501 ADD COLUMN to skip when all target columns exist, got: %v", err)
+	}
+	if len(execExistingCol.queriedColumns) != 2 {
+		t.Fatalf("expected 2 information_schema.columns checks, got: %v", execExistingCol.queriedColumns)
+	}
+
+	// 4. Multi-column ALTER TABLE where second column is missing -> MUST fail closed.
+	execPartialCols := &fakeAdoptedPGExec{
+		schemaExists:    true,
+		existingTables:  map[string]bool{"calendars": true},
+		existingColumns: map[string]map[string]bool{"calendars": {"space_slug": true}},
+		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "ALTER TABLE") || strings.Contains(stmt, "schema_migrations") {
+				return newPermErr()
+			}
+			return nil
+		},
+	}
+	err = ApplyMigrationSQL(context.Background(), execPartialCols, "app_workspace_calendar", `
+ALTER TABLE app_workspace_calendar.calendars
+    ADD COLUMN IF NOT EXISTS space_slug TEXT,
+    ADD COLUMN IF NOT EXISTS missing_second_col TEXT;
+`)
+	if err == nil || !IsPGInsufficientPrivilege(err) {
+		t.Fatalf("expected 42501 error when second ADD COLUMN target is missing, got: %v", err)
+	}
+
+	// 5. Explicitly annotated optional adopted columns (with runtime column probes) may skip on 42501 when table exists,
+	//    while still failing closed when the table itself does not exist.
+	err = ApplyMigrationSQL(context.Background(), execPartialCols, "app_workspace_calendar", `
+-- fdbase:optional-adopted-columns
+ALTER TABLE app_workspace_calendar.calendars
+    ADD COLUMN IF NOT EXISTS space_slug TEXT,
+    ADD COLUMN IF NOT EXISTS missing_second_col TEXT;
+`)
+	if err != nil {
+		t.Fatalf("expected annotated optional-adopted-columns ADD COLUMN to skip when table exists, got: %v", err)
+	}
+	execMissingTable := &fakeAdoptedPGExec{
+		schemaExists:    true,
+		existingTables:  map[string]bool{},
+		existingColumns: map[string]map[string]bool{},
+		execErrFn: func(stmt string) error {
+			if strings.Contains(stmt, "ALTER TABLE") || strings.Contains(stmt, "schema_migrations") {
+				return newPermErr()
+			}
+			return nil
+		},
+	}
+	err = ApplyMigrationSQL(context.Background(), execMissingTable, "app_workspace_calendar", `
+-- fdbase:optional-adopted-columns
+ALTER TABLE app_workspace_calendar.calendars
+    ADD COLUMN IF NOT EXISTS missing_second_col TEXT;
+`)
+	if err == nil || !IsPGInsufficientPrivilege(err) {
+		t.Fatalf("expected annotated optional-adopted-columns to fail closed when table is missing, got: %v", err)
 	}
 }
 

@@ -97,11 +97,12 @@ const (
 var (
 	validAppSchemaRe = regexp.MustCompile(`^app_workspace_[a-z][a-z0-9_]{0,47}$`)
 
-	createIndexIFNERe   = regexp.MustCompile(`(?is)^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+\S+\s+ON\s+(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
-	createTableIFNERe   = regexp.MustCompile(`(?is)^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
-	alterTableAddColRe  = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\b`)
-	alterTableRLSRe     = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+(?:ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b`)
-	dropOrCreatePolRe   = regexp.MustCompile(`(?is)^(?:DROP\s+POLICY\s+IF\s+EXISTS|CREATE\s+POLICY)\s+\S+\s+ON\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+	createIndexIFNERe       = regexp.MustCompile(`(?is)^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+\S+\s+ON\s+(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+	createTableIFNERe       = regexp.MustCompile(`(?is)^CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
+	alterTableAddColRe      = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_"]+)`)
+	alterTableExtraAddColRe = regexp.MustCompile(`(?is),\s*ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_"]+)`)
+	alterTableRLSRe         = regexp.MustCompile(`(?is)^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)\s+(?:ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b`)
+	dropOrCreatePolRe       = regexp.MustCompile(`(?is)^(?:DROP\s+POLICY\s+IF\s+EXISTS|CREATE\s+POLICY)\s+\S+\s+ON\s+(?:([a-zA-Z0-9_"]+)\.)?([a-zA-Z0-9_"]+)`)
 )
 
 // PGMigrationExecutor is the minimal pgx surface needed to apply idempotent schema migrations.
@@ -387,6 +388,57 @@ func isCreateSchemaStatement(stmt, schemaName string) bool {
 	return re.MatchString(strings.TrimSuffix(strings.TrimSpace(core), ";"))
 }
 
+func hasOptionalAdoptedColumnsDirective(stmt string) bool {
+	s := strings.TrimSpace(stmt)
+	for {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "--") {
+			line := s
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				line = s[:idx]
+				s = s[idx+1:]
+			} else {
+				s = ""
+			}
+			if strings.Contains(strings.ToLower(line), "fdbase:optional-adopted-columns") {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(s, "/*") {
+			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
+				block := s[2 : 2+idx]
+				if strings.Contains(strings.ToLower(block), "fdbase:optional-adopted-columns") {
+					return true
+				}
+				s = s[2+idx+2:]
+				continue
+			}
+			return false
+		}
+		return false
+	}
+}
+
+func parseAdoptedSafeAddColumnTargets(stmt, defaultSchema string) (schema string, table string, columns []string, ok bool) {
+	core := stripLeadingSQLComments(stmt)
+	m := alterTableAddColRe.FindStringSubmatch(core)
+	if len(m) != 4 {
+		return "", "", nil, false
+	}
+	sch := strings.Trim(m[1], `"`)
+	if sch == "" {
+		sch = defaultSchema
+	}
+	cols := []string{strings.ToLower(strings.Trim(m[3], `"`))}
+	for _, extra := range alterTableExtraAddColRe.FindAllStringSubmatch(core[len(m[0]):], -1) {
+		if len(extra) == 2 {
+			cols = append(cols, strings.ToLower(strings.Trim(extra[1], `"`)))
+		}
+	}
+	return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), cols, true
+}
+
 func parseAdoptedSafeDDLTargetTable(stmt, defaultSchema string) (schema string, table string, ok bool) {
 	core := stripLeadingSQLComments(stmt)
 	if m := createIndexIFNERe.FindStringSubmatch(core); len(m) == 3 {
@@ -397,13 +449,6 @@ func parseAdoptedSafeDDLTargetTable(stmt, defaultSchema string) (schema string, 
 		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
 	}
 	if m := createTableIFNERe.FindStringSubmatch(core); len(m) == 3 {
-		sch := strings.Trim(m[1], `"`)
-		if sch == "" {
-			sch = defaultSchema
-		}
-		return strings.ToLower(sch), strings.ToLower(strings.Trim(m[2], `"`)), true
-	}
-	if m := alterTableAddColRe.FindStringSubmatch(core); len(m) == 3 {
 		sch := strings.Trim(m[1], `"`)
 		if sch == "" {
 			sch = defaultSchema
@@ -512,7 +557,33 @@ func ApplyMigrationSQL(ctx context.Context, exec PGMigrationExecutor, schemaName
 				if isCreateSchemaStatement(stmt, schemaName) && schemaExists {
 					continue
 				}
-				if targetSchema, targetTable, ok := parseAdoptedSafeDDLTargetTable(stmt, schemaName); ok && targetSchema == strings.ToLower(schemaName) {
+				if targetSchema, targetTable, targetCols, ok := parseAdoptedSafeAddColumnTargets(stmt, schemaName); ok && targetSchema == strings.ToLower(schemaName) {
+					allColsExist := len(targetCols) > 0
+					for _, targetCol := range targetCols {
+						var colExists bool
+						qErr := exec.QueryRow(ctx,
+							`SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)`,
+							targetSchema, targetTable, targetCol,
+						).Scan(&colExists)
+						if qErr != nil || !colExists {
+							allColsExist = false
+							break
+						}
+					}
+					if allColsExist {
+						continue
+					}
+					if hasOptionalAdoptedColumnsDirective(stmt) {
+						var tableExists bool
+						qErr := exec.QueryRow(ctx,
+							`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
+							targetSchema, targetTable,
+						).Scan(&tableExists)
+						if qErr == nil && tableExists {
+							continue
+						}
+					}
+				} else if targetSchema, targetTable, ok := parseAdoptedSafeDDLTargetTable(stmt, schemaName); ok && targetSchema == strings.ToLower(schemaName) {
 					var tableExists bool
 					qErr := exec.QueryRow(ctx,
 						`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,

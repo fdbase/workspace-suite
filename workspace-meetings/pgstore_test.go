@@ -141,8 +141,20 @@ WHERE c.contype = 'f'
 		ExtractedText: "ADR-0006 isolated schemas",
 		CreatedBy:     ownerID,
 	})
-	if err != nil || att.ID == "" {
-		t.Fatalf("AddAttachment: err=%v att=%+v", err, att)
+	if err != nil || att.ID == "" || att.FileID != "" {
+		t.Fatalf("AddAttachment(empty file_id): err=%v att=%+v", err, att)
+	}
+	// PGStore MUST reject non-UUID rel_path passed as file_id (HTTP 400 ErrInvalidInput).
+	if _, badErr := store.AddAttachment(ctx, MeetingAttachment{
+		MeetingID: mt.ID,
+		Filename:  "audio.wav",
+		MimeType:  "audio/wav",
+		SizeBytes: 1024,
+		Kind:      AttachmentKindAudio,
+		FileID:    "meetings/" + mt.ID + "/audio.wav",
+		CreatedBy: ownerID,
+	}); !errors.Is(badErr, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-UUID rel_path file_id, got %v", badErr)
 	}
 	atts, err := store.ListAttachments(ctx, mt.ID)
 	if err != nil || len(atts) != 1 || atts[0].Filename != "architecture.pdf" {
@@ -287,5 +299,71 @@ func TestMeetingsPGStoreFailsClosedWithoutTenantContext(t *testing.T) {
 	store := &PGStore{pool: suitekit.NewTenantPool(nil)}
 	if _, err := store.GetMeeting(context.Background(), suitekit.NewUUID()); !errors.Is(err, suitekit.ErrMissingTenantOrgID) {
 		t.Fatalf("expected ErrMissingTenantOrgID without tenant context, got %v", err)
+	}
+}
+
+func TestMeetingsAddAttachmentFileIDValidation(t *testing.T) {
+	ctx := context.Background()
+	orgID := suitekit.NewUUID()
+	spaceID := suitekit.NewUUID()
+	meetingID := suitekit.NewUUID()
+	tenantCtx := suitekit.WithTenantContext(ctx, orgID, "")
+
+	// PGStore.AddAttachment must reject non-UUID rel_path in file_id with ErrInvalidInput (HTTP 400).
+	pgStore := &PGStore{pool: suitekit.NewTenantPool(nil), attachmentsAllowAudio: true}
+	_, err := pgStore.AddAttachment(tenantCtx, MeetingAttachment{
+		MeetingID: meetingID,
+		OrgID:     orgID,
+		SpaceID:   spaceID,
+		FileID:    "meetings/" + meetingID + "/audio.wav",
+		Filename:  "audio.wav",
+		MimeType:  "audio/wav",
+		SizeBytes: 512,
+		Kind:      AttachmentKindAudio,
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-UUID rel_path file_id, got %v", err)
+	}
+	if mapped := mapMeetingErr(err); mapped.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for non-UUID file_id, got %d", mapped.StatusCode)
+	}
+
+	// HTTP POST /meetings/{id}/attachments with empty file_id must succeed cleanly (NULL in PG).
+	p, err := NewPlugin(Config{Token: "test-tok"})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer p.Close()
+	admin := extsdk.Principal{
+		UserID:     suitekit.NewUUID(),
+		OrgID:      orgID,
+		Role:       extsdk.RoleAdmin,
+		SpaceSlug:  "eng",
+		SpaceRoles: map[string]string{spaceID: "admin", "eng": "admin"},
+	}
+	mt, err := p.Store().CreateMeeting(ctx, Meeting{
+		OrgID:     orgID,
+		SpaceID:   spaceID,
+		SpaceSlug: "eng",
+		Title:     "Audio Attachment Contract",
+	})
+	if err != nil {
+		t.Fatalf("CreateMeeting: %v", err)
+	}
+	res, err := p.HandleHTTP(ctx, wireclient.HTTPInvokeParams{
+		Principal: admin,
+		Method:    http.MethodPost,
+		Path:      "/meetings/" + mt.ID + "/attachments",
+		Body:      json.RawMessage(`{"file_id":"","filename":"demo.wav","mime_type":"audio/wav","size_bytes":1024,"kind":"audio"}`),
+	})
+	if err != nil || res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /attachments with empty file_id failed: err=%v status=%d body=%s", err, res.StatusCode, string(res.Body))
+	}
+	var created MeetingAttachment
+	if err := json.Unmarshal(res.Body, &created); err != nil {
+		t.Fatalf("unmarshal attachment: %v", err)
+	}
+	if created.FileID != "" || created.Filename != "demo.wav" || created.Kind != AttachmentKindAudio {
+		t.Fatalf("unexpected created attachment: %+v", created)
 	}
 }
